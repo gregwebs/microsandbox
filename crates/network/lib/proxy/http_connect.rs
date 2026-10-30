@@ -1991,10 +1991,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn endpoint_pending_dial_fails_at_the_outer_budget() {
         let started = Instant::now();
-        let error = HttpConnectProtocol::connect_with_dial(
+        let error = HttpConnectProtocol::connect_with_dial_timeout(
             destination(),
             None,
             Some(thirty_second_budget()),
+            super::CONNECT_RESPONSE_TIMEOUT,
             std::future::pending::<io::Result<TcpStream>>(),
         )
         .await
@@ -2007,10 +2008,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn endpoint_without_a_budget_keeps_a_pending_dial_pending() {
-        let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial(
+        let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial_timeout(
             destination(),
             None,
             None,
+            super::CONNECT_RESPONSE_TIMEOUT,
             std::future::pending::<io::Result<TcpStream>>(),
         ));
         assert!(futures::poll!(&mut connect).is_pending());
@@ -2029,10 +2031,11 @@ mod tests {
         // subdeadline is the earlier deadline with or without an outer budget.
         for budget in [Some(thirty_second_budget()), None] {
             let (client, mut peer) = tokio::io::duplex(4096);
-            let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial(
+            let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial_timeout(
                 destination(),
                 None,
                 budget,
+                super::CONNECT_RESPONSE_TIMEOUT,
                 async move { Ok(client) },
             ));
 
@@ -2056,10 +2059,11 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(25)).await;
             Ok(client)
         };
-        let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial(
+        let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial_timeout(
             destination(),
             None,
             Some(thirty_second_budget()),
+            super::CONNECT_RESPONSE_TIMEOUT,
             dial,
         ));
 
@@ -2081,10 +2085,11 @@ mod tests {
     async fn endpoint_stalled_write_is_bounded_only_when_a_budget_exists() {
         // A tiny duplex buffer blocks the request write; the peer never reads it.
         let (client, _peer) = tokio::io::duplex(8);
-        let mut bounded_connect = Box::pin(HttpConnectProtocol::connect_with_dial(
+        let mut bounded_connect = Box::pin(HttpConnectProtocol::connect_with_dial_timeout(
             destination(),
             None,
             Some(thirty_second_budget()),
+            super::CONNECT_RESPONSE_TIMEOUT,
             async move { Ok(client) },
         ));
         assert!(futures::poll!(&mut bounded_connect).is_pending());
@@ -2094,10 +2099,11 @@ mod tests {
         assert!(error.to_string().contains("within 30 seconds"), "{error}");
 
         let (client, _peer) = tokio::io::duplex(8);
-        let mut unbounded_connect = Box::pin(HttpConnectProtocol::connect_with_dial(
+        let mut unbounded_connect = Box::pin(HttpConnectProtocol::connect_with_dial_timeout(
             destination(),
             None,
             None,
+            super::CONNECT_RESPONSE_TIMEOUT,
             async move { Ok(client) },
         ));
         assert!(futures::poll!(&mut unbounded_connect).is_pending());
@@ -2126,10 +2132,11 @@ mod tests {
         };
 
         let (result, request) = tokio::join!(
-            virtual_bounded(HttpConnectProtocol::connect_with_dial(
+            virtual_bounded(HttpConnectProtocol::connect_with_dial_timeout(
                 destination(),
                 None,
                 Some(thirty_second_budget()),
+                super::CONNECT_RESPONSE_TIMEOUT,
                 dial,
             )),
             responder
@@ -2159,10 +2166,11 @@ mod tests {
 
         let started = Instant::now();
         let (result, request) = tokio::join!(
-            virtual_bounded(HttpConnectProtocol::connect_with_dial(
+            virtual_bounded(HttpConnectProtocol::connect_with_dial_timeout(
                 destination(),
                 None,
                 None,
+                super::CONNECT_RESPONSE_TIMEOUT,
                 dial,
             )),
             responder
