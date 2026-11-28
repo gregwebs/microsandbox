@@ -9,10 +9,11 @@
 //! kernel words, so it could fake or mask the policy under test.
 //!
 //! Each guest probe is collected by draining exec events into buffers owned outside the
-//! observation future, so a probe that stalls or fails still reports its own stderr. The
-//! collector is exercised without a VM by the tests at the end of this file.
+//! observation future, and every probe keeps the streams that produced its value, so a failed
+//! guard still reports that probe's own output. The collector is exercised without a VM by the
+//! tests at the end of this file, which drive it through a scripted stream opener.
 
-use std::{fmt, future::Future, time::Duration};
+use std::{collections::VecDeque, fmt, future::Future, time::Duration};
 
 use microsandbox::{ExecEvent, ExecHandle, MicrosandboxResult, Sandbox};
 use test_utils::msb_test;
@@ -34,7 +35,8 @@ const MAPPING_BYTES: u64 = 6 * 1024 * 1024 * 1024 + 4096;
 const PROBE_UID: u32 = 65534;
 const PROBE_GID: u32 = 65534;
 const PROBE_USER: &str = "65534:65534";
-/// Raw bytes kept per probe stream, so a chatty probe cannot grow the failure record.
+/// Raw bytes kept per probe stream, so a chatty probe cannot grow the failure record. A probe
+/// whose stdout reaches this bound is treated as unreadable, never as a valid prefix.
 const OUTPUT_LIMIT: usize = 8 * 1024;
 /// Characters of a finished probe's output kept in a later failure record.
 const OBSERVATION_LIMIT: usize = 240;
@@ -70,20 +72,44 @@ except OSError as e:
 print('ok', uid, gid, len(m))
 ";
 
-/// What the guest reported, plus the mapping probe's own result.
+/// What the guest reported: each value with the probe and streams that produced it, plus the
+/// mapping probe's own result.
 #[derive(Debug)]
 struct Observed {
-    policy: String,
-    cmdline_overcommit: Vec<String>,
+    policy: Probe<String>,
+    cmdline: Probe<Vec<String>>,
+    meminfo: Probe<MemInfo>,
+    mapping: MappingObserved,
+}
+
+/// The two `/proc/meminfo` fields the guards need, in KiB.
+#[derive(Debug)]
+struct MemInfo {
     mem_total_kib: u64,
     swap_total_kib: u64,
-    mapping: MappingObserved,
+}
+
+/// A probe's parsed value and the streams that produced it, kept together so a failed guard can
+/// still name the probe and print its own output.
+#[derive(Debug)]
+struct Probe<T> {
+    label: &'static str,
+    value: T,
+    diagnostics: Diagnostics,
+}
+
+/// One probe's streams rendered for a later failure: bounded, escaped, truncation marked.
+#[derive(Debug)]
+struct Diagnostics {
+    stdout: String,
+    stderr: String,
 }
 
 /// The mapping probe's exit status and raw streams, preserved for the final assertion.
 struct MappingObserved {
     exit_code: i32,
     stdout: Vec<u8>,
+    stdout_truncated: bool,
     stderr: Vec<u8>,
     stderr_truncated: bool,
 }
@@ -111,16 +137,38 @@ struct Observation {
 }
 
 /// Drives every guest probe inside one absolute observation deadline.
-struct Collector<'a> {
-    sandbox: &'a Sandbox,
+struct Collector<'a, S: Sessions> {
+    sessions: &'a S,
     deadline: Instant,
     completed: Vec<Observation>,
 }
 
-/// A source of exec events: a real [`ExecHandle`], or a channel when testing the collector.
+/// A source of exec events: a real [`ExecHandle`], or a scripted session when testing.
 trait Events {
     /// The next event, or `None` once the session ended.
     fn next_event(&mut self) -> impl Future<Output = Option<ExecEvent>>;
+}
+
+/// Opens one probe's exec session: the sandbox in production, a script when testing the collector.
+trait Sessions {
+    /// The session type this opener returns.
+    type Session: Events;
+
+    /// Open the shell probe `script`.
+    fn open_shell(&self, script: &str) -> impl Future<Output = MicrosandboxResult<Self::Session>>;
+
+    /// Open the Python probe `probe` with `length` and `user`, exactly as the live test does.
+    fn open_python(
+        &self,
+        probe: &str,
+        length: u64,
+        user: &str,
+    ) -> impl Future<Output = MicrosandboxResult<Self::Session>>;
+}
+
+/// The production opener: every probe is a streaming exec in the sandbox under test.
+struct SandboxSessions<'a> {
+    sandbox: &'a Sandbox,
 }
 
 impl Events for ExecHandle {
@@ -129,12 +177,32 @@ impl Events for ExecHandle {
     }
 }
 
+impl Sessions for SandboxSessions<'_> {
+    type Session = ExecHandle;
+
+    fn open_shell(&self, script: &str) -> impl Future<Output = MicrosandboxResult<ExecHandle>> {
+        self.sandbox.shell_stream(script.to_owned())
+    }
+
+    fn open_python(
+        &self,
+        probe: &str,
+        length: u64,
+        user: &str,
+    ) -> impl Future<Output = MicrosandboxResult<ExecHandle>> {
+        let args = ["-c".to_owned(), probe.to_owned(), length.to_string()];
+        self.sandbox.exec_stream_with("python3", move |options| {
+            options.args(args).user(user.to_owned())
+        })
+    }
+}
+
 impl fmt::Debug for MappingObserved {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MappingObserved")
             .field("exit_code", &self.exit_code)
-            .field("stdout", &render(&self.stdout, false))
+            .field("stdout", &render(&self.stdout, self.stdout_truncated))
             .field("stderr", &render(&self.stderr, self.stderr_truncated))
             .finish()
     }
@@ -191,6 +259,63 @@ impl Capture {
     }
 }
 
+impl Diagnostics {
+    /// Render a probe's streams for a later guard failure.
+    fn of(capture: &Capture) -> Self {
+        Self {
+            stdout: format!("`{}`", render(&capture.stdout, capture.stdout_truncated)),
+            stderr: stderr_note(&capture.stderr, capture.stderr_truncated),
+        }
+    }
+}
+
+impl<T> Probe<T> {
+    fn new(label: &'static str, value: T, diagnostics: Diagnostics) -> Self {
+        Self {
+            label,
+            value,
+            diagnostics,
+        }
+    }
+
+    /// This probe's guard verdict, with the probe's own streams attached.
+    fn rejected(&self, problem: impl fmt::Display) -> String {
+        format!(
+            "probe `{}` failed a guard: {problem}; captured stdout {}; stderr: {}",
+            self.label, self.diagnostics.stdout, self.diagnostics.stderr
+        )
+    }
+}
+
+impl MappingObserved {
+    /// The mapping guard, with the probe's own streams attached.
+    ///
+    /// A truncated stdout cannot be compared with the expected line, so it fails here instead of
+    /// validating a prefix; only the complete, whitespace-trimmed stream can pass.
+    fn guard(&self) -> Result<(), String> {
+        let expected = format!("ok {PROBE_UID} {PROBE_GID} {MAPPING_BYTES}");
+        if self.stdout_truncated {
+            return Err(format!(
+                "unprivileged mapping probe failed (uid/gid {PROBE_USER}, {MAPPING_BYTES} bytes): \
+                 stdout reached the {OUTPUT_LIMIT}-byte capture bound, so it cannot be compared \
+                 with `{expected}`; captured stdout `{}`; stderr: {}",
+                render(&self.stdout, true),
+                stderr_note(&self.stderr, self.stderr_truncated)
+            ));
+        }
+        if self.exit_code != 0 || self.stdout != expected.as_bytes() {
+            return Err(format!(
+                "unprivileged mapping probe failed (uid/gid {PROBE_USER}, {MAPPING_BYTES} bytes): \
+                 exit {} stdout `{}` stderr {}",
+                self.exit_code,
+                render(&self.stdout, false),
+                stderr_note(&self.stderr, self.stderr_truncated)
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Observation {
     fn new(label: &'static str, stdout: &str) -> Self {
         Self {
@@ -200,20 +325,21 @@ impl Observation {
     }
 }
 
-impl<'a> Collector<'a> {
-    fn new(sandbox: &'a Sandbox) -> Self {
+impl<'a, S: Sessions> Collector<'a, S> {
+    fn new(sessions: &'a S) -> Self {
         Self {
-            sandbox,
+            sessions,
             deadline: Instant::now() + OBSERVE_DEADLINE,
             completed: Vec::new(),
         }
     }
 
-    /// Run one shell probe and return its stdout.
-    async fn shell(&mut self, label: &'static str, script: &str) -> Result<String, String> {
-        let (text, _capture) = self.shell_capture(label, script).await?;
-        self.completed.push(Observation::new(label, &text));
-        Ok(text)
+    /// Run one shell probe and return its stdout with the streams that produced it.
+    async fn shell(&mut self, label: &'static str, script: &str) -> Result<Probe<String>, String> {
+        let (text, capture) = self.shell_capture(label, script).await?;
+        let probe = Probe::new(label, text, Diagnostics::of(&capture));
+        self.completed.push(Observation::new(label, &probe.value));
+        Ok(probe)
     }
 
     /// Run one shell probe and parse its stdout, attaching its own output to a parse failure.
@@ -222,17 +348,18 @@ impl<'a> Collector<'a> {
         label: &'static str,
         script: &str,
         parse: impl FnOnce(&str) -> Result<T, String>,
-    ) -> Result<T, String> {
+    ) -> Result<Probe<T>, String> {
         let (text, capture) = self.shell_capture(label, script).await?;
-        let parsed = parse(&text).map_err(|problem| {
+        let value = parse(&text).map_err(|problem| {
             self.failure(
                 label,
                 &capture,
                 &format!("stdout could not be parsed: {problem}"),
             )
         })?;
+        let probe = Probe::new(label, value, Diagnostics::of(&capture));
         self.completed.push(Observation::new(label, &text));
-        Ok(parsed)
+        Ok(probe)
     }
 
     /// Run one shell probe to the end of its session, returning its stdout and capture.
@@ -241,9 +368,9 @@ impl<'a> Collector<'a> {
         label: &'static str,
         script: &str,
     ) -> Result<(String, Capture), String> {
-        let sandbox = self.sandbox;
+        let sessions = self.sessions;
         let mut capture = Capture::default();
-        self.drain(label, &mut capture, sandbox.shell_stream(script.to_owned()))
+        self.drain(label, &mut capture, sessions.open_shell(script))
             .await?;
 
         let code = match exit_status(&capture) {
@@ -252,6 +379,9 @@ impl<'a> Collector<'a> {
         };
         if code != 0 {
             return Err(self.failure(label, &capture, &format!("exited {code}")));
+        }
+        if capture.stdout_truncated {
+            return Err(self.failure(label, &capture, &truncated_stage()));
         }
 
         let text = match std::str::from_utf8(&capture.stdout) {
@@ -264,16 +394,16 @@ impl<'a> Collector<'a> {
         Ok((text, capture))
     }
 
-    /// Run the mapping probe, keeping its exit status and raw streams for the assertion.
+    /// Run the mapping probe, keeping its exit status, raw streams and truncation state.
     async fn mapping(&mut self, label: &'static str) -> Result<MappingObserved, String> {
-        let sandbox = self.sandbox;
+        let sessions = self.sessions;
         let mut capture = Capture::default();
-        let open = sandbox.exec_stream_with("python3", |options| {
-            options
-                .args(["-c", MAPPING_PROBE, &MAPPING_BYTES.to_string()])
-                .user(PROBE_USER)
-        });
-        self.drain(label, &mut capture, open).await?;
+        self.drain(
+            label,
+            &mut capture,
+            sessions.open_python(MAPPING_PROBE, MAPPING_BYTES, PROBE_USER),
+        )
+        .await?;
 
         let exit_code = match exit_status(&capture) {
             Ok(code) => code,
@@ -282,6 +412,7 @@ impl<'a> Collector<'a> {
         let mapping = MappingObserved {
             exit_code,
             stdout: trim_ascii_whitespace(&capture.stdout).to_vec(),
+            stdout_truncated: capture.stdout_truncated,
             stderr: capture.stderr.clone(),
             stderr_truncated: capture.stderr_truncated,
         };
@@ -295,13 +426,13 @@ impl<'a> Collector<'a> {
         &self,
         label: &'static str,
         capture: &mut Capture,
-        open: impl Future<Output = MicrosandboxResult<ExecHandle>>,
+        open: impl Future<Output = MicrosandboxResult<S::Session>>,
     ) -> Result<(), String> {
         let outcome = within_deadline(self.deadline, async {
-            let mut handle = open
+            let mut session = open
                 .await
                 .map_err(|error| format!("could not open the exec stream: {error}"))?;
-            drain_events(&mut handle, capture).await;
+            drain_events(&mut session, capture).await;
             Ok(())
         })
         .await;
@@ -346,27 +477,28 @@ async fn guest_maps_more_address_space_than_its_memory() {
     };
 
     // `observe` enforces its own single absolute deadline; cleanup stays outside it.
-    let observed = observe(&sandbox).await;
+    let observed = observe(&SandboxSessions { sandbox: &sandbox }).await;
     let cleaned = cleanup(&name).await;
     drop(sandbox);
     eprintln!("observed: {observed:?}\ncleanup: {cleaned:?}");
 
-    let validation = observed.and_then(|observed| validate(&observed));
-    if let Err(message) = require_success(validation, cleaned) {
+    if let Err(message) = finish(observed, cleaned) {
         panic!("{message}");
     }
 }
 
 /// Every guest probe under one absolute observation deadline.
-async fn observe(sandbox: &Sandbox) -> Result<Observed, String> {
-    let mut collector = Collector::new(sandbox);
+async fn observe(sessions: &impl Sessions) -> Result<Observed, String> {
+    let mut collector = Collector::new(sessions);
 
     // The first exec reads the policy, so nothing earlier could have changed it.
     let policy = collector
         .shell("policy", "cat /proc/sys/vm/overcommit_memory")
         .await?;
-    let cmdline = collector.shell("cmdline", "cat /proc/cmdline").await?;
-    let (mem_total_kib, swap_total_kib) = collector
+    let cmdline = collector
+        .shell_parsed("cmdline", "cat /proc/cmdline", overcommit_words)
+        .await?;
+    let meminfo = collector
         .shell_parsed(
             "meminfo",
             "awk '/^(MemTotal|SwapTotal):/{print $1, $2}' /proc/meminfo",
@@ -377,79 +509,93 @@ async fn observe(sandbox: &Sandbox) -> Result<Observed, String> {
 
     Ok(Observed {
         policy,
-        cmdline_overcommit: cmdline
-            .split_ascii_whitespace()
-            .filter(|word| word.starts_with("sysctl.vm.overcommit_memory="))
-            .map(str::to_owned)
-            .collect(),
-        mem_total_kib,
-        swap_total_kib,
+        cmdline,
+        meminfo,
         mapping,
     })
 }
 
+/// The `sysctl.vm.overcommit_memory=` words of `/proc/cmdline`, in order.
+fn overcommit_words(cmdline: &str) -> Result<Vec<String>, String> {
+    Ok(cmdline
+        .split_ascii_whitespace()
+        .filter(|word| word.starts_with("sysctl.vm.overcommit_memory="))
+        .map(str::to_owned)
+        .collect())
+}
+
 /// `MemTotal` and `SwapTotal` in KiB, both required.
-fn parse_meminfo(text: &str) -> Result<(u64, u64), String> {
+fn parse_meminfo(text: &str) -> Result<MemInfo, String> {
     let field = |key: &str| -> Result<u64, String> {
         text.lines()
             .find_map(|line| line.strip_prefix(key))
             .and_then(|value| value.trim().parse().ok())
             .ok_or_else(|| format!("no {key}"))
     };
-    Ok((field("MemTotal:")?, field("SwapTotal:")?))
+    Ok(MemInfo {
+        mem_total_kib: field("MemTotal:")?,
+        swap_total_kib: field("SwapTotal:")?,
+    })
 }
 
-/// Check every guard, returning all failures with the probes' own diagnostics.
+/// Check every guard, returning all failures with the probe and streams behind each one.
 ///
 /// A `Result`, not asserts: the caller combines it with the cleanup result, so a bad mapping
 /// exit code cannot be concealed by a cleanup error, nor the reverse.
 fn validate(observed: &Observed) -> Result<(), String> {
     let mut failures = Vec::new();
-    if observed.policy != "1" {
-        failures.push(format!(
+
+    if observed.policy.value != "1" {
+        failures.push(observed.policy.rejected(format!(
             "first exec must see mode 1: read `{}`",
-            observed.policy
-        ));
+            observed.policy.value
+        )));
     }
-    if observed.cmdline_overcommit != ["sysctl.vm.overcommit_memory=1"] {
-        failures.push(format!("cmdline words: {:?}", observed.cmdline_overcommit));
+    if observed.cmdline.value != ["sysctl.vm.overcommit_memory=1"] {
+        failures.push(
+            observed
+                .cmdline
+                .rejected(format!("command line carries {:?}", observed.cmdline.value)),
+        );
     }
-    if observed.mem_total_kib == 0 || observed.mem_total_kib > SMALL_GUEST_BOUND_KIB {
-        failures.push(format!(
+
+    let meminfo = &observed.meminfo;
+    if meminfo.value.mem_total_kib == 0 || meminfo.value.mem_total_kib > SMALL_GUEST_BOUND_KIB {
+        failures.push(meminfo.rejected(format!(
             "small-guest bound: observed MemTotal {} KiB must be at most {SMALL_GUEST_BOUND_KIB} KiB \
              (twice the {BOOT_MIB} MiB request; MemTotal is kernel accounting, not the request)",
-            observed.mem_total_kib
-        ));
+            meminfo.value.mem_total_kib
+        )));
     }
-    if observed.swap_total_kib != 0 {
-        failures.push(format!(
+    if meminfo.value.swap_total_kib != 0 {
+        failures.push(meminfo.rejected(format!(
             "guard: SwapTotal must be 0, read {}",
-            observed.swap_total_kib
-        ));
+            meminfo.value.swap_total_kib
+        )));
     }
-    if observed.mem_total_kib.saturating_mul(1024) >= MAPPING_BYTES {
-        failures.push(format!(
+    if meminfo.value.mem_total_kib.saturating_mul(1024) >= MAPPING_BYTES {
+        failures.push(meminfo.rejected(format!(
             "present-memory guard: the {MAPPING_BYTES}-byte mapping must be larger than the guest's \
              observed MemTotal {} KiB",
-            observed.mem_total_kib
-        ));
+            meminfo.value.mem_total_kib
+        )));
     }
-    let mapping = &observed.mapping;
-    let expected = format!("ok {PROBE_UID} {PROBE_GID} {MAPPING_BYTES}");
-    if mapping.exit_code != 0 || mapping.stdout != expected.as_bytes() {
-        failures.push(format!(
-            "unprivileged mapping probe failed (uid/gid {PROBE_USER}, {MAPPING_BYTES} bytes): \
-             exit {} stdout `{}` stderr {}",
-            mapping.exit_code,
-            render(&mapping.stdout, false),
-            stderr_note(&mapping.stderr, mapping.stderr_truncated)
-        ));
+
+    if let Err(failure) = observed.mapping.guard() {
+        failures.push(failure);
     }
+
     if failures.is_empty() {
         Ok(())
     } else {
         Err(failures.join("; "))
     }
+}
+
+/// The live caller's decision: a probe failure and a cleanup failure are both reported.
+fn finish(observed: Result<Observed, String>, cleanup: Result<(), String>) -> Result<(), String> {
+    let validation = observed.and_then(|observed| validate(&observed));
+    require_success(validation, cleanup)
 }
 
 /// Combine the probe and cleanup results so neither failure conceals the other.
@@ -486,6 +632,11 @@ fn failure_record(
         }
     }
     record
+}
+
+/// The stage for a shell probe whose stdout cannot be read in full.
+fn truncated_stage() -> String {
+    format!("stdout reached the {OUTPUT_LIMIT}-byte capture bound, so it cannot be parsed")
 }
 
 /// The session's exit code, or the stage that stopped it reporting one.
@@ -636,92 +787,353 @@ async fn cleanup(name: &str) -> Result<(), String> {
 mod tests {
     use bytes::Bytes;
     use microsandbox::protocol::exec::{ExecFailed, ExecFailureKind};
-    use tokio::sync::mpsc;
+    use std::cell::RefCell;
 
     use super::*;
 
-    impl Events for mpsc::UnboundedReceiver<ExecEvent> {
-        fn next_event(&mut self) -> impl Future<Output = Option<ExecEvent>> {
-            self.recv()
+    /// Virtual time a scripted probe spends before its first event, so the shared deadline can be
+    /// seen being consumed by an earlier probe.
+    const FIRST_PROBE_DELAY: Duration = Duration::from_secs(30);
+
+    /// A scripted exec session: a fixed event list, delivered after an optional delay, then
+    /// either an end or a stall that never yields again.
+    struct ScriptedSession {
+        delay: Option<Duration>,
+        events: VecDeque<ExecEvent>,
+        stall: bool,
+    }
+
+    /// A scripted opener: one session per probe, in `observe`'s order.
+    struct ScriptedSessions {
+        sessions: RefCell<VecDeque<ScriptedSession>>,
+    }
+
+    impl ScriptedSession {
+        /// These events at once, then the session ends.
+        fn ending(events: Vec<ExecEvent>) -> Self {
+            Self {
+                delay: None,
+                events: events.into(),
+                stall: false,
+            }
+        }
+
+        /// These events after `delay` of (paused) time, then the session ends.
+        fn after(delay: Duration, events: Vec<ExecEvent>) -> Self {
+            Self {
+                delay: Some(delay),
+                ..Self::ending(events)
+            }
+        }
+
+        /// These events at once, then the session never ends.
+        fn stalling(events: Vec<ExecEvent>) -> Self {
+            Self {
+                stall: true,
+                ..Self::ending(events)
+            }
         }
     }
 
-    /// A probe that stalls past the deadline keeps its stderr and what already passed.
-    #[tokio::test(start_paused = true)]
-    async fn stalled_probe_keeps_stderr_and_earlier_observations() {
-        let (sender, mut events) = mpsc::unbounded_channel();
-        sender.send(ExecEvent::Started { pid: 7 }).unwrap();
-        sender
-            .send(ExecEvent::Stderr(Bytes::from_static(b"Traceback: boom\n")))
-            .unwrap();
-
-        let mut capture = Capture::default();
-        let deadline = Instant::now() + OBSERVE_DEADLINE;
-        let stage = within_deadline(deadline, async {
-            drain_events(&mut events, &mut capture).await;
-            Ok(())
-        })
-        .await
-        .unwrap_err();
-
-        let completed = [Observation::new("policy", "1")];
-        let record = failure_record("mapping", &capture, &stage, &completed);
-        assert!(record.contains("probe `mapping`"), "{record}");
-        assert!(record.contains("observation deadline"), "{record}");
-        assert!(record.contains("Traceback: boom\\n"), "{record}");
-        assert!(record.contains("no exit event"), "{record}");
-        assert!(record.contains("earlier policy -> `1`"), "{record}");
+    impl ScriptedSessions {
+        fn new(sessions: Vec<ScriptedSession>) -> Self {
+            Self {
+                sessions: RefCell::new(sessions.into()),
+            }
+        }
     }
 
-    /// Invalid UTF-8 followed by a spawn failure is reported, escaped, not panicked on.
-    #[tokio::test]
-    async fn failed_probe_reports_escaped_bytes() {
-        let (sender, mut events) = mpsc::unbounded_channel();
-        sender
-            .send(ExecEvent::Stderr(Bytes::from_static(b"bad \xff\xfe bytes")))
-            .unwrap();
-        sender
-            .send(ExecEvent::Failed(ExecFailed {
-                kind: ExecFailureKind::NotFound,
-                errno: Some(2),
-                errno_name: Some("ENOENT".to_owned()),
-                message: "python3: not found".to_owned(),
-                stage: Some("execvp".to_owned()),
-            }))
-            .unwrap();
-        drop(sender);
+    impl Events for ScriptedSession {
+        async fn next_event(&mut self) -> Option<ExecEvent> {
+            if let Some(delay) = self.delay.take() {
+                tokio::time::sleep(delay).await;
+            }
+            if let Some(event) = self.events.pop_front() {
+                return Some(event);
+            }
+            if self.stall {
+                return std::future::pending().await;
+            }
+            None
+        }
+    }
 
-        let mut capture = Capture::default();
-        drain_events(&mut events, &mut capture).await;
+    impl Sessions for ScriptedSessions {
+        type Session = ScriptedSession;
 
-        let stage = exit_status(&capture).unwrap_err();
-        let record = failure_record("mapping", &capture, &stage, &[]);
-        assert!(record.contains("failed to spawn"), "{record}");
-        assert!(record.contains("python3: not found"), "{record}");
-        assert!(record.contains("invalid UTF-8 at byte 4"), "{record}");
+        async fn open_shell(&self, _script: &str) -> MicrosandboxResult<ScriptedSession> {
+            Ok(self.next_session())
+        }
+
+        async fn open_python(
+            &self,
+            _probe: &str,
+            _length: u64,
+            _user: &str,
+        ) -> MicrosandboxResult<ScriptedSession> {
+            Ok(self.next_session())
+        }
+    }
+
+    impl ScriptedSessions {
+        fn next_session(&self) -> ScriptedSession {
+            self.sessions
+                .borrow_mut()
+                .pop_front()
+                .expect("one scripted session per probe")
+        }
+    }
+
+    fn stdout(bytes: &'static [u8]) -> ExecEvent {
+        ExecEvent::Stdout(Bytes::from_static(bytes))
+    }
+
+    fn stderr(bytes: &'static [u8]) -> ExecEvent {
+        ExecEvent::Stderr(Bytes::from_static(bytes))
+    }
+
+    fn exited(code: i32) -> ExecEvent {
+        ExecEvent::Exited { code }
+    }
+
+    /// The probes a healthy run needs, with a scripted mapping session supplied by the caller.
+    fn healthy_sessions(mapping: ScriptedSession) -> ScriptedSessions {
+        ScriptedSessions::new(vec![
+            ScriptedSession::ending(vec![stdout(b"1\n"), exited(0)]),
+            ScriptedSession::ending(vec![
+                stdout(b"BOOT_IMAGE=/vmlinuz sysctl.vm.overcommit_memory=1\n"),
+                exited(0),
+            ]),
+            ScriptedSession::ending(vec![stdout(b"MemTotal: 491288\nSwapTotal: 0\n"), exited(0)]),
+            mapping,
+        ])
+    }
+
+    /// A stalled probe keeps the shared deadline's remaining budget, its own stderr, and what
+    /// already passed — driven through the real collector, not a helper.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_probe_keeps_stderr_and_earlier_observations() {
+        let sessions = ScriptedSessions::new(vec![
+            ScriptedSession::after(FIRST_PROBE_DELAY, vec![stdout(b"1\n"), exited(0)]),
+            ScriptedSession::stalling(vec![stderr(b"Traceback: boom\n")]),
+        ]);
+        let start = Instant::now();
+        let mut collector = Collector::new(&sessions);
+
+        let policy = collector
+            .shell("policy", "cat /proc/sys/vm/overcommit_memory")
+            .await
+            .expect("the first probe completes");
+        assert_eq!(policy.value, "1");
+
+        let failure = collector
+            .shell("cmdline", "cat /proc/cmdline")
+            .await
+            .expect_err("a stalled probe fails");
+
+        assert!(failure.contains("probe `cmdline`"), "{failure}");
+        assert!(failure.contains("observation deadline"), "{failure}");
+        assert!(failure.contains("Traceback: boom\\n"), "{failure}");
+        assert!(failure.contains("no exit event"), "{failure}");
+        assert!(failure.contains("earlier policy -> `1`"), "{failure}");
+        // The first probe spent 30 s of the one 45 s deadline; a per-call reset would reach 75 s.
         assert!(
-            record.contains("no earlier probe had completed"),
-            "{record}"
+            start.elapsed() <= OBSERVE_DEADLINE,
+            "the observation deadline restarted per probe: {:?} elapsed",
+            start.elapsed()
+        );
+
+        // What the live test records when a guard fails: the probe keeps its own streams.
+        let probe = Probe::new(
+            "policy",
+            policy.value,
+            Diagnostics::of(&Capture {
+                stdout: b"1\n".to_vec(),
+                stderr: b"warn\n".to_vec(),
+                ..Capture::default()
+            }),
+        );
+        assert!(probe.rejected("guard example").contains("warn"));
+    }
+
+    /// A spawn failure and a stream that closes without an exit event both fail through the real
+    /// collector, naming the stage and keeping the probe's stderr.
+    #[tokio::test]
+    async fn failed_and_closed_probes_name_the_stage() {
+        let sessions =
+            ScriptedSessions::new(vec![ScriptedSession::ending(vec![stderr(b"sh: killed\n")])]);
+        let failure = Collector::new(&sessions)
+            .shell("policy", "cat /proc/sys/vm/overcommit_memory")
+            .await
+            .expect_err("a stream without an exit event fails");
+        assert!(failure.contains("probe `policy`"), "{failure}");
+        assert!(
+            failure.contains("the stream ended without an exit event"),
+            "{failure}"
+        );
+        assert!(failure.contains("sh: killed"), "{failure}");
+        assert!(
+            failure.contains("no earlier probe had completed"),
+            "{failure}"
+        );
+
+        let sessions = ScriptedSessions::new(vec![
+            ScriptedSession::ending(vec![stdout(b"1\n"), exited(0)]),
+            ScriptedSession::ending(vec![
+                stderr(b"bad \xff\xfe bytes"),
+                ExecEvent::Failed(ExecFailed {
+                    kind: ExecFailureKind::NotFound,
+                    errno: Some(2),
+                    errno_name: Some("ENOENT".to_owned()),
+                    message: "python3: not found".to_owned(),
+                    stage: Some("execvp".to_owned()),
+                }),
+            ]),
+        ]);
+        let mut collector = Collector::new(&sessions);
+        collector
+            .shell("policy", "cat /proc/sys/vm/overcommit_memory")
+            .await
+            .expect("the first probe completes");
+        let failure = collector
+            .shell("cmdline", "cat /proc/cmdline")
+            .await
+            .expect_err("a spawn failure fails");
+        assert!(failure.contains("probe `cmdline`"), "{failure}");
+        assert!(failure.contains("failed to spawn"), "{failure}");
+        assert!(failure.contains("python3: not found"), "{failure}");
+        assert!(failure.contains("invalid UTF-8 at byte 4"), "{failure}");
+        assert!(failure.contains("bad "), "{failure}");
+        assert!(failure.contains(" bytes"), "{failure}");
+        assert!(failure.contains("earlier policy -> `1`"), "{failure}");
+    }
+
+    /// An exit-0 probe whose value fails a guard still reports its own stderr.
+    #[tokio::test]
+    async fn failed_guard_carries_the_probe_stderr() {
+        let sessions = ScriptedSessions::new(vec![
+            ScriptedSession::ending(vec![stdout(b"1\n"), exited(0)]),
+            ScriptedSession::ending(vec![
+                stdout(b"BOOT_IMAGE=/vmlinuz sysctl.vm.overcommit_memory=1\n"),
+                exited(0),
+            ]),
+            ScriptedSession::ending(vec![
+                stdout(b"MemTotal: 1048577\nSwapTotal: 0\n"),
+                stderr(b"meminfo warning\n"),
+                exited(0),
+            ]),
+            ScriptedSession::ending(vec![stdout(b"ok 65534 65534 6442455040\n"), exited(0)]),
+        ]);
+        let observed = observe(&sessions).await.expect("every probe exits 0");
+
+        let failure = validate(&observed).expect_err("the bound rejects the guest");
+        assert!(
+            failure.contains("probe `meminfo` failed a guard"),
+            "{failure}"
+        );
+        assert!(failure.contains("small-guest bound"), "{failure}");
+        assert!(failure.contains("meminfo warning"), "{failure}");
+    }
+
+    /// The mapping's exit status, streams and truncation state survive the transfer, invalid
+    /// UTF-8 keeps its readable bytes, and the live caller reports probe and cleanup failures.
+    #[tokio::test]
+    async fn mapping_failure_is_reported_with_cleanup() {
+        let sessions = healthy_sessions(ScriptedSession::ending(vec![
+            stderr(b"before \xff\xfe after"),
+            stdout(b"err 12 ENOMEM\n"),
+            exited(1),
+        ]));
+        let observed = observe(&sessions).await.expect("the probes all ran");
+
+        assert_eq!(observed.mapping.exit_code, 1);
+        assert_eq!(observed.mapping.stdout, b"err 12 ENOMEM".to_vec());
+        assert!(!observed.mapping.stdout_truncated);
+        assert_eq!(observed.mapping.stderr, b"before \xff\xfe after".to_vec());
+
+        let message = finish(Ok(observed), Err("remove: busy".to_owned()))
+            .expect_err("the mapping and cleanup both fail");
+        assert!(
+            message.contains("unprivileged mapping probe failed"),
+            "{message}"
+        );
+        assert!(
+            message.contains("exit 1 stdout `err 12 ENOMEM`"),
+            "{message}"
+        );
+        assert!(message.contains("invalid UTF-8 at byte 7"), "{message}");
+        assert!(message.contains("before "), "{message}");
+        assert!(message.contains(" after"), "{message}");
+        assert!(
+            message.contains("cleanup also failed: remove: busy"),
+            "{message}"
         );
     }
 
-    /// A stream that ends without an exit event fails with a named stage and its stderr.
+    /// A truncated success line is rejected on both paths instead of validating a prefix.
     #[tokio::test]
-    async fn closed_stream_without_exit_names_the_stage() {
-        let (sender, mut events) = mpsc::unbounded_channel();
-        sender
-            .send(ExecEvent::Stderr(Bytes::from_static(b"sh: killed\n")))
-            .unwrap();
-        drop(sender);
+    async fn truncated_success_output_is_rejected() {
+        let mut padded_mapping =
+            format!("ok {PROBE_UID} {PROBE_GID} {MAPPING_BYTES}\n").into_bytes();
+        padded_mapping.resize(OUTPUT_LIMIT, b' ');
+        padded_mapping.extend_from_slice(b"tail\n");
 
-        let mut capture = Capture::default();
-        drain_events(&mut events, &mut capture).await;
+        let sessions = healthy_sessions(ScriptedSession::ending(vec![
+            ExecEvent::Stdout(Bytes::from(padded_mapping)),
+            exited(0),
+        ]));
+        let observed = observe(&sessions).await.expect("the probes all ran");
+        assert!(observed.mapping.stdout_truncated);
+        let failure = observed
+            .mapping
+            .guard()
+            .expect_err("a truncated stream cannot be compared");
+        assert!(
+            failure.contains("reached the 8192-byte capture bound"),
+            "{failure}"
+        );
+        assert!(failure.contains("truncated at 8192 bytes"), "{failure}");
 
-        let stage = exit_status(&capture).unwrap_err();
-        assert_eq!(stage, "the stream ended without an exit event");
-        let record = failure_record("cmdline", &capture, &stage, &[]);
-        assert!(record.contains("sh: killed"), "{record}");
-        assert!(record.contains("no exit event"), "{record}");
+        let mut padded_policy = b"1\n".to_vec();
+        padded_policy.resize(OUTPUT_LIMIT, b' ');
+        padded_policy.extend_from_slice(b"tail\n");
+        let sessions = ScriptedSessions::new(vec![ScriptedSession::ending(vec![
+            ExecEvent::Stdout(Bytes::from(padded_policy)),
+            exited(0),
+        ])]);
+        let failure = Collector::new(&sessions)
+            .shell("policy", "cat /proc/sys/vm/overcommit_memory")
+            .await
+            .expect_err("a truncated stream cannot be parsed");
+        assert!(
+            failure.contains("reached the 8192-byte capture bound"),
+            "{failure}"
+        );
+    }
+
+    /// A healthy run validates, and a granted mapping by the wrong identity does not.
+    #[tokio::test]
+    async fn mapping_must_report_the_unprivileged_identity() {
+        let healthy = healthy_sessions(ScriptedSession::ending(vec![
+            stdout(b"ok 65534 65534 6442455040\n"),
+            exited(0),
+        ]));
+        let observed = observe(&healthy).await.expect("the probes all ran");
+        assert_eq!(validate(&observed), Ok(()));
+
+        let root = healthy_sessions(ScriptedSession::ending(vec![
+            stdout(b"ok 0 0 6442455040\n"),
+            exited(0),
+        ]));
+        let observed = observe(&root).await.expect("the probes all ran");
+        let failure = validate(&observed).expect_err("the identity guard rejects root");
+        assert!(
+            failure.contains("unprivileged mapping probe failed"),
+            "{failure}"
+        );
+        assert!(failure.contains("stdout `ok 0 0 "), "{failure}");
+        assert!(failure.contains("stderr <nothing arrived>"), "{failure}");
+        assert!(!failure.contains("ENOMEM"), "{failure}");
     }
 
     /// A probe failure and a cleanup failure are both reported, in either combination.
@@ -731,44 +1143,12 @@ mod tests {
             Err("probe detail".to_owned()),
             Err("remove: busy".to_owned()),
         )
-        .unwrap_err();
+        .expect_err("both fail");
         assert!(both.contains("guest probe failed: probe detail"), "{both}");
         assert!(both.contains("cleanup also failed: remove: busy"), "{both}");
 
-        let cleanup_only = require_success(Ok(()), Err("remove: busy".to_owned())).unwrap_err();
+        let cleanup_only =
+            require_success(Ok(()), Err("remove: busy".to_owned())).expect_err("cleanup fails");
         assert_eq!(cleanup_only, "cleanup failed: remove: busy");
-    }
-
-    /// An otherwise healthy observation whose mapping probe reported `stdout`.
-    fn observed_reporting(stdout: String) -> Observed {
-        Observed {
-            policy: "1".to_owned(),
-            cmdline_overcommit: vec!["sysctl.vm.overcommit_memory=1".to_owned()],
-            mem_total_kib: 491288,
-            swap_total_kib: 0,
-            mapping: MappingObserved {
-                exit_code: 0,
-                stdout: stdout.into_bytes(),
-                stderr: Vec::new(),
-                stderr_truncated: false,
-            },
-        }
-    }
-
-    /// A granted mapping whose identity was not honoured fails as a probe failure, not `ENOMEM`.
-    #[test]
-    fn mapping_must_report_the_unprivileged_identity() {
-        let healthy = observed_reporting(format!("ok {PROBE_UID} {PROBE_GID} {MAPPING_BYTES}"));
-        assert_eq!(validate(&healthy), Ok(()));
-
-        let root = observed_reporting(format!("ok 0 0 {MAPPING_BYTES}"));
-        let failure = validate(&root).unwrap_err();
-        assert!(
-            failure.contains("unprivileged mapping probe failed"),
-            "{failure}"
-        );
-        assert!(failure.contains("stdout `ok 0 0 "), "{failure}");
-        assert!(failure.contains("stderr <nothing arrived>"), "{failure}");
-        assert!(!failure.contains("ENOMEM"), "{failure}");
     }
 }
