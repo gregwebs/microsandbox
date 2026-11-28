@@ -14,3 +14,10 @@
 # terminate legitimately-slow tests.
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 3 }
+
+# The overcommit probe logs the guest's observed MemTotal and SwapTotal on success. Keep that
+# output in the lane's log, so the KVM PASS is auditable against its observations and not just
+# its verdict.
+[[profile.default.overrides]]
+filter = 'binary(=guest_memory_overcommit)'
+success-output = "final"
