@@ -15,8 +15,15 @@ use test_utils::msb_test;
 use tokio::time::timeout;
 
 const IMAGE: &str = "mirror.gcr.io/library/python:3.12-alpine";
-/// Boot and maximum memory: the guest stays at its boot floor, as in agent-vm's fresh launch.
+/// Boot and maximum memory, pinned: agent-vm's fresh-launch geometry, with no monitor to grow it.
 const BOOT_MIB: u32 = 512;
+/// Small-guest bound on the observed MemTotal: twice the request. MemTotal is the kernel's
+/// accounting, not the requested size, so no exact figure is asserted. It lands either side of
+/// the request: 491288 KiB on macOS/HVF, and 529100 KiB on Linux/KVM in fork CI job 141046598967,
+/// where `msb_krun_arch` 0.1.42 `x86_64::arch_memory_regions` appends the kernel-image region to
+/// the requested size and Linux frees that region after boot. A guest booted at GiB scale still
+/// fails this bound.
+const SMALL_GUEST_BOUND_KIB: u64 = 2 * BOOT_MIB as u64 * 1024;
 /// oxc's fixed-size allocator arena: a 4 GiB block, 2 GiB of alignment slack and one page.
 const MAPPING_BYTES: u64 = 6 * 1024 * 1024 * 1024 + 4096;
 /// Unprivileged, so the probe cannot depend on root.
@@ -113,14 +120,16 @@ async fn guest_maps_more_address_space_than_its_memory() {
         "{observed:?}"
     );
     assert!(
-        observed.mem_total_kib > 0 && observed.mem_total_kib <= u64::from(BOOT_MIB) * 1024,
-        "boot-floor guard: MemTotal {} KiB must be within the {BOOT_MIB} MiB boot allocation",
+        observed.mem_total_kib > 0 && observed.mem_total_kib <= SMALL_GUEST_BOUND_KIB,
+        "small-guest bound: observed MemTotal {} KiB must be at most {SMALL_GUEST_BOUND_KIB} KiB \
+         (twice the {BOOT_MIB} MiB request; MemTotal is kernel accounting, not the request)",
         observed.mem_total_kib
     );
     assert_eq!(observed.swap_total_kib, 0, "guard: SwapTotal must be 0");
     assert!(
         observed.mem_total_kib * 1024 < MAPPING_BYTES,
-        "guard: the {MAPPING_BYTES}-byte mapping must be larger than MemTotal {} KiB",
+        "present-memory guard: the {MAPPING_BYTES}-byte mapping must be larger than the guest's \
+         observed MemTotal {} KiB",
         observed.mem_total_kib
     );
     assert!(
