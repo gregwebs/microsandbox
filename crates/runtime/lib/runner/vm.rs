@@ -4086,11 +4086,25 @@ fn thp_kernel_cmdline(policy: microsandbox_types::TransparentHugePagePolicy) -> 
     format!("transparent_hugepage={}", policy.as_str())
 }
 
+/// Default guests to Linux's "always overcommit" policy.
+///
+/// The default heuristic refuses one mapping larger than present RAM plus swap even when no
+/// page is touched, and a guest has no swap and only its plugged memory, so arena allocators
+/// that map gigabytes up front fail in small guests. Untouched address space consumes no
+/// guest memory. The trade-off: touching more than the guest can get may invoke the guest OOM
+/// killer where the mapping would have been refused.
+///
+/// Applied by the kernel before init. A fixed runtime word rather than a sandbox option,
+/// because the kernel command line stays internal (see the `.kernel()` builder call).
+const GUEST_OVERCOMMIT_CMDLINE: &str = "sysctl.vm.overcommit_memory=1";
+
 fn agent_kernel_cmdline(
     thp: microsandbox_types::TransparentHugePagePolicy,
     transport: AgentTransportProfile,
 ) -> String {
     let mut cmdline = thp_kernel_cmdline(thp);
+    cmdline.push(' ');
+    cmdline.push_str(GUEST_OVERCOMMIT_CMDLINE);
     if transport.offers_dual_port() {
         cmdline.push(' ');
         cmdline.push_str(microsandbox_protocol::AGENT_TRANSPORT_DUAL_PORT_CMDLINE);
@@ -4425,6 +4439,43 @@ mod tests {
         );
         assert!(auto.contains(microsandbox_protocol::AGENT_TRANSPORT_DUAL_PORT_CMDLINE));
         assert!(!forced_combined.contains("microsandbox.agent_transport="));
+    }
+
+    #[test]
+    fn guest_kernel_cmdline_allows_virtual_memory_overcommit_on_every_boot() {
+        use microsandbox_types::TransparentHugePagePolicy;
+
+        for (thp, thp_word) in [
+            (
+                TransparentHugePagePolicy::Always,
+                "transparent_hugepage=always",
+            ),
+            (
+                TransparentHugePagePolicy::Madvise,
+                "transparent_hugepage=madvise",
+            ),
+            (
+                TransparentHugePagePolicy::Never,
+                "transparent_hugepage=never",
+            ),
+        ] {
+            for (transport, dual_port) in [
+                (AgentTransportProfile::Auto, true),
+                (AgentTransportProfile::DualPortV1, true),
+                (AgentTransportProfile::Combined, false),
+            ] {
+                let mut expected = vec![thp_word, "sysctl.vm.overcommit_memory=1"];
+                if dual_port {
+                    expected.push("microsandbox.agent_transport=dual-port-v1");
+                }
+                let cmdline = agent_kernel_cmdline(thp, transport);
+                assert_eq!(
+                    cmdline.split_ascii_whitespace().collect::<Vec<_>>(),
+                    expected,
+                    "{thp:?} {transport:?}"
+                );
+            }
+        }
     }
 
     #[test]

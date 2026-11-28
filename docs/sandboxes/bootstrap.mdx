@@ -283,6 +283,10 @@ msb create python:3.12 --name memory-worker --thp always
 
 Use `always` when the workload has large, densely touched anonymous allocations and memory bandwidth or TLB pressure matters. Keep `madvise` for general-purpose and high-density sandboxes. Use `never` for diagnostics or workloads that must avoid transparent huge pages entirely.
 
+## Virtual-memory overcommit
+
+Guests boot with Linux's `vm.overcommit_memory=1`, applied as a kernel boot parameter before agentd starts. A process may therefore map more address space than the sandbox's memory, and memory is consumed only by the pages it touches. Touching more than the sandbox can get may trigger the guest OOM killer. It is a boot default, not a sandbox option.
+
 ## Custom init system
 
 By default the microsandbox agent runs as PID 1 inside the guest: small, fast, minimal. For workloads that expect a real init (systemd, OpenRC, s6, runit, etc.), `--init` hands PID 1 over to the init binary of your choice.
