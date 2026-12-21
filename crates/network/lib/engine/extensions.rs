@@ -10,14 +10,18 @@
 //! queues, so the existing bounded channel backpressure is preserved. Dropping
 //! a relay drops an in-flight extension future; adapters must be
 //! cancellation-safe and enforce their own completion bounds. A guest FIN is
-//! observed after an in-flight request future completes. There is no EOF
-//! callback: held request state is dropped rather than implicitly forwarded.
+//! observed after an in-flight request future completes. The stream then gets
+//! one [`AuthorizedRouteRequestStream::finish_on_guest_eof`] call: an error
+//! closes the relay fail-closed, while `Ok` drops any held request state and
+//! lets the already-started server response continue to the guest.
 //!
 //! | Request result | Core behavior | Ownership |
 //! | --- | --- | --- |
 //! | [`RequestAction::ForwardCurrent`] | Writes the current chunk | The adapter retains no borrow |
+//! | [`RequestAction::ForwardCurrentFinal`] | Writes the current chunk as the last allowed request bytes; later guest plaintext is refused | The adapter retains no borrow |
 //! | [`RequestAction::Hold`] | Writes nothing | The adapter retains any held bytes |
 //! | [`RequestAction::ForwardOwned`] | Writes exactly the supplied bytes | The adapter releases all intended bytes |
+//! | [`RequestAction::ForwardOwnedFinal`] | Writes exactly the supplied bytes as the last allowed request bytes; later guest plaintext is refused | The adapter releases all intended bytes |
 //! | [`RequestAction::RespondAndClose`] | Sends a guest response and ends the relay | No held or current request bytes reach upstream |
 //!
 //! Core owns the upstream stream lifecycle, status updates, wakeups,
@@ -53,13 +57,25 @@ pub struct AuthorizedTlsRoute {
 }
 
 /// The result of handling one post-substitution plaintext chunk.
+///
+/// `ForwardCurrentFinal` and `ForwardOwnedFinal` are the last bytes of the
+/// connection's allowed request. After a final action, core refuses any later
+/// guest plaintext before secret substitution or upstream write, while still
+/// delivering the server response to the guest until upstream EOF.
+///
+/// This enum is exhaustive: adding the final variants is a public
+/// compatibility change for host adapters that match every variant.
 pub enum RequestAction {
     /// Forward the supplied chunk without copying it.
     ForwardCurrent,
+    /// Forward the supplied chunk as the last bytes of the allowed request.
+    ForwardCurrentFinal,
     /// Hold the supplied chunk. The extension owns any state needed to release it.
     Hold,
     /// Forward exactly these owned bytes.
     ForwardOwned(Vec<u8>),
+    /// Forward exactly these owned bytes as the last bytes of the allowed request.
+    ForwardOwnedFinal(Vec<u8>),
     /// Send these bytes to the guest and terminate the relay.
     RespondAndClose(Vec<u8>),
 }
@@ -81,10 +97,19 @@ pub trait AuthorizedRouteRequestExtension: Send + Sync {
 pub trait AuthorizedRouteRequestStream: Send {
     /// Process a non-empty plaintext chunk.
     ///
-    /// `ForwardCurrent` does not permit retaining `chunk`; `Hold` requires the
-    /// extension to retain any bytes it needs. On error, core closes the relay
-    /// without forwarding held or current bytes.
+    /// `ForwardCurrent` and `ForwardCurrentFinal` do not permit retaining
+    /// `chunk`; `Hold` requires the extension to retain any bytes it needs. On
+    /// error, core closes the relay without forwarding held or current bytes.
     fn process<'a>(&'a mut self, chunk: &'a [u8]) -> BoxFuture<'a, io::Result<RequestAction>>;
+
+    /// Called once when the guest half-closes before the relay ends.
+    ///
+    /// Return an error to fail the relay closed, for example when a framed
+    /// request is incomplete. The default does nothing, preserving the
+    /// server-to-guest half of the relay for streams without EOF tracking.
+    fn finish_on_guest_eof(&mut self) -> BoxFuture<'_, io::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 //--------------------------------------------------------------------------------------------------

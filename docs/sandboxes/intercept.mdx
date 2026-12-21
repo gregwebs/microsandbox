@@ -67,6 +67,12 @@ streams to upstream unbuffered. Use it for uploads that can exceed `max_request_
 KiB) — a `git push`'s pack data, for example — where the policy decision only needs the request
 line.
 
+The interceptor parses and validates each policed request head strictly before rule matching or
+hook invocation: an HTTP/1.1 request line, one `Host` header, and unambiguous body framing (one
+decimal `Content-Length` or one `Transfer-Encoding: chunked`, never both). Streaming rules accept
+a chunked body with no `Content-Length` and scan chunk framing incrementally without buffering the
+body. Buffered rules reject chunked bodies with `400`.
+
 ## The hook contract
 
 The hook is a subprocess your host runtime supplies. For each dispatched request it receives the
@@ -78,30 +84,35 @@ buffered bytes on stdin and four environment variables identifying which rule fi
 |---|---|
 | Empty | Passthrough: the buffered bytes forward to upstream unchanged |
 | Starts with `HTTP/` | Synthesized response: sent to the guest verbatim, connection closes |
-| Anything else | Modified passthrough: these bytes forward to upstream *instead of* the original request (e.g. with a header stripped) |
+| Anything else | Modified passthrough: these bytes forward to upstream *instead of* the original request (e.g. with a header stripped). The modified request must keep the request line, framing headers, and body bytes unchanged; otherwise it is refused with `400` |
 
 A hook that exits non-zero, or runs past a 90-second timeout, fails the connection closed — no
 partial forward. The hook runs on the host, outside the sandbox's CPU and memory limits, so the
 timeout is the only bound on it; a slow or hung hook costs one host-side task per in-flight
 request, not per guest resource.
 
-**Stdin may contain pipelined trailing bytes.** On a passthrough or modified-passthrough verdict,
-the entire accumulated buffer — not just the matched request — forwards to upstream. If a guest
-pipelines a second request into the same TLS record as the first (request head + body immediately
-followed by another request line), those trailing bytes ride upstream unpoliced along with the
-approved request, and state then latches to `Disabled` for the rest of the connection. The hook
-receives this same buffer on stdin, so it is the hook's responsibility to detect and reject
-pipelined trailing content if that matters for your policy — this is a facet of the
-single-request-per-connection design described below, not a bug that will be fixed underneath you.
+**Policed connections enforce one framed request.** The hook receives the complete request head
+and, for streaming rules, the body prefix buffered so far — never bytes past the request's framed
+end. Trailing bytes in the same chunk as the request (a pipelined second request, a body longer
+than `Content-Length`, or bytes after the chunked terminator) are refused with `400` and never
+forwarded; a chunk that completes before its end is not forwarded at all. On streaming rules the
+incremental scanner stops exactly at `0\r\n\r\n`, and that exact chunk is forwarded as the final
+request bytes.
 
 ## Fail-closed behavior
 
 | Guest input on a policed host | Result |
 |---|---|
-| Unparseable / non-HTTP request line | `400`, connection closes |
+| Malformed request line or header block (bare LF/CR, obs-fold, invalid tokens, control bytes) | `400`, connection closes |
+| Missing, duplicate, or invalid `Host`; duplicate `Content-Length` or `Transfer-Encoding`; both framing headers; unsupported transfer coding | `400`, connection closes |
 | Method or path matches no rule (including absolute-form targets) | `403`, connection closes |
+| Chunked body on a buffered rule | `400`, connection closes before hook invocation |
+| Malformed chunk framing, chunk extension, trailer, missing terminator, or bytes after `0\r\n\r\n` | `400`, connection closes; the offending chunk is not forwarded |
 | Request head arrives split across TLS records | Held and reassembled — never forwarded early |
+| Body exceeds `Content-Length`, or guest pipelines a second request in the same chunk | `400`, connection closes; nothing from the offending chunk forwards |
 | Matched request exceeds `max_request_bytes` (non-streaming rule) | `413`, connection closes |
+| Later guest plaintext after the request completed | Connection closes fail-closed before secret substitution; nothing forwards |
+| Guest FIN with an incomplete streaming body | Connection closes fail-closed |
 | Hook exits non-zero or exceeds the 90s timeout | Connection closes, nothing forwarded |
 
 Every one of these closes the connection rather than forwarding with the placeholder already
@@ -110,10 +121,12 @@ as if unpoliced — because by the time interception sees the bytes, [Secrets](/
 substitution has already run.
 
 Interception is per-connection state: a bypassed, refused, or hook-approved request never affects
-a different connection. HTTP/1.1 keep-alive connections are effectively single-request on a
-policed host once a rule has dispatched — the next request on the same TCP connection is not
-re-inspected — so if your workload needs several intercepted requests back-to-back, expect one
-connection per request rather than reusing keep-alive.
+a different connection. HTTP/1.1 keep-alive connections are single-request on a policed host: once
+one framed request is approved and completed — a `Content-Length` body or a chunked body ending
+exactly at `0\r\n\r\n` — later guest plaintext is refused before secret substitution, regardless
+of whether upstream honors `Connection: close`. The server response continues to reach the guest
+until upstream EOF, including after a guest FIN or TLS `close_notify` once the request is
+complete. Hosts with no rule keep forwarding multiple requests on one connection.
 
 ## HTTP/2
 
@@ -130,6 +143,14 @@ TLS-intercepted route on that engine downgrades to `http/1.1`, including hosts n
 practice this is rarely observable, since HTTP/1.1 fallback is near-universal, but an HTTP/2-only
 upstream on an unpoliced host will fail its handshake while interception is active elsewhere on
 the same engine.
+
+## Rust extension seam compatibility
+
+The public `RequestAction` enum adds `ForwardCurrentFinal` and `ForwardOwnedFinal` for the exact
+end of an allowed request. Host adapters that match `RequestAction` exhaustively must handle both
+final variants. `ForwardCurrentFinal` writes the current chunk and `ForwardOwnedFinal` writes the
+supplied bytes as the connection's last allowed request bytes; core then refuses later guest
+plaintext before secret substitution while continuing to deliver the server response.
 
 ## Scope
 

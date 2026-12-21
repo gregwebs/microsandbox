@@ -652,16 +652,20 @@ pub(crate) async fn intercept_relay(
     // Phase 2: Bidirectional plaintext relay.
     let mut server_buf = vec![0u8; RELAY_BUF_SIZE];
     let mut plaintext_buf = vec![0u8; RELAY_BUF_SIZE];
+    let mut request_complete = false;
 
     // Drain any application data already buffered during the TLS handshake.
     // In TLS 1.3, the client sends Finished + application data in the same
     // flight, so process_new_packets() during the handshake loop may have
     // already decrypted the first HTTP request into the plaintext buffer.
+    let mut guest_eof = false;
     match forward_plaintext(
         &mut guest_tls,
         &mut server_tls,
         &mut secrets_handler,
         request_stream.as_deref_mut(),
+        &mut request_complete,
+        &mut guest_eof,
         &shared,
         &mut plaintext_buf,
         &to_smoltcp,
@@ -671,7 +675,13 @@ pub(crate) async fn intercept_relay(
     .await
     {
         Ok(true) => return Ok(()),
-        Ok(false) => {}
+        Ok(false) => {
+            // A close_notify in the same flight as the handshake finished is
+            // still guest EOF: finish the guest half before the main loop.
+            if guest_eof && finish_guest_half(&mut request_stream, &mut server_tls).await? {
+                return Ok(());
+            }
+        }
         Err(error) => {
             flush_to_guest(&mut guest_tls, &to_smoltcp, &shared, &mut tls_buf).await?;
             return Err(error);
@@ -679,7 +689,6 @@ pub(crate) async fn intercept_relay(
     }
 
     let mut upstream_response_started = false;
-    let mut guest_eof = false;
     loop {
         tokio::select! {
             // Guest → server: receive encrypted, decrypt, forward plaintext.
@@ -693,10 +702,7 @@ pub(crate) async fn intercept_relay(
                     // with its own close_notify, ending the relay.)
                     None => {
                         guest_eof = true;
-                        // EOF has no extension callback. Drop held request state
-                        // before continuing the server-to-guest half of the relay.
-                        request_stream = None;
-                        if server_tls.shutdown().await.is_err() {
+                        if finish_guest_half(&mut request_stream, &mut server_tls).await? {
                             break;
                         }
                         continue;
@@ -716,6 +722,8 @@ pub(crate) async fn intercept_relay(
                         &mut server_tls,
                         &mut secrets_handler,
                         request_stream.as_deref_mut(),
+                        &mut request_complete,
+                        &mut guest_eof,
                         &shared,
                         &mut plaintext_buf,
                         &to_smoltcp,
@@ -725,13 +733,23 @@ pub(crate) async fn intercept_relay(
                     .await
                     {
                         Ok(true) => return Ok(()),
-                        Ok(false) => {}
+                        Ok(false) => {
+                            if guest_eof {
+                                break;
+                            }
+                        }
                         Err(error) => {
                             flush_to_guest(&mut guest_tls, &to_smoltcp, &shared, &mut tls_buf)
                                 .await?;
                             return Err(error);
                         }
                     }
+                }
+                if guest_eof {
+                    if finish_guest_half(&mut request_stream, &mut server_tls).await? {
+                        return Ok(());
+                    }
+                    continue;
                 }
             }
 
@@ -819,14 +837,20 @@ pub(crate) async fn read_client_hello(
 /// post-substitution request action.
 ///
 /// Returns `true` when the relay was terminated by a synthetic response
-/// (the caller must stop relaying). The no-extension branch is byte-for-byte
-/// the previous behavior: `request_stream.is_none()` forwards as before.
+/// (the caller must stop relaying). Sets `*guest_eof` when the guest sent a
+/// clean TLS `close_notify` (all decrypted plaintext consumed), so the relay
+/// can finish the guest half fail-closed on an incomplete request instead of
+/// hanging on the still-open TCP channel. The no-extension branch is
+/// byte-for-byte the previous behavior: `request_stream.is_none()` forwards as
+/// before.
 #[allow(clippy::too_many_arguments)]
 async fn forward_plaintext(
     guest_tls: &mut rustls::ServerConnection,
     server_tls: &mut tokio_rustls::client::TlsStream<TcpStream>,
     secrets_handler: &mut SecretsHandler,
     mut request_stream: Option<&mut (dyn AuthorizedRouteRequestStream + '_)>,
+    request_complete: &mut bool,
+    guest_eof: &mut bool,
     shared: &SharedState,
     buf: &mut [u8],
     to_smoltcp: &mpsc::Sender<Bytes>,
@@ -837,11 +861,26 @@ async fn forward_plaintext(
 
     loop {
         let n = match guest_tls.reader().read(buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                // A clean TLS close_notify is guest EOF, distinct from a
+                // `WouldBlock` that merely means "no more plaintext yet".
+                *guest_eof = true;
+                break;
+            }
             Ok(n) => n,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
             Err(e) => return Err(e),
         };
+
+        // Refuse later guest plaintext before secret substitution or any
+        // upstream write, including bytes coalesced into the same TLS record
+        // as the request's terminating boundary.
+        if *request_complete {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "guest plaintext after single request completed",
+            ));
+        }
 
         // The default path (no request extension) is the existing direct
         // forwarding, unchanged.
@@ -917,7 +956,10 @@ async fn forward_plaintext(
         )
         .await?
         {
-            RequestDispatch::Continue { wrote } => wrote_plaintext |= wrote,
+            RequestDispatch::Continue { wrote, complete } => {
+                wrote_plaintext |= wrote;
+                *request_complete |= complete;
+            }
             RequestDispatch::RespondAndClose(response) => {
                 if wrote_plaintext {
                     server_tls.flush().await?;
@@ -937,10 +979,33 @@ async fn forward_plaintext(
     Ok(false)
 }
 
+/// Finish the guest half of the relay after a TCP FIN or a clean TLS
+/// `close_notify`.
+///
+/// An incomplete intercepted request fails the relay closed (the extension
+/// returns an error). A completed request — or a connection with no request
+/// extension — drops the held request state and shuts the server half down so
+/// the server response can still drain to the guest until upstream EOF.
+/// Returns `Ok(true)` when the server half is already closed and the caller
+/// should end the relay.
+async fn finish_guest_half(
+    request_stream: &mut Option<Box<dyn AuthorizedRouteRequestStream + '_>>,
+    server_tls: &mut tokio_rustls::client::TlsStream<TcpStream>,
+) -> io::Result<bool> {
+    if let Some(stream) = request_stream.as_mut()
+        && let Err(error) = stream.finish_on_guest_eof().await
+    {
+        return Err(error);
+    }
+    *request_stream = None;
+    Ok(server_tls.shutdown().await.is_err())
+}
+
 /// The local result of one applied request action.
 enum RequestDispatch {
-    /// Forwarding continues; `wrote` records whether upstream bytes were sent.
-    Continue { wrote: bool },
+    /// Forwarding continues; `wrote` records whether upstream bytes were sent
+    /// and `complete` marks the last allowed bytes of the single request.
+    Continue { wrote: bool, complete: bool },
     /// A synthetic response must be sent to the guest and the relay terminated.
     RespondAndClose(Vec<u8>),
 }
@@ -983,15 +1048,48 @@ async fn dispatch_request_action<W: AsyncWrite + Unpin>(
     match request_stream.process(chunk).await? {
         RequestAction::ForwardCurrent => {
             upstream.write_all(chunk).await?;
-            Ok(RequestDispatch::Continue { wrote: true })
+            Ok(RequestDispatch::Continue {
+                wrote: true,
+                complete: false,
+            })
         }
-        RequestAction::Hold => Ok(RequestDispatch::Continue { wrote: false }),
+        RequestAction::ForwardCurrentFinal => {
+            upstream.write_all(chunk).await?;
+            Ok(RequestDispatch::Continue {
+                wrote: true,
+                complete: true,
+            })
+        }
+        RequestAction::Hold => Ok(RequestDispatch::Continue {
+            wrote: false,
+            complete: false,
+        }),
         RequestAction::ForwardOwned(bytes) => {
             if bytes.is_empty() {
-                Ok(RequestDispatch::Continue { wrote: false })
+                Ok(RequestDispatch::Continue {
+                    wrote: false,
+                    complete: false,
+                })
             } else {
                 upstream.write_all(&bytes).await?;
-                Ok(RequestDispatch::Continue { wrote: true })
+                Ok(RequestDispatch::Continue {
+                    wrote: true,
+                    complete: false,
+                })
+            }
+        }
+        RequestAction::ForwardOwnedFinal(bytes) => {
+            if bytes.is_empty() {
+                Ok(RequestDispatch::Continue {
+                    wrote: false,
+                    complete: true,
+                })
+            } else {
+                upstream.write_all(&bytes).await?;
+                Ok(RequestDispatch::Continue {
+                    wrote: true,
+                    complete: true,
+                })
             }
         }
         RequestAction::RespondAndClose(response) => Ok(RequestDispatch::RespondAndClose(response)),
@@ -2826,6 +2924,670 @@ mod tests {
         drop(from_tx);
         relay.await.unwrap().unwrap();
         server.await.unwrap().unwrap();
+    }
+
+    fn relay_intercept_config(
+        dispatch_on_headers: bool,
+        max_request_bytes: usize,
+    ) -> InterceptConfig {
+        InterceptConfig {
+            rules: vec![InterceptRule {
+                host: "example.com".into(),
+                method: if dispatch_on_headers { "POST" } else { "GET" }.into(),
+                path_prefix: if dispatch_on_headers {
+                    "/pack"
+                } else {
+                    "/allowed"
+                }
+                .into(),
+                dispatch_on_headers,
+            }],
+            hook: Some(vec!["/bin/cat".to_string()]),
+            max_request_bytes,
+        }
+    }
+
+    async fn start_intercept_relay(
+        upstream: SocketAddr,
+        config: InterceptConfig,
+        secrets: SecretsConfig,
+    ) -> (
+        rustls::ClientConnection,
+        mpsc::Sender<Bytes>,
+        mpsc::Receiver<Bytes>,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls_state = test_tls_state(secrets);
+        let (from_tx, from_rx) = mpsc::channel(8);
+        let (to_tx, mut to_rx) = mpsc::channel(8);
+        let mut client = guest_client(&tls_state);
+        send_client_tls_output(&mut client, &from_tx).await;
+        let snapshot = PolicySnapshot::initial(Arc::new(NetworkPolicy::none()));
+        let extensions = NetworkExtensions::new()
+            .with_authorized_requests(Arc::new(InterceptExtension::new(config)));
+        let relay = tokio::spawn(intercept_relay(
+            "203.0.113.10:443".parse().unwrap(),
+            "203.0.113.10:443".parse().unwrap(),
+            UpstreamTcpTarget::direct(upstream),
+            "example.com",
+            false,
+            false,
+            snapshot,
+            Vec::new(),
+            from_rx,
+            to_tx,
+            Arc::new(SharedState::new(8)),
+            tls_state,
+            Arc::new(ProxyConnectState::new()),
+            extensions,
+            None,
+            None,
+        ));
+        complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
+        (client, from_tx, to_rx, relay)
+    }
+
+    async fn spawn_upstream_collecting_sink() -> (
+        SocketAddr,
+        mpsc::UnboundedReceiver<Vec<u8>>,
+        oneshot::Receiver<Vec<u8>>,
+        tokio::task::JoinHandle<io::Result<()>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
+        let (all_tx, all_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let stream = accept_with_deadline(listener).await?;
+            let mut stream = TlsAcceptor::from(upstream_server_config())
+                .accept(stream)
+                .await?;
+            let mut all = Vec::new();
+            let mut buf = [0_u8; RELAY_BUF_SIZE];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let chunk = buf[..n].to_vec();
+                        all.extend_from_slice(&chunk);
+                        let _ = chunk_tx.send(chunk);
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::BrokenPipe
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let _ = all_tx.send(all);
+            Ok(())
+        });
+        (address, chunk_rx, all_rx, server)
+    }
+
+    async fn wait_for_upstream_bytes(
+        chunks: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+        received: &mut Vec<u8>,
+        expected: &[u8],
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !received
+            .windows(expected.len())
+            .any(|window| window == expected)
+        {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let chunk = tokio::time::timeout(remaining, chunks.recv())
+                .await
+                .expect("timed out waiting for upstream bytes")
+                .expect("upstream closed before expected bytes");
+            received.extend_from_slice(&chunk);
+        }
+    }
+
+    fn drain_guest_plaintext(client: &mut rustls::ClientConnection, plain: &mut Vec<u8>) {
+        let mut buf = [0_u8; RELAY_BUF_SIZE];
+        loop {
+            match client.reader().read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => plain.extend_from_slice(&buf[..n]),
+                Err(_) => break,
+            }
+        }
+    }
+
+    async fn read_guest_until(
+        client: &mut rustls::ClientConnection,
+        to_rx: &mut mpsc::Receiver<Bytes>,
+        done: impl Fn(&[u8]) -> bool,
+    ) -> Vec<u8> {
+        let mut plain = Vec::new();
+        while !done(&plain) {
+            let Some(bytes) = to_rx.recv().await else {
+                break;
+            };
+            let mut input = bytes.as_ref();
+            if client.read_tls(&mut input).is_err() || client.process_new_packets().is_err() {
+                continue;
+            }
+            drain_guest_plaintext(client, &mut plain);
+        }
+        plain
+    }
+
+    async fn read_guest_to_close(
+        client: &mut rustls::ClientConnection,
+        to_rx: &mut mpsc::Receiver<Bytes>,
+    ) -> Vec<u8> {
+        let mut plain = Vec::new();
+        while let Some(bytes) = to_rx.recv().await {
+            let mut input = bytes.as_ref();
+            if client.read_tls(&mut input).is_err() || client.process_new_packets().is_err() {
+                continue;
+            }
+            drain_guest_plaintext(client, &mut plain);
+        }
+        plain
+    }
+
+    #[tokio::test]
+    async fn intercept_relay_refuses_second_request_after_final_and_writes_nothing_for_it() {
+        let (upstream, mut chunks, all_rx, server) = spawn_upstream_collecting_sink().await;
+        let (mut client, from_tx, _to_rx, relay) = start_intercept_relay(
+            upstream,
+            relay_intercept_config(false, 64 * 1024),
+            host_bound_secret_config(),
+        )
+        .await;
+
+        let first = b"GET /allowed HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        client.writer().write_all(first).unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+        let mut first_seen = Vec::new();
+        wait_for_upstream_bytes(&mut chunks, &mut first_seen, first).await;
+        assert_eq!(first_seen, first);
+
+        let second =
+            b"GET /denied HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer $MSB_KEY\r\n\r\n";
+        client.writer().write_all(second).unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+
+        let result = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not refuse the second request")
+            .unwrap();
+        assert!(result.is_err(), "later guest plaintext must fail closed");
+        drop(from_tx);
+
+        let all = tokio::time::timeout(Duration::from_secs(5), all_rx)
+            .await
+            .expect("upstream sink did not finish")
+            .unwrap();
+        assert_eq!(
+            all, first,
+            "nothing from the second request may reach upstream"
+        );
+        assert!(
+            !all.windows(b"real-secret-value".len())
+                .any(|window| window == b"real-secret-value"),
+            "the secret guard must reject before substitution"
+        );
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn intercept_relay_upstream_ignoring_connection_close_delivers_first_response_then_refuses_second_request()
+     {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+        let (first_tx, first_rx) = oneshot::channel();
+        let (all_tx, all_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let stream = accept_with_deadline(listener).await.unwrap();
+            let mut stream = TlsAcceptor::from(upstream_server_config())
+                .accept(stream)
+                .await
+                .unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0_u8; RELAY_BUF_SIZE];
+            while find_subsequence_local(&received, b"\r\n\r\n").is_none() {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(n > 0, "upstream request head closed early");
+                received.extend_from_slice(&buf[..n]);
+            }
+            let _ = first_tx.send(());
+            stream.write_all(response).await.unwrap();
+            stream.flush().await.unwrap();
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = all_tx.send(received);
+        });
+
+        let (mut client, from_tx, mut to_rx, relay) = start_intercept_relay(
+            upstream,
+            relay_intercept_config(false, 64 * 1024),
+            SecretsConfig::default(),
+        )
+        .await;
+        let first = b"GET /allowed HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n";
+        client.writer().write_all(first).unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+        tokio::time::timeout(Duration::from_secs(5), first_rx)
+            .await
+            .expect("upstream did not receive first request")
+            .unwrap();
+
+        let guest_response = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_guest_until(&mut client, &mut to_rx, |plain| {
+                plain
+                    .windows(response.len())
+                    .any(|window| window == response)
+            }),
+        )
+        .await
+        .expect("guest did not receive the first response");
+        assert!(
+            guest_response
+                .windows(response.len())
+                .any(|window| window == response),
+            "response must be delivered even while upstream keeps the connection open"
+        );
+
+        let second = b"GET /second HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        client.writer().write_all(second).unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not refuse the second request")
+            .unwrap();
+        assert!(result.is_err());
+        drop(from_tx);
+
+        let all = tokio::time::timeout(Duration::from_secs(5), all_rx)
+            .await
+            .expect("upstream did not finish")
+            .unwrap();
+        assert_eq!(all, first, "the second request must not reach upstream");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn intercept_relay_guest_fin_after_completed_request_still_delivers_server_response() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (upstream, upstream_request, release_tx, server) =
+            spawn_upstream_after_eof(response).await;
+        let (mut client, from_tx, mut to_rx, relay) = start_intercept_relay(
+            upstream,
+            relay_intercept_config(false, 64 * 1024),
+            SecretsConfig::default(),
+        )
+        .await;
+
+        let request = b"GET /allowed HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        client.writer().write_all(request).unwrap();
+        client.send_close_notify();
+        send_client_tls_output(&mut client, &from_tx).await;
+        drop(from_tx);
+
+        let received = tokio::time::timeout(Duration::from_secs(5), upstream_request)
+            .await
+            .expect("upstream did not observe guest EOF")
+            .unwrap();
+        assert_eq!(received, request);
+        release_tx.send(()).unwrap();
+
+        let guest_response = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_guest_to_close(&mut client, &mut to_rx),
+        )
+        .await
+        .expect("guest did not receive the server response after FIN");
+        assert!(
+            guest_response
+                .windows(response.len())
+                .any(|window| window == response),
+            "server response must reach guest after a completed request and guest FIN"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not finish")
+            .unwrap();
+        assert!(result.is_ok());
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn intercept_relay_pipelined_second_request_in_same_tls_record_never_leaks() {
+        let (upstream, _chunks, all_rx, server) = spawn_upstream_collecting_sink().await;
+        let (mut client, from_tx, mut to_rx, relay) = start_intercept_relay(
+            upstream,
+            relay_intercept_config(false, 64 * 1024),
+            SecretsConfig::default(),
+        )
+        .await;
+
+        let pipelined = b"GET /allowed HTTP/1.1\r\nHost: example.com\r\n\r\nGET /denied HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer REAL_TOKEN_SENTINEL\r\n\r\n";
+        client.writer().write_all(pipelined).unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_guest_until(&mut client, &mut to_rx, |plain| {
+                plain.windows(4).any(|window| window == b"\r\n\r\n")
+            }),
+        )
+        .await
+        .expect("guest did not receive the refusal");
+        assert!(
+            response.starts_with(b"HTTP/1.1 400"),
+            "pipelined bytes must be refused: {:?}",
+            String::from_utf8_lossy(&response)
+        );
+        assert!(
+            !response
+                .windows(b"REAL_TOKEN_SENTINEL".len())
+                .any(|window| window == b"REAL_TOKEN_SENTINEL"),
+            "refusal must never echo request bytes"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not finish")
+            .unwrap();
+        assert!(result.is_ok(), "synthetic refusal ends the relay cleanly");
+        drop(from_tx);
+
+        let all = tokio::time::timeout(Duration::from_secs(5), all_rx)
+            .await
+            .expect("upstream sink did not finish")
+            .unwrap();
+        assert!(
+            all.is_empty(),
+            "no bytes may reach upstream for pipelined input"
+        );
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn intercept_relay_streaming_chunked_upload_then_second_request_is_blocked() {
+        let (upstream, mut chunks, all_rx, server) = spawn_upstream_collecting_sink().await;
+        let (mut client, from_tx, _to_rx, relay) = start_intercept_relay(
+            upstream,
+            relay_intercept_config(true, 1024),
+            SecretsConfig::default(),
+        )
+        .await;
+
+        let head =
+            b"POST /pack HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n";
+        client.writer().write_all(head).unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+        let mut upstream_seen = Vec::new();
+        wait_for_upstream_bytes(&mut chunks, &mut upstream_seen, head).await;
+
+        let payload = vec![b'p'; 4096];
+        let mut expected = head.to_vec();
+        for _ in 0..3 {
+            let mut chunk = Vec::new();
+            chunk.extend_from_slice(b"1000\r\n");
+            chunk.extend_from_slice(&payload);
+            chunk.extend_from_slice(b"\r\n");
+            client.writer().write_all(&chunk).unwrap();
+            send_client_tls_output(&mut client, &from_tx).await;
+            expected.extend_from_slice(&chunk);
+        }
+        client.writer().write_all(b"0\r\n\r\n").unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+        expected.extend_from_slice(b"0\r\n\r\n");
+        wait_for_upstream_bytes(&mut chunks, &mut upstream_seen, &expected).await;
+        assert_eq!(upstream_seen, expected);
+
+        let second = b"GET /second HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        client.writer().write_all(second).unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not refuse the second request")
+            .unwrap();
+        assert!(result.is_err());
+        drop(from_tx);
+
+        let all = tokio::time::timeout(Duration::from_secs(5), all_rx)
+            .await
+            .expect("upstream sink did not finish")
+            .unwrap();
+        assert_eq!(all, expected);
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn intercept_relay_incomplete_chunked_at_guest_eof_fails_closed() {
+        let (upstream, mut chunks, all_rx, server) = spawn_upstream_collecting_sink().await;
+        let (mut client, from_tx, _to_rx, relay) = start_intercept_relay(
+            upstream,
+            relay_intercept_config(true, 1024),
+            SecretsConfig::default(),
+        )
+        .await;
+
+        let partial = b"POST /pack HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npa";
+        client.writer().write_all(partial).unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+        let mut upstream_seen = Vec::new();
+        wait_for_upstream_bytes(&mut chunks, &mut upstream_seen, partial).await;
+
+        client.send_close_notify();
+        send_client_tls_output(&mut client, &from_tx).await;
+        drop(from_tx);
+        let result = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not close on incomplete guest EOF")
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "incomplete chunked request at EOF must fail closed"
+        );
+
+        let all = tokio::time::timeout(Duration::from_secs(5), all_rx)
+            .await
+            .expect("upstream sink did not finish")
+            .unwrap();
+        assert_eq!(all, partial);
+        server.await.unwrap().unwrap();
+    }
+
+    /// A TLS `close_notify` with the TCP channel still open must fail closed,
+    /// not hang: the old code only treated the TCP FIN (`from_smoltcp` EOF)
+    /// as guest EOF, so a close_notify on an incomplete chunked request left
+    /// the relay waiting for a response that could never complete.
+    #[tokio::test]
+    async fn intercept_relay_incomplete_chunked_at_tls_close_notify_fails_closed() {
+        let (upstream, mut chunks, all_rx, server) = spawn_upstream_collecting_sink().await;
+        let (mut client, from_tx, _to_rx, relay) = start_intercept_relay(
+            upstream,
+            relay_intercept_config(true, 1024),
+            SecretsConfig::default(),
+        )
+        .await;
+
+        let partial = b"POST /pack HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n4\r\npa";
+        client.writer().write_all(partial).unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+        let mut upstream_seen = Vec::new();
+        wait_for_upstream_bytes(&mut chunks, &mut upstream_seen, partial).await;
+
+        // close_notify only: keep the TCP channel open so the relay cannot
+        // fall back to the TCP FIN path.
+        client.send_close_notify();
+        send_client_tls_output(&mut client, &from_tx).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not close on TLS close_notify")
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "incomplete chunked request at TLS close_notify must fail closed"
+        );
+
+        let all = tokio::time::timeout(Duration::from_secs(5), all_rx)
+            .await
+            .expect("upstream sink did not finish")
+            .unwrap();
+        assert_eq!(all, partial);
+        server.await.unwrap().unwrap();
+    }
+
+    /// A completed request followed by a TLS `close_notify` (channel still
+    /// open) must still deliver the server response until upstream EOF.
+    #[tokio::test]
+    async fn intercept_relay_tls_close_notify_after_completed_request_delivers_response() {
+        let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        let (upstream, upstream_request, release_tx, server) =
+            spawn_upstream_after_eof(response).await;
+        let (mut client, from_tx, mut to_rx, relay) = start_intercept_relay(
+            upstream,
+            relay_intercept_config(false, 64 * 1024),
+            SecretsConfig::default(),
+        )
+        .await;
+
+        let request = b"GET /allowed HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        client.writer().write_all(request).unwrap();
+        client.send_close_notify();
+        send_client_tls_output(&mut client, &from_tx).await;
+
+        let received = tokio::time::timeout(Duration::from_secs(5), upstream_request)
+            .await
+            .expect("upstream did not observe guest close_notify")
+            .unwrap();
+        assert_eq!(received, request);
+        release_tx.send(()).unwrap();
+
+        let guest_response = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_guest_to_close(&mut client, &mut to_rx),
+        )
+        .await
+        .expect("guest did not receive the server response after close_notify");
+        assert!(
+            guest_response
+                .windows(response.len())
+                .any(|window| window == response),
+            "server response must reach guest after a completed request and TLS close_notify"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not finish")
+            .unwrap();
+        assert!(result.is_ok());
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn dispatch_request_action_marks_final_actions_and_writes_exact_bytes() {
+        let actions = VecDeque::from([
+            RequestAction::ForwardCurrent,
+            RequestAction::Hold,
+            RequestAction::ForwardOwned(b"BC".to_vec()),
+            RequestAction::ForwardCurrentFinal,
+            RequestAction::ForwardOwnedFinal(Vec::new()),
+            RequestAction::ForwardOwnedFinal(b"FG".to_vec()),
+            RequestAction::RespondAndClose(b"HTTP/1.1 403 Forbidden\r\n\r\n".to_vec()),
+        ]);
+        let mut stream = ScriptedRequestStream { actions };
+        let (mut upstream, mut observed) = tokio::io::duplex(64);
+
+        let first = dispatch_request_action(&mut stream, b"A", &mut upstream)
+            .await
+            .unwrap();
+        assert!(matches!(
+            first,
+            RequestDispatch::Continue {
+                wrote: true,
+                complete: false
+            }
+        ));
+        let hold = dispatch_request_action(&mut stream, b"ignored", &mut upstream)
+            .await
+            .unwrap();
+        assert!(matches!(
+            hold,
+            RequestDispatch::Continue {
+                wrote: false,
+                complete: false
+            }
+        ));
+        let owned = dispatch_request_action(&mut stream, b"ignored", &mut upstream)
+            .await
+            .unwrap();
+        assert!(matches!(
+            owned,
+            RequestDispatch::Continue {
+                wrote: true,
+                complete: false
+            }
+        ));
+        let current_final = dispatch_request_action(&mut stream, b"DE", &mut upstream)
+            .await
+            .unwrap();
+        assert!(matches!(
+            current_final,
+            RequestDispatch::Continue {
+                wrote: true,
+                complete: true
+            }
+        ));
+        let empty_final = dispatch_request_action(&mut stream, b"ignored", &mut upstream)
+            .await
+            .unwrap();
+        assert!(matches!(
+            empty_final,
+            RequestDispatch::Continue {
+                wrote: false,
+                complete: true
+            }
+        ));
+        let owned_final = dispatch_request_action(&mut stream, b"ignored", &mut upstream)
+            .await
+            .unwrap();
+        assert!(matches!(
+            owned_final,
+            RequestDispatch::Continue {
+                wrote: true,
+                complete: true
+            }
+        ));
+        let close = dispatch_request_action(&mut stream, b"ignored", &mut upstream)
+            .await
+            .unwrap();
+        match close {
+            RequestDispatch::RespondAndClose(response) => {
+                assert_eq!(response, b"HTTP/1.1 403 Forbidden\r\n\r\n");
+            }
+            _ => panic!("expected RespondAndClose"),
+        }
+
+        let mut forwarded = vec![0_u8; 7];
+        observed.read_exact(&mut forwarded).await.unwrap();
+        assert_eq!(forwarded, b"ABCDEFG");
+    }
+
+    fn find_subsequence_local(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
     }
 
     #[tokio::test]

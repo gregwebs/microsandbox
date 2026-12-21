@@ -75,6 +75,25 @@ ALPN to `http/1.1`, so HTTP/2-capable clients and servers downgrade cleanly inst
 framing the interceptor's HTTP/1.1 parser can't read. Note that an `intercept` config with
 `tls.enabled = false` is inert: interception runs inside the TLS-intercepting proxy.
 
+Policed request heads are parsed strictly before rule matching or hook invocation (HTTP/1.1
+request line, one valid `Host`, and a single framing header). Bare LF/CR, obs-fold, invalid tokens,
+control bytes, duplicate `Host`/`Content-Length`/`Transfer-Encoding`, `Content-Length` with
+`Transfer-Encoding`, unsupported transfer codings, and malformed chunk framing fail closed with a
+fixed `400` that never echoes request bytes. Streaming rules support chunked uploads without
+buffering the body and stop exactly at the `0\r\n\r\n` boundary; buffered rules reject chunked
+bodies with `400` before the hook runs. Hook-modified requests must preserve the request line,
+framing headers, and body bytes.
+
+Policed connections enforce one framed request in the proxy itself: body bytes past the exact
+`Content-Length` or chunked terminator boundary are refused without forwarding, later guest
+plaintext fails closed before secret substitution or upstream write regardless of upstream
+`Connection: close`, and incomplete streaming bodies at guest EOF fail closed. The server response
+still reaches the guest until upstream EOF, including after a guest FIN/TLS `close_notify` once the
+request is complete. Hosts with no intercept rule keep the multi-request zero-copy path.
+
+The public `RequestAction` enum adds `ForwardCurrentFinal` and `ForwardOwnedFinal`; host adapters
+that match it exhaustively must handle both final variants.
+
 See [Request interception](/sandboxes/intercept).
 
 ### TLS without SNI
