@@ -108,7 +108,7 @@ msb create python --name shared-worker --deployment-profile multi-tenant
 
 <Accordion title="Deployment restrictions and operator settings">
 
-In `multi-tenant` mode, traffic must pass both the platform's public-network policy and the sandbox's policy. The runtime ignores sandbox DNS and interface overrides and disables host CA import and published ports. Active TLS interception is refused during network initialization, so a sandbox that enables interception cannot start in this profile. Auto-publish is disabled, file-backed secrets are removed, and header credentials are stripped from both the stored configuration and resolved launch inputs. Inline environment-backed secrets remain available. The sandbox cannot relax these restrictions.
+In `multi-tenant` mode, traffic must pass both the platform's public-network policy and the sandbox's policy. The runtime ignores sandbox DNS and interface overrides and disables host CA import and published ports. Active request interception (`network.intercept`) is refused during network initialization, so a sandbox that enables it cannot start in this profile. See [Request interception](/sandboxes/intercept). Auto-publish is disabled, file-backed secrets are removed, and header credentials are stripped from both the stored configuration and resolved launch inputs. Inline environment-backed secrets remain available. The sandbox cannot relax these restrictions.
 
 The sandbox DNS gateway uses public resolvers by default on supporting runtimes. Older runtimes use host DNS when no list is configured. Operators can choose resolvers with [`dns.nameservers`](/configuration#dns).
 

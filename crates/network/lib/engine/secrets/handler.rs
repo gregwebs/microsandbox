@@ -1255,10 +1255,11 @@ impl SecretsHandler {
     }
 
     fn reject_malformed_http_head(&mut self) -> SecretViolationAction {
-        if self.http1_requests == 0 {
+        let first_request = self.http1_requests == 0;
+        if first_request {
             self.http1_requests = 1;
         }
-        self.http1_bad_request = true;
+        self.http1_bad_request = first_request;
         self.http_pending.clear();
         SecretViolationAction::Block
     }
@@ -1337,6 +1338,16 @@ impl SecretsHandler {
         &mut self,
         data: &'a [u8],
     ) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
+        if let Some(boundary) = find_header_boundary(data) {
+            let header_bytes = &data[..boundary];
+            if !skip_leading_empty_http_lines(header_bytes).is_empty()
+                && looks_like_http_request_prefix(header_bytes)
+                && !first_line_is_not_http_request(header_bytes)
+                && !http_header_names_are_valid(header_bytes)
+            {
+                return Err(self.reject_malformed_http_head());
+            }
+        }
         self.http1_requests = self.http1_requests.saturating_add(1);
         self.http1_response_allowed =
             self.http1_requests == 1 && classify_http_request(data) == Some(true);
@@ -3395,6 +3406,29 @@ pub(crate) fn skip_leading_empty_http_lines(mut data: &[u8]) -> &[u8] {
     data
 }
 
+fn http_header_names_are_valid(headers: &[u8]) -> bool {
+    let headers = skip_leading_empty_http_lines(headers);
+    let Ok(headers) = std::str::from_utf8(headers) else {
+        return false;
+    };
+    let mut lines = headers.split("\r\n");
+    if lines.next().is_none() {
+        return false;
+    }
+    for line in lines {
+        if line.is_empty() {
+            return true;
+        }
+        let Some((name, _value)) = line.split_once(':') else {
+            return false;
+        };
+        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_http_token_byte(byte: u8) -> bool {
     matches!(
         byte,
@@ -4653,6 +4687,9 @@ where
                 }
                 if state.line.ends_with(b"\r\n") {
                     let line = &state.line[..state.line.len() - 2];
+                    if line.contains(&b'\r') || line.contains(&b'\n') {
+                        return Err(SecretViolationAction::Block);
+                    }
                     let size = parse_chunk_size(line)?;
                     // Emit the complete bounded line before clearing it so a
                     // placeholder split across network reads is still scanned
@@ -4703,6 +4740,20 @@ where
                     return Err(SecretViolationAction::Block);
                 }
                 if state.line.ends_with(b"\r\n") {
+                    let content = &state.line[..state.line.len() - 2];
+                    if content.contains(&b'\r') || content.contains(&b'\n') {
+                        return Err(SecretViolationAction::Block);
+                    }
+                    if !content.is_empty() {
+                        let text = std::str::from_utf8(content)
+                            .map_err(|_| SecretViolationAction::Block)?;
+                        let Some((name, _)) = text.split_once(':') else {
+                            return Err(SecretViolationAction::Block);
+                        };
+                        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+                            return Err(SecretViolationAction::Block);
+                        }
+                    }
                     let is_empty = state.line.len() == 2;
                     on_event(ChunkedBodyEvent::TrailerLine(&state.line))?;
                     state.line.clear();
@@ -11578,6 +11629,134 @@ mod tests {
             assert!(output.ends_with(body), "body bytes must be preserved");
             assert!(handler.http1_bad_request_response().is_none());
         }
+    }
+
+    #[test]
+    fn whitespace_before_colon_in_header_names_is_rejected_in_every_mode() {
+        let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
+        secret.passthrough_hosts = vec![HostPattern::Exact("api.openai.com".into())];
+        let config = make_config(vec![secret]);
+        let cases: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nHost: api.openai.com\r\nContent-Length : 0\r\nAuthorization: Bearer $KEY\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding : chunked\r\nAuthorization: Bearer $KEY\r\n\r\n0\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: api.openai.com\r\nX-Header : value\r\nAuthorization: Bearer $KEY\r\n\r\n",
+        ];
+
+        for require_http in [false, true] {
+            for request in cases {
+                let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
+                if require_http {
+                    handler = handler.with_require_http(true);
+                }
+                assert_eq!(
+                    handler.substitute(request).unwrap_err(),
+                    SecretViolationAction::Block,
+                    "request {:?} must be rejected (require_http={require_http})",
+                    String::from_utf8_lossy(request)
+                );
+                let response = handler
+                    .http1_bad_request_response()
+                    .expect("malformed header name must produce a first-request 400");
+                let text = String::from_utf8_lossy(&response);
+                assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+                assert!(!text.contains("real-secret"));
+            }
+        }
+    }
+
+    #[test]
+    fn credentialed_smuggling_with_whitespace_before_colon_is_blocked() {
+        let mut handler = creds_handler(vec![resolved_credential("sk-secret")], 443);
+        let request = b"GET /first HTTP/1.1\r\nHost: api.example.com\r\nContent-Length : 0\r\n\r\nGET /second HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
+        assert_eq!(
+            handler.substitute(request).unwrap_err(),
+            SecretViolationAction::Block
+        );
+        let response = handler
+            .http1_bad_request_response()
+            .expect("malformed credentialed request must produce a first-request 400");
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+        assert!(!text.contains("sk-secret"));
+    }
+
+    #[test]
+    fn chunked_bare_cr_lf_in_metadata_is_rejected() {
+        let cases: &[&[u8]] = &[
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n5;ext\nfoo\r\nhello\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n5;ext\rfoo\r\nhello\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: a\nb\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: a\rb\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer : a\r\n\r\n",
+        ];
+
+        for body_substitution in [false, true] {
+            for request in cases {
+                let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
+                secret.substitution.body = body_substitution;
+                let config = make_config(vec![secret]);
+                let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
+                assert_eq!(
+                    handler.substitute(request).unwrap_err(),
+                    SecretViolationAction::Block,
+                    "request {:?} must be rejected (body_substitution={body_substitution})",
+                    String::from_utf8_lossy(request)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn valid_chunked_extensions_and_trailers_still_pass() {
+        let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
+        secret.substitution.body = true;
+        let config = make_config(vec![secret]);
+        let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
+
+        let input = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n4;foo=bar\r\n$KEY\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let output = handler.substitute(input).unwrap().into_owned();
+        assert!(!output.windows(b"$KEY".len()).any(|w| w == b"$KEY"));
+        let text = String::from_utf8_lossy(&output);
+        assert!(text.contains("X-Trailer: ok\r\n\r\n"), "{text}");
+        let (_, body) = split_http_body(&output);
+        let (decoded, trailers, consumed) = decode_chunked_payload(body);
+        assert_eq!(decoded, b"real-secret");
+        assert_eq!(trailers, b"X-Trailer: ok\r\n\r\n");
+        assert_eq!(consumed, body.len());
+
+        let mut header_secret = make_secret("$KEY", "real-secret", "api.openai.com");
+        header_secret.substitution.body = false;
+        let header_config = make_config(vec![header_secret]);
+        let mut passthrough = SecretsHandler::new(&header_config, "api.openai.com", true);
+        let input = b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer $KEY\r\nTransfer-Encoding: chunked\r\n\r\n5;foo=bar\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n";
+        let output = passthrough.substitute(input).unwrap();
+        let text = String::from_utf8_lossy(&output);
+        assert!(
+            text.contains("Authorization: Bearer real-secret\r\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("5;foo=bar\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn valid_first_request_then_malformed_second_does_not_emit_400() {
+        let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
+        secret.passthrough_hosts = vec![HostPattern::Exact("api.openai.com".into())];
+        let config = make_config(vec![secret]);
+        let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
+        let input = b"GET /first HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer $KEY\r\n\r\nGET /second HTTP/1.1\nHost: api.openai.com\r\nAuthorization: Bearer $KEY\r\n\r\n";
+        assert_eq!(
+            handler.substitute(input).unwrap_err(),
+            SecretViolationAction::Block
+        );
+        assert!(
+            handler.http1_bad_request_response().is_none(),
+            "a malformed second request must not synthesize a 400 for the first request"
+        );
     }
 
     #[test]

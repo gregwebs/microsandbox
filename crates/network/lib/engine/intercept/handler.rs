@@ -794,7 +794,6 @@ fn parse_body_framing(headers: &[u8]) -> Result<BodyFraming, FramingError> {
             break;
         }
         let (name, value) = line.split_once(':').ok_or(FramingError::Malformed)?;
-        let name = name.trim();
         if name.is_empty() || !name.bytes().all(is_http_token_byte) {
             return Err(FramingError::Malformed);
         }
@@ -881,6 +880,9 @@ fn decode_chunked_body(raw: &[u8], max_decoded: usize) -> Result<DecodedChunked,
         }
         let line = std::str::from_utf8(&raw[position..position + line_len])
             .map_err(|_| FramingError::Malformed)?;
+        if line.as_bytes().contains(&b'\r') || line.as_bytes().contains(&b'\n') {
+            return Err(FramingError::Malformed);
+        }
         let size_part = line.split(';').next().unwrap_or("").trim();
         if size_part.is_empty() || !size_part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(FramingError::Malformed);
@@ -908,12 +910,15 @@ fn decode_chunked_body(raw: &[u8], max_decoded: usize) -> Result<DecodedChunked,
                 if trailer.is_empty() {
                     return Ok(DecodedChunked::Complete { decoded });
                 }
+                if trailer.contains(&b'\r') || trailer.contains(&b'\n') {
+                    return Err(FramingError::Malformed);
+                }
                 let trailer_text =
                     std::str::from_utf8(trailer).map_err(|_| FramingError::Malformed)?;
                 let Some((name, _)) = trailer_text.split_once(':') else {
                     return Err(FramingError::Malformed);
                 };
-                if name.trim().is_empty() || !name.trim().bytes().all(is_http_token_byte) {
+                if name.is_empty() || !name.bytes().all(is_http_token_byte) {
                     return Err(FramingError::Malformed);
                 }
             }
@@ -1041,6 +1046,9 @@ impl ChunkedStream {
                         break;
                     };
                     let content = &raw_line[..raw_line.len() - 2];
+                    if content.contains(&b'\r') || content.contains(&b'\n') {
+                        return Err(FramingError::Malformed);
+                    }
                     let text = std::str::from_utf8(content).map_err(|_| FramingError::Malformed)?;
                     let size_part = text.split(';').next().unwrap_or("").trim();
                     if size_part.is_empty()
@@ -1077,12 +1085,15 @@ impl ChunkedStream {
                     };
                     let content = &raw_line[..raw_line.len() - 2];
                     if !content.is_empty() {
+                        if content.contains(&b'\r') || content.contains(&b'\n') {
+                            return Err(FramingError::Malformed);
+                        }
                         let text =
                             std::str::from_utf8(content).map_err(|_| FramingError::Malformed)?;
                         let Some((name, _)) = text.split_once(':') else {
                             return Err(FramingError::Malformed);
                         };
-                        if name.trim().is_empty() || !name.trim().bytes().all(is_http_token_byte) {
+                        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
                             return Err(FramingError::Malformed);
                         }
                     }
@@ -1752,6 +1763,34 @@ mod tests {
                 b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
                 400,
             ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nContent-Length : 5\r\n\r\nhello",
+                400,
+            ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n",
+                400,
+            ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5;ext\nfoo\r\nhello\r\n0\r\n\r\n",
+                400,
+            ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5;ext\rfoo\r\nhello\r\n0\r\n\r\n",
+                400,
+            ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: a\nb\r\n\r\n",
+                400,
+            ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: a\rb\r\n\r\n",
+                400,
+            ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer : a\r\n\r\n",
+                400,
+            ),
         ];
         for (request, expected_status) in cases {
             let mut i = Interceptor::new(
@@ -1775,6 +1814,72 @@ mod tests {
                 _ => panic!("malformed framing must be refused, not forwarded"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn malformed_chunk_framing_is_refused_on_streaming_path() {
+        let cases: &[&[u8]] = &[
+            b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5;ext\nfoo\r\nhello\r\n0\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5;ext\rfoo\r\nhello\r\n0\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: a\nb\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\nX-Trailer: a\rb\r\n\r\n",
+        ];
+        for request in cases {
+            let mut i = Interceptor::new(
+                cfg(vec![InterceptRule {
+                    host: "api.github.com".into(),
+                    method: "POST".into(),
+                    path_prefix: "/".into(),
+                    dispatch_on_headers: true,
+                }]),
+                "api.github.com",
+            );
+            let verdict = i.process_chunk(request).await.unwrap();
+            match verdict {
+                Verdict::Intercept(response) => assert!(
+                    String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400"),
+                    "unexpected refusal for {:?}",
+                    String::from_utf8_lossy(request)
+                ),
+                _ => panic!("malformed chunk framing must be refused on streaming path"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_chunk_extensions_and_trailers_are_forwarded() {
+        let request = b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5;foo=bar\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n";
+
+        let mut buffered = Interceptor::new(
+            cfg(vec![InterceptRule {
+                host: "api.github.com".into(),
+                method: "POST".into(),
+                path_prefix: "/".into(),
+                dispatch_on_headers: false,
+            }]),
+            "api.github.com",
+        );
+        let verdict = buffered.process_chunk(request).await.unwrap();
+        let Verdict::ForwardBuffered(out) = verdict else {
+            panic!("valid chunked request with extension and trailer must be forwarded");
+        };
+        assert!(String::from_utf8_lossy(&out).ends_with("hello"));
+
+        let mut streaming = Interceptor::new(
+            cfg(vec![InterceptRule {
+                host: "api.github.com".into(),
+                method: "POST".into(),
+                path_prefix: "/".into(),
+                dispatch_on_headers: true,
+            }]),
+            "api.github.com",
+        );
+        let verdict = streaming.process_chunk(request).await.unwrap();
+        let Verdict::ForwardBuffered(out) = verdict else {
+            panic!("valid streaming chunked request must be forwarded");
+        };
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("5;foo=bar\r\nhello\r\n0\r\nX-Trailer: ok\r\n\r\n"));
     }
 
     #[tokio::test]

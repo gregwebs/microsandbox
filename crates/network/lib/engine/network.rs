@@ -215,8 +215,11 @@ pub enum NetworkInitError {
         source: microsandbox_types::SecretConfigError,
     },
 
-    /// Active TLS interception cannot run safely under the multi-tenant profile.
-    #[error("multi-tenant deployment profile does not permit active TLS interception")]
+    /// Active request interception (`network.intercept`) is refused under the
+    /// multi-tenant profile. See [request interception](https://docs.microsandbox.dev/sandboxes/intercept).
+    #[error(
+        "multi-tenant deployment profile refuses active request interception (`network.intercept`); see /sandboxes/intercept"
+    )]
     InterceptUnsupportedUnderMultiTenant,
 
     /// Header credentials were configured while networking is disabled.
