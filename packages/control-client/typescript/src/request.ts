@@ -5,7 +5,7 @@ import { ControlClientError } from "./error.js";
 import {
   jsonBranch, jsonCapabilities, jsonCheckpoint, jsonCpu, jsonDiskCheckpoint,
   jsonDiskCompaction, jsonMemory, jsonNetworkPolicy, jsonPause, jsonRootDisk,
-  jsonRuntimeCapabilities, type JsonReply,
+  jsonRuntimeCapabilities, jsonRuntimeCapabilitiesGenerationThree, type JsonReply,
 } from "./json-reply.js";
 import {
   snapshotChanges, type CheckedControlRequest, type CompatibleControlRequest,
@@ -15,12 +15,14 @@ import {
   CONTROL_GENERATION, checkedUint, decodeBranchResult, decodeCapabilities, decodeCheckpointResult,
   decodeControlError, decodeCpuState, decodeDiskCheckpointState, decodeDiskCompactionResult,
   decodeMemoryState, decodeNetworkPolicyResult, decodePauseState, decodeRootDiskState,
-  decodeRuntimeCapabilities, decodeSecretsResult, type BranchCreate, type BranchResult,
+  decodeRuntimeCapabilities, decodeRuntimeCapabilitiesGenerationThree, decodeSecretsResult,
+  type BranchCreate, type BranchResult,
   type Capabilities, type CheckpointCreate, type CheckpointResult, type CpuState,
   type DiskCheckpointCreate, type DiskCheckpointState, type DiskCompact,
-  type DiskCompactionResult, type MemoryState, type NetworkPolicyResult, type Pause,
-  type PauseState, type RootDiskGrow, type RootDiskState, type RuntimeCapabilities,
-  type SecretChange, type SecretsResult,
+  type DiskCompactionResult, type HostPattern, type MemoryState, type NetworkPolicyReplace,
+  type NetworkPolicyResult, type Pause, type PauseState, type RootDiskGrow, type RootDiskState,
+  type RuntimeCapabilities, type RuntimeCapabilitiesGenerationThree, type SecretChange,
+  type SecretsResult,
 } from "./records.js";
 
 function checked<T>(frame: InboundFrame, name: string, decode: (bytes: Uint8Array) => T, minimum = 1): T {
@@ -51,6 +53,17 @@ export class GetRuntimeCapabilities implements CompatibleControlRequest<RuntimeC
   jsonRequest(): LegacyControlRequest { return { op: "capabilities" }; }
   decodeJson(reply: JsonReply): RuntimeCapabilities {
     return reply.checked(value => jsonRuntimeCapabilities(value.get("capabilities")));
+  }
+}
+export class GetRuntimeCapabilitiesGenerationThree implements CompatibleControlRequest<RuntimeCapabilitiesGenerationThree> {
+  readonly minGeneration = 3;
+  message(): EncodedMessage { return encodedMessage("control.capabilities", encodeRecord({})); }
+  decode(frame: InboundFrame): RuntimeCapabilitiesGenerationThree {
+    return checked(frame, "control.capabilities.result", decodeRuntimeCapabilitiesGenerationThree, 3);
+  }
+  jsonRequest(): LegacyControlRequest { return { op: "capabilities" }; }
+  decodeJson(reply: JsonReply): RuntimeCapabilitiesGenerationThree {
+    return reply.checked(value => jsonRuntimeCapabilitiesGenerationThree(value.get("capabilities")));
   }
 }
 export class GetMemoryState implements CheckedControlRequest<MemoryState> {
@@ -105,6 +118,14 @@ export class UpdateSecrets implements CheckedControlRequest<SecretsResult> {
 
 abstract class GenerationTwoRequest<T> implements CompatibleControlRequest<T> {
   readonly minGeneration = 2;
+  abstract message(): EncodedMessage;
+  abstract decode(frame: InboundFrame): T;
+  abstract jsonRequest(): ExtendedLegacyControlRequest;
+  abstract decodeJson(reply: JsonReply): T;
+}
+
+abstract class GenerationThreeRequest<T> implements CompatibleControlRequest<T> {
+  readonly minGeneration = 3;
   abstract message(): EncodedMessage;
   abstract decode(frame: InboundFrame): T;
   abstract jsonRequest(): ExtendedLegacyControlRequest;
@@ -269,19 +290,35 @@ export class CompactDisks extends GenerationTwoRequest<DiskCompactionResult> {
   }
 }
 
-export class ReplaceNetworkPolicy extends GenerationTwoRequest<NetworkPolicyResult> {
-  readonly policy: NetworkPolicy;
-  constructor(policy: NetworkPolicy) { super(); this.policy = policy; }
-  message(): EncodedMessage { return encodedMessage("control.network-policy.replace", encodeRecord({ policy: this.policy })); }
+export class ReplaceNetworkPolicy extends GenerationThreeRequest<NetworkPolicyResult> {
+  readonly value: NetworkPolicyReplace;
+  constructor(value: NetworkPolicy | NetworkPolicyReplace) {
+    super();
+    const replacement = "policy" in value
+      ? { policy: value.policy, placeholder_passthrough_hosts: value.placeholder_passthrough_hosts }
+      : { policy: value, placeholder_passthrough_hosts: undefined };
+    this.value = {
+      policy: replacement.policy,
+      ...(replacement.placeholder_passthrough_hosts === undefined
+        ? {}
+        : { placeholder_passthrough_hosts: snapshotHostPatterns(replacement.placeholder_passthrough_hosts) }),
+    };
+  }
+  get policy(): NetworkPolicy { return this.value.policy; }
+  message(): EncodedMessage {
+    return encodedMessage("control.network-policy.replace", encodeRecord(compact(this.value)));
+  }
   decode(frame: InboundFrame): NetworkPolicyResult {
     return checked(frame, "control.network-policy.result", bytes => {
       const result = decodeNetworkPolicyResult(bytes);
       // A replacement can never report the launch revision.
       if (result.revision < 2n) throw new WireError("invalid_record");
       return result;
-    }, 2);
+    }, 3);
   }
-  jsonRequest(): ExtendedLegacyControlRequest { return { op: "network_policy_replace", policy: this.policy }; }
+  jsonRequest(): ExtendedLegacyControlRequest {
+    return { op: "network_policy_replace", ...this.value };
+  }
   decodeJson(reply: JsonReply): NetworkPolicyResult {
     return reply.checked(value => {
       const result = jsonNetworkPolicy(value.get("network_policy"));
@@ -290,6 +327,19 @@ export class ReplaceNetworkPolicy extends GenerationTwoRequest<NetworkPolicyResu
       return result;
     });
   }
+}
+
+function snapshotHostPatterns(hosts: readonly HostPattern[]): readonly HostPattern[] {
+  if (!Array.isArray(hosts)) throw new WireError("invalid_record");
+  return hosts.map(value => {
+    if (value === "any") return value;
+    if (value === null || typeof value !== "object" || Array.isArray(value)) throw new WireError("invalid_record");
+    const fields = Object.entries(value);
+    if (fields.length !== 1) throw new WireError("invalid_record");
+    const [kind, pattern] = fields[0]!;
+    if ((kind !== "exact" && kind !== "wildcard") || typeof pattern !== "string") throw new WireError("invalid_record");
+    return kind === "exact" ? { exact: text(pattern) } : { wildcard: text(pattern) };
+  });
 }
 
 function compact<T extends object>(value: T): T {

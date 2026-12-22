@@ -2,9 +2,9 @@ import { ClientError, defaultLimits, type ByteTransport, type ConnectOptions, ty
 import { closeTransport, ControlAttempt, controlError, validateTimeout } from "./attempt.js";
 import type { ControlDialer } from "./dialer.js";
 import { ControlClientError } from "./error.js";
-import { JsonReply, jsonRuntimeCapabilities, type ControlMode } from "./json-reply.js";
+import { JsonReply, jsonRuntimeCapabilitiesGenerationThree, type ControlMode } from "./json-reply.js";
 import { encodeJsonRequest, type ExtendedLegacyControlRequest } from "./legacy-request.js";
-import { DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SETUP_TIMEOUT_MS, type RuntimeCapabilities } from "./records.js";
+import { DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SETUP_TIMEOUT_MS, type RuntimeCapabilitiesGenerationThree } from "./records.js";
 
 /** Shared internal owner used by the explicit adapter and automatic connection. */
 export class JsonSession {
@@ -20,10 +20,10 @@ export class JsonSession {
     this.#closed.abort(new ClientError("closed"));
     await Promise.all([...this.#transports].map(closeTransport));
   }
-  async discover(attempt: ControlAttempt): Promise<{ mode: ControlMode; capabilities: RuntimeCapabilities }> {
+  async discover(attempt: ControlAttempt): Promise<{ mode: ControlMode; capabilities: RuntimeCapabilitiesGenerationThree }> {
     const reply = await this.exchange(encodeJsonRequest({ op: "capabilities" }), attempt, attempt, 64 * 1024);
     const mode = reply.discoveryMode();
-    return { mode, capabilities: jsonRuntimeCapabilities(reply.value.get("capabilities")) };
+    return { mode, capabilities: jsonRuntimeCapabilitiesGenerationThree(reply.value.get("capabilities")) };
   }
   async operation(request: ExtendedLegacyControlRequest, options: RequestOptions = {}): Promise<JsonReply> {
     // Validate and serialize before discovery so unsupported/invalid native

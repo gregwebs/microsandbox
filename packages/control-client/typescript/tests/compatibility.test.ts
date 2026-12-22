@@ -606,11 +606,33 @@ it("writes the pinned network-policy replacement line and requires a new revisio
   await client.close();
 });
 
-it("discovery reports the network-policy capability and routes a generation-one peer to JSON", async () => {
-  for (const [field, expected] of [["", false], [",\"network_policy_update\":true", true], [",\"network_policy_update\":false", false]] as const) {
-    const discovery = JSON.stringify({ ok: true, capabilities: { ...caps, ...(field ? { network_policy_update: field.includes("true") } : {}) } }) + "\n";
+it("carries placeholder passthrough hosts on the JSON replacement line", async () => {
+  const writes: string[] = [];
+  const client = JsonControlClient.fromConnector(jsonDialer([
+    '{"ok":true,"network_policy":{"revision":2}}\n',
+  ], line => writes.push(line)));
+  expect(await client.requestTyped(new ReplaceNetworkPolicy({
+    policy: probePolicy,
+    placeholder_passthrough_hosts: [{ exact: "api.example" }, { wildcard: "*.example" }],
+  }))).toEqual({ revision: 2n });
+  expect(JSON.parse(writes[0]!)).toEqual({
+    op: "network_policy_replace", policy: probePolicy,
+    placeholder_passthrough_hosts: [{ exact: "api.example" }, { wildcard: "*.example" }],
+  });
+  expect(writes[0]).toContain('"placeholder_passthrough_hosts":[{"exact":"api.example"},{"wildcard":"*.example"}]');
+  await client.close();
+});
+
+it("discovery reports generation-three network capabilities and routes a generation-one peer to JSON", async () => {
+  for (const [fields, expected] of [
+    ["", false], [",\"network_policy_update\":true", true],
+    [",\"placeholder_passthrough_update\":true", false],
+    [",\"network_policy_update\":false,\"placeholder_passthrough_update\":true", false],
+  ] as const) {
+    const discovery = JSON.stringify({ ok: true, capabilities: { ...caps, ...(fields ? { network_policy_update: fields.includes("network_policy_update\":true"), placeholder_passthrough_update: fields.includes("placeholder_passthrough_update\":true") } : {}) } }) + "\n";
     const client = await ControlConnection.connectConnector(jsonDialer([discovery, cpu]));
-    expect(client.runtimeCapabilities.network_policy_update).toBe(expected);
+    expect(client.runtimeCapabilitiesGenerationThree.network_policy_update).toBe(expected);
+    expect(client.runtimeCapabilitiesGenerationThree.placeholder_passthrough_update).toBe(fields.includes("placeholder_passthrough_update\":true"));
     await client.close();
   }
 

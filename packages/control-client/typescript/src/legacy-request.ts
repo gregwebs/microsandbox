@@ -1,10 +1,9 @@
 import { ClientError, type OutboundMessage, type Request } from "@microsandbox/protocol-client";
-import type { NetworkPolicy } from "@microsandbox/types";
 import { ControlClientError } from "./error.js";
 import type { JsonReply } from "./json-reply.js";
 import {
   checkedUint, type BranchCreate, type CheckpointCreate, type DiskCheckpointCreate,
-  type DiskCompact, type Pause, type SecretChange,
+  type DiskCompact, type NetworkPolicyReplace, type Pause, type SecretChange,
 } from "./records.js";
 
 /** Existing JSON operation spellings, independent of the CBOR envelope. */
@@ -22,7 +21,7 @@ export type ExtendedLegacyControlRequest = LegacyControlRequest
   | ({ op: "pause_with_guest_flush" } & Required<Pause>)
   | { op: "pause" | "resume" | "pause_state" }
   | { op: "root_disk_grow"; size_bytes: bigint }
-  | { op: "network_policy_replace"; policy: NetworkPolicy }
+  | ({ op: "network_policy_replace" } & NetworkPolicyReplace)
   | ({ op: "disk_compact" } & DiskCompact);
 
 /** Prepared operations can decode either actual response representation. */
@@ -93,7 +92,7 @@ export function encodeJsonRequest(request: ExtendedLegacyControlRequest): Uint8A
     case "pause_with_guest_flush": line = JSON.stringify(request); break;
     case "pause": case "resume": case "pause_state": line = JSON.stringify({ op: request.op }); break;
     case "root_disk_grow": line = '{"op":"root_disk_grow","size_bytes":' + uint(request.size_bytes, 64).toString() + "}"; break;
-    case "network_policy_replace": line = JSON.stringify({ op: request.op, policy: request.policy }); break;
+    case "network_policy_replace": line = JSON.stringify({ op: request.op, policy: request.policy, ...(request.placeholder_passthrough_hosts === undefined ? {} : { placeholder_passthrough_hosts: request.placeholder_passthrough_hosts }) }); break;
     case "disk_compact": {
       const layers = request.layers === undefined ? "" : ',"layers":' + uint(request.layers, 64).toString();
       line = '{"op":"disk_compact","target":' + JSON.stringify(request.target) + layers + ',"dry_run":' + request.dry_run + "}";

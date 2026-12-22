@@ -3,7 +3,8 @@ import { ControlClientError } from "./error.js";
 import { jsonObject, jsonUint, parseJson, type JsonObject, type JsonValue } from "./json-value.js";
 import type {
   BranchResult, Capabilities, CheckpointState, DiskCheckpointState, DiskCompactionResult,
-  NetworkPolicyResult, PauseState, RootDiskState, RuntimeCapabilities, CpuState, MemoryState,
+  NetworkPolicyResult, PauseState, RootDiskState, RuntimeCapabilities,
+  RuntimeCapabilitiesGenerationThree, CpuState, MemoryState,
 } from "./records.js";
 
 export type ControlMode = "cbor" | "json";
@@ -75,7 +76,21 @@ export function jsonRuntimeCapabilities(value: JsonValue | undefined): RuntimeCa
     cpu_resize: boolean("cpu_resize"), memory_resize: boolean("memory_resize"),
     secrets_update: boolean("secrets_update"), checkpoint_create: optional("checkpoint_create"),
     disk_checkpoint_create: optional("disk_checkpoint_create"),
+  };
+}
+export function jsonRuntimeCapabilitiesGenerationThree(value: JsonValue | undefined): RuntimeCapabilitiesGenerationThree {
+  const base = jsonRuntimeCapabilities(value);
+  const fields = jsonObject(value);
+  const optional = (name: string): boolean => {
+    if (!fields.has(name)) return false;
+    const field = fields.get(name);
+    if (typeof field !== "boolean") throw new ClientError("invalid_data");
+    return field;
+  };
+  return {
+    ...base,
     network_policy_update: optional("network_policy_update"),
+    placeholder_passthrough_update: optional("placeholder_passthrough_update"),
   };
 }
 export function jsonMemory(value: JsonValue | undefined): MemoryState {

@@ -1,9 +1,10 @@
 import {
   MAX_FRAME_SIZE, WireError, readArray, readBool, readRecord, readText, readUint, required,
 } from "@microsandbox/protocol-client";
+import type { NetworkPolicy } from "@microsandbox/types";
 
 export const MIN_CONTROL_GENERATION = 1;
-export const CONTROL_GENERATION = 2;
+export const CONTROL_GENERATION = 3;
 /** Hello and welcome envelopes keep their generation-one bootstrap encoding. */
 export const CONTROL_HANDSHAKE_GENERATION = 1;
 export const CONTROL_PROTOCOL = "msb.control";
@@ -18,6 +19,9 @@ export const CONTROL_GENERATION_TWO_MESSAGES = [
   "control.branch.create", "control.branch.result", "control.pause", "control.resume",
   "control.pause.state", "control.root-disk.grow", "control.root-disk.state",
   "control.disk.compact", "control.disk.compact.result",
+] as const;
+/** Application messages introduced by framed control generation three. */
+export const CONTROL_GENERATION_THREE_MESSAGES = [
   "control.network-policy.replace", "control.network-policy.result",
 ] as const;
 
@@ -38,7 +42,11 @@ export type RuntimeCapabilities = Capabilities & {
   guest_flush_policy?: boolean; optional_disk_integrity?: boolean; branch_create?: boolean;
   branch_memfd?: boolean; pause_resume?: boolean; disk_compact?: boolean;
   disk_compact_owned?: boolean; checkpoint_create?: boolean; disk_checkpoint_create?: boolean;
-  network_policy_update?: boolean;
+};
+/** Generation-three additive capability record, kept separate from the released generations. */
+export type RuntimeCapabilitiesGenerationThree = RuntimeCapabilities & {
+  network_policy_update: boolean;
+  placeholder_passthrough_update: boolean;
 };
 /** Every memory observation is bigint, including zero and small values. */
 export type MemoryState = { boot_mib: bigint; target_mib: bigint; current_mib: bigint; max_mib: bigint };
@@ -92,6 +100,13 @@ export type RootDiskState = {
 };
 /** Tenant policy revision in force after a successful replacement; 1 is the launch policy. */
 export type NetworkPolicyResult = { revision: bigint };
+/** Host allowlist pattern encoded as the shared external-tagged enum. */
+export type HostPattern = { exact: string } | { wildcard: string } | "any";
+/** Replace the running sandbox's complete tenant policy and optional passthrough hosts. */
+export type NetworkPolicyReplace = {
+  policy: NetworkPolicy;
+  placeholder_passthrough_hosts?: readonly HostPattern[];
+};
 export type DiskCompactionTarget =
   | { kind: "all" }
   | { kind: "root" }
@@ -189,7 +204,15 @@ export function decodeRuntimeCapabilities(bytes: Uint8Array): RuntimeCapabilitie
     cpu_resize: readBool(required(fields, "cpu_resize")), memory_resize: readBool(required(fields, "memory_resize")),
     secrets_update: readBool(required(fields, "secrets_update")), checkpoint_create: optional("checkpoint_create"),
     disk_checkpoint_create: optional("disk_checkpoint_create"),
+  };
+}
+export function decodeRuntimeCapabilitiesGenerationThree(bytes: Uint8Array): RuntimeCapabilitiesGenerationThree {
+  const fields = readRecord(bytes);
+  const optional = (name: string): boolean => fields.has(name) ? readBool(required(fields, name)) : false;
+  return {
+    ...decodeRuntimeCapabilities(bytes),
     network_policy_update: optional("network_policy_update"),
+    placeholder_passthrough_update: optional("placeholder_passthrough_update"),
   };
 }
 export function decodeMemoryState(bytes: Uint8Array): MemoryState {

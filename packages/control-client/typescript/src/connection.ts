@@ -8,7 +8,7 @@ import type { ControlMode, JsonReply } from "./json-reply.js";
 import { nativeJsonRequest, requestMinGeneration, type AnyControlRequest } from "./legacy-request.js";
 import {
   DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SETUP_TIMEOUT_MS,
-  type Capabilities, type RuntimeCapabilities,
+  type Capabilities, type RuntimeCapabilities, type RuntimeCapabilitiesGenerationThree,
 } from "./records.js";
 import { GetRuntimeCapabilities } from "./request.js";
 import { ControlProtocol } from "./protocol.js";
@@ -18,6 +18,7 @@ type Session = {
   dialer: ControlDialer; options: ConnectOptions; json: JsonSession; framed?: ControlClient;
   closed: AbortController; capabilities: Readonly<Capabilities>;
   runtimeCapabilities: Readonly<RuntimeCapabilities>;
+  runtimeCapabilitiesGenerationThree: Readonly<RuntimeCapabilitiesGenerationThree>;
 };
 
 /** Shared automatic discovery; JSON and CBOR keep their actual reply formats. */
@@ -52,9 +53,12 @@ export class ControlConnection {
         root_disk_grow: capabilities.root_disk_grow, cpu_resize: capabilities.cpu_resize,
         memory_resize: capabilities.memory_resize, secrets_update: capabilities.secrets_update,
       };
+      const { network_policy_update: _, placeholder_passthrough_update: __, ...generationTwo } = capabilities;
       return new ControlConnection({
         dialer, options: json.options, json, framed, closed: new AbortController(),
-        capabilities: Object.freeze(generationOne), runtimeCapabilities: Object.freeze(capabilities),
+        capabilities: Object.freeze(generationOne),
+        runtimeCapabilities: Object.freeze(generationTwo),
+        runtimeCapabilitiesGenerationThree: Object.freeze(capabilities),
       });
     } catch (error) {
       if (transport) await closeTransport(transport);
@@ -69,6 +73,10 @@ export class ControlConnection {
   get capabilities(): Readonly<Capabilities> { return this.session.capabilities; }
   /** Complete generation-two capability inventory obtained during discovery. */
   get runtimeCapabilities(): Readonly<RuntimeCapabilities> { return this.session.runtimeCapabilities; }
+  /** Generation-three capability inventory obtained during discovery. */
+  get runtimeCapabilitiesGenerationThree(): Readonly<RuntimeCapabilitiesGenerationThree> {
+    return this.session.runtimeCapabilitiesGenerationThree;
+  }
   isClosed(): boolean { return this.session.json.isClosed() || (this.session.framed?.isClosed() ?? false); }
   framed(): ControlClient {
     if (!this.session.framed) throw new ControlClientError("unsupported_mode");
