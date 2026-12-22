@@ -4362,10 +4362,20 @@ fn looks_like_policed_http_head(data: &[u8]) -> bool {
         return looks_like_http_request_prefix(rest);
     };
     let line = String::from_utf8_lossy(&rest[..line_end]);
-    if http_request_version(&line).is_none() {
-        return false;
+    if http_request_version(&line).is_some() {
+        return true;
     }
-    true
+
+    // A bare CR or LF can split the request line before the HTTP version, so
+    // scan the head for an HTTP/1.x version token as well. This keeps malformed
+    // credentialed requests classified as HTTP (and therefore rejected with
+    // 400) instead of slipping into opaque passthrough.
+    looks_like_http_request_prefix(rest)
+        && find_header_boundary(rest)
+            .map(|end| &rest[..end])
+            .unwrap_or(rest)
+            .windows(8)
+            .any(|window| window.starts_with(b"HTTP/1.") && window[7].is_ascii_digit())
 }
 
 /// The framing and authority parsers both use CRLF. Decline ambiguous line endings.
@@ -11468,6 +11478,8 @@ mod tests {
             b"GET / HTTP/1.1\rHost: api.openai.com\r\nAuthorization: Bearer $KEY\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: api.openai.com\nAuthorization: Bearer $KEY\r\n\r\n",
             b"GET / HTTP/1.1\r\nHost: api.openai.com\rAuthorization: Bearer $KEY\r\n\r\n",
+            b"GET /v1\rHTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer $KEY\r\n\r\n",
+            b"GET /v1\nHTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer $KEY\r\n\r\n",
         ];
 
         for require_http in [false, true] {
