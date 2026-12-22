@@ -2609,6 +2609,7 @@ fn log_source_name(src: &LogSource) -> &'static str {
         LogSource::Stderr => "stderr",
         LogSource::Output => "output",
         LogSource::System => "system",
+        LogSource::Network => "network",
     }
 }
 
@@ -2618,6 +2619,7 @@ fn parse_log_source(ruby: &Ruby, name: &str) -> Result<LogSource, Error> {
         "stderr" => Ok(LogSource::Stderr),
         "output" => Ok(LogSource::Output),
         "system" => Ok(LogSource::System),
+        "network" => Ok(LogSource::Network),
         other => Err(argument_error(ruby, format!("unknown log source: {other}"))),
     }
 }

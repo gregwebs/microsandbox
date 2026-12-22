@@ -17,6 +17,7 @@ mod guest_flush;
 pub mod helpers;
 pub mod memory_cache;
 pub mod modify;
+mod network_log;
 #[doc(hidden)]
 #[cfg(feature = "progress")]
 pub mod pull_progress;
@@ -94,6 +95,10 @@ pub use modify::{
     ModificationPolicy, ModificationWarning, PlannedChange, ResourceConvergenceState, ResourceKind,
     ResourceResizeStatus, SandboxModificationPatch, SandboxModificationPlan, SecretChangeKind,
     SecretModificationPatch, SecretPlannedChange, SecretSource,
+};
+pub use network_log::{
+    NETWORK_LOG_FORMAT_VERSION, NameSource, NetworkLogEvent, NetworkLogRecord, NetworkRefusal,
+    NetworkSuppressed, RefusalLayer, RefusalSite,
 };
 pub use registry::RegistryAuth;
 pub use secret::SecretValue;

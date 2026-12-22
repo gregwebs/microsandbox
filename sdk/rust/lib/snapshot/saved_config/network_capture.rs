@@ -89,6 +89,7 @@ impl RuntimeCaptureSource<'_> {
             trust_host_cas,
             http,
             outbound_proxy,
+            auto_publish: _,
         } = &self.config.spec.network;
         let NetworkCaptureBindings {
             resolvers,

@@ -18,6 +18,8 @@ pub(crate) mod jobs;
 pub(crate) mod logging;
 pub mod metrics;
 pub(crate) mod metrics_memory;
+#[cfg(feature = "net")]
+pub(crate) mod network_log;
 pub mod policy;
 pub(crate) mod progress;
 pub mod relay;

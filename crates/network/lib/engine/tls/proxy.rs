@@ -11,6 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use microsandbox_types::{RefusalLayer, RefusalSite};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -25,11 +26,10 @@ use crate::extensions::{
     RequestAction,
 };
 use crate::netstack::shared::SharedState;
-#[cfg(test)]
-use crate::policy::NetworkPolicy;
-use crate::policy::handle::NetworkPolicyHandle;
-use crate::policy::{EgressEvaluation, HostnameSource};
+use crate::policy::handle::{NetworkPolicyHandle, PolicySnapshot};
+use crate::policy::{EgressEvaluation, HostnameSource, Protocol};
 use crate::proxy::ResolvedOutboundProxy;
+use crate::refusal::{self, Denial, NameEvidence};
 use crate::secrets::config::SecretViolationAction;
 use crate::secrets::handler::SecretsHandler;
 use crate::tcp::{connection::ProxyConnectState, upstream::UpstreamTcpTarget};
@@ -71,6 +71,13 @@ pub(crate) struct TlsProxy {
     via_connect: bool,
     /// ClientHello bytes already consumed from the guest stream.
     initial_buf: Vec<u8>,
+    /// The socket the guest actually addressed, for refusal records.
+    ///
+    /// It is `guest_dst` unless this proxy was reached through a proxy-side rewrite (an HTTP
+    /// CONNECT tunnel), where `guest_dst` carries the tunnel target the policy must decide on but
+    /// the guest's own socket was the outer connection. Policy always uses `guest_dst`; only what a
+    /// record reports comes from here.
+    refusal_dst: SocketAddr,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -115,7 +122,18 @@ impl TlsProxy {
             expected_sni: None,
             via_connect: false,
             initial_buf: Vec::new(),
+            refusal_dst: guest_dst,
         }
+    }
+
+    /// Report refusals against `dst`, the socket the guest actually addressed.
+    ///
+    /// Set when this proxy serves an HTTP CONNECT tunnel: the tunnel target is what the policy
+    /// decides on, but the guest addressed the outer proxy connection, and a record must not pair
+    /// the proxy address with a port the guest never used.
+    pub(crate) fn with_refusal_destination(mut self, dst: SocketAddr) -> Self {
+        self.refusal_dst = dst;
+        self
     }
 
     /// Mark this proxy as an HTTP CONNECT handoff and optionally verify its hostname authority.
@@ -174,6 +192,7 @@ impl TlsProxy {
             expected_sni,
             via_connect,
             initial_buf,
+            refusal_dst,
         } = self;
         let connect_dst = connect_target.primary();
         // A hostname CONNECT authority is proven by the proxy against the
@@ -192,8 +211,9 @@ impl TlsProxy {
         let (sni_name, initial_buf) = sni_name?;
 
         // The SNI decision is this flow's admission, so it reads the policy that is current now,
-        // not one captured when the task was spawned. Everything below uses this snapshot.
-        let network_policy = network_policy.load();
+        // not one captured when the task was spawned. Everything below uses this snapshot, and
+        // its revision is the one a refusal here reports.
+        let network_policy = network_policy.snapshot();
 
         // Without SNI, authenticate the original destination IP, never a cached
         // DNS name or the host-side address used for gateway forwarding.
@@ -205,6 +225,23 @@ impl TlsProxy {
         if let Some(expected) = expected_sni.as_deref()
             && !sni_name.eq_ignore_ascii_case(expected.trim_end_matches('.'))
         {
+            // The IP text that stands in for a missing SNI is never recorded as a name.
+            refusal::record(
+                &shared,
+                Denial {
+                    site: RefusalSite::TlsConnectMismatch,
+                    layer: RefusalLayer::Tenant,
+                    protocol: Protocol::Tcp,
+                    dst_ip: Some(refusal_dst.ip()),
+                    dst_port: Some(refusal_dst.port()),
+                    name: if has_sni {
+                        NameEvidence::Sni(&sni_name)
+                    } else {
+                        NameEvidence::None
+                    },
+                    revision: network_policy.revision(),
+                },
+            );
             tracing::debug!(
                 sni = %sni_name,
                 expected = %expected,
@@ -227,6 +264,18 @@ impl TlsProxy {
             .evaluate_tcp_egress(guest_dst, &shared, hostname_source, &dns_forwarder)
             .await;
         if !matches!(eval, EgressEvaluation::Allow) {
+            refusal::record(
+                &shared,
+                Denial {
+                    site: RefusalSite::TlsSni,
+                    layer: RefusalLayer::Tenant,
+                    protocol: Protocol::Tcp,
+                    dst_ip: Some(refusal_dst.ip()),
+                    dst_port: Some(refusal_dst.port()),
+                    name: tls_name_evidence(has_sni, &sni_name, refusal_dst),
+                    revision: network_policy.revision(),
+                },
+            );
             tracing::debug!(
                 sni = %sni_name,
                 dst = %guest_dst,
@@ -256,6 +305,18 @@ impl TlsProxy {
         let should_bypass = tls_state.should_bypass(&sni_name);
         let strict_hostname_only = strict && allowed_by_hostname;
         if should_bypass && strict_hostname_only {
+            refusal::record(
+                &shared,
+                Denial {
+                    site: RefusalSite::TlsStrictBypass,
+                    layer: RefusalLayer::Tenant,
+                    protocol: Protocol::Tcp,
+                    dst_ip: Some(refusal_dst.ip()),
+                    dst_port: Some(refusal_dst.port()),
+                    name: tls_name_evidence(has_sni, &sni_name, refusal_dst),
+                    revision: network_policy.revision(),
+                },
+            );
             tracing::debug!(
                 sni = %sni_name,
                 dst = %guest_dst,
@@ -286,11 +347,13 @@ impl TlsProxy {
             tracing::debug!(sni = %sni_name, dst = %connect_dst, guest_dst = %guest_dst, "TLS intercept");
             intercept_relay(
                 guest_dst,
+                refusal_dst,
                 connect_target,
                 &sni_name,
                 via_connect,
                 strict_hostname_only,
                 has_connect_hostname_authority,
+                network_policy,
                 initial_buf,
                 from_smoltcp,
                 to_smoltcp,
@@ -438,6 +501,20 @@ async fn complete_guest_handshake(
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "TLS handshake timed out"))?
 }
 
+/// Name evidence for a TLS decision: the ClientHello SNI when the guest sent one, otherwise the
+/// names the guest's own DNS answers bound to the destination address.
+fn tls_name_evidence<'a>(
+    has_sni: bool,
+    sni_name: &'a str,
+    guest_dst: SocketAddr,
+) -> NameEvidence<'a> {
+    if has_sni {
+        NameEvidence::Sni(sni_name)
+    } else {
+        NameEvidence::CachedFor(guest_dst.ip())
+    }
+}
+
 /// Bypass mode: plain TCP splice, no TLS termination.
 #[allow(clippy::too_many_arguments)]
 async fn bypass_relay(
@@ -512,11 +589,13 @@ async fn bypass_relay(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn intercept_relay(
     guest_dst: SocketAddr,
+    refusal_dst: SocketAddr,
     connect_target: UpstreamTcpTarget,
     sni_name: &str,
     via_connect: bool,
     require_http: bool,
     has_connect_hostname_authority: bool,
+    network_policy: PolicySnapshot,
     initial_buf: Vec<u8>,
     mut from_smoltcp: mpsc::Receiver<Bytes>,
     to_smoltcp: mpsc::Sender<Bytes>,
@@ -542,7 +621,8 @@ pub(crate) async fn intercept_relay(
     }
     .with_header_credentials(tls_state.header_credentials().to_vec())
     .with_guest_dst(guest_dst)
-    .with_require_http(require_http);
+    .with_require_http(require_http)
+    .with_refusal_reporting(Arc::clone(&shared), refusal_dst, &network_policy);
     let mut request_stream =
         open_authorized_request_stream(&extensions, guest_dst, sni_name, via_connect);
 
@@ -1018,9 +1098,15 @@ mod tests {
     };
     use crate::intercept::InterceptExtension;
     use crate::intercept::config::{InterceptConfig, InterceptRule};
+    use crate::policy::NetworkPolicy;
+    use crate::policy::handle::INITIAL_NETWORK_POLICY_REVISION;
+    use crate::refusal::test_support::{cache_name, recording_state};
+    use crate::secrets::config::SecretsConfig;
     use crate::secrets::config::{HostPattern, SecretEntry, SecretSubstitution};
-    use crate::secrets::{config::SecretsConfig, handle::SecretsHandle};
-    use microsandbox_types::TlsConfig;
+    use crate::secrets::credential::ResolvedHeaderCredential;
+    use crate::secrets::handle::SecretsHandle;
+    use crate::tls::state::TlsState;
+    use microsandbox_types::{NameSource, NetworkRefusal, TlsConfig};
 
     fn isolated_tls_state(mut config: TlsConfig, secrets: SecretsHandle) -> TlsState {
         static NEXT_CA: AtomicUsize = AtomicUsize::new(0);
@@ -1211,6 +1297,33 @@ mod tests {
         ))
     }
 
+    fn test_tls_state_with_credentials(
+        secrets: SecretsConfig,
+        intercept_active: bool,
+        credentials: Vec<ResolvedHeaderCredential>,
+    ) -> Arc<TlsState> {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = crate::engine::tls::ca::CertAuthority::generate();
+        let cert_path = dir.path().join("ca.pem");
+        let key_path = dir.path().join("ca.key");
+        std::fs::write(&cert_path, ca.cert_pem()).unwrap();
+        std::fs::write(&key_path, ca.key_pem()).unwrap();
+
+        let config = TlsConfig {
+            verify_upstream: false,
+            intercept_ca: microsandbox_types::InterceptCaConfig {
+                cert_path: Some(cert_path),
+                key_path: Some(key_path),
+            },
+            ..Default::default()
+        };
+        Arc::new(
+            TlsState::new(config, SecretsHandle::new(secrets), intercept_active)
+                .unwrap()
+                .with_header_credentials(credentials),
+        )
+    }
+
     fn host_bound_secret_config() -> SecretsConfig {
         SecretsConfig {
             secrets: vec![SecretEntry {
@@ -1284,17 +1397,12 @@ mod tests {
         for (allowed, strict) in [(true, false), (false, false), (true, true), (false, true)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let upstream = listener.local_addr().unwrap();
-            let shared = Arc::new(SharedState::new(8));
+            let (shared, refusals) = recording_state(8);
             shared.set_http_config(microsandbox_types::HttpConfig {
                 deny_response: false,
                 ..Default::default()
             });
-            shared.cache_resolved_hostname(
-                "example.com",
-                crate::netstack::shared::ResolvedHostnameFamily::Ipv4,
-                [upstream.ip()],
-                Duration::from_secs(60),
-            );
+            cache_name(&shared, "example.com", upstream.ip());
             let policy = if allowed {
                 NetworkPolicy::none().allow_domain("example.com").unwrap()
             } else {
@@ -1327,8 +1435,189 @@ mod tests {
                     hello
                 } else {
                     Vec::new()
-                }
+                },
+                "allowed={allowed}, strict={strict}"
             );
+            // A ClientHello without SNI must never be recorded as an `sni` name: the evidence is
+            // the guest's own DNS binding for the destination address.
+            let expected = if !allowed {
+                Some((RefusalSite::TlsSni, NameSource::DnsCache))
+            } else if strict {
+                Some((RefusalSite::TlsStrictBypass, NameSource::DnsCache))
+            } else {
+                None
+            };
+            let recorded = refusals.take();
+            match expected {
+                Some((site, name_source)) => {
+                    assert_eq!(
+                        recorded,
+                        vec![NetworkRefusal {
+                            site,
+                            layer: RefusalLayer::Tenant,
+                            protocol: microsandbox_types::Protocol::Tcp,
+                            dst_ip: Some(upstream.ip()),
+                            dst_port: Some(upstream.port()),
+                            name: Some("example.com".to_owned()),
+                            name_source,
+                            revision: INITIAL_NETWORK_POLICY_REVISION,
+                        }],
+                        "allowed={allowed}, strict={strict}"
+                    );
+                }
+                None => assert!(
+                    recorded.is_empty(),
+                    "an allowed flow records nothing: allowed={allowed}, strict={strict}"
+                ),
+            }
+        }
+    }
+
+    /// Drive `TlsProxy::try_run` for one ClientHello against `policy`, and return everything the
+    /// guest would receive plus what the proxy recorded.
+    async fn run_tls_probe(
+        hello: Vec<u8>,
+        expected_sni: Option<&str>,
+        policy: NetworkPolicy,
+        deny_response: bool,
+        state: Arc<TlsState>,
+    ) -> (Vec<u8>, Vec<NetworkRefusal>) {
+        let (shared, sink) = recording_state(8);
+        let destination: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        shared.set_http_config(microsandbox_types::HttpConfig {
+            deny_response,
+            deny_response_format: microsandbox_types::HttpDenyResponseFormat::Json,
+            ..Default::default()
+        });
+        let (from_tx, from_rx) = mpsc::channel::<Bytes>(8);
+        let (to_tx, mut to_rx) = mpsc::channel::<Bytes>(8);
+        from_tx.send(Bytes::from(hello)).await.unwrap();
+        drop(from_tx);
+        let mut proxy = TlsProxy::new(
+            None,
+            destination,
+            UpstreamTcpTarget::direct(destination),
+            from_rx,
+            to_tx,
+            Arc::clone(&shared),
+            state,
+            NetworkPolicyHandle::new(policy),
+            false,
+            Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::default(),
+            None,
+            tokio::sync::watch::channel(None).1,
+        );
+        if let Some(expected) = expected_sni {
+            proxy = proxy.with_connect_authority(Some(expected.to_string()));
+        }
+        tokio::time::timeout(Duration::from_secs(5), proxy.try_run())
+            .await
+            .expect("the refused flow must finish")
+            .expect("a refusal is not an I/O failure");
+        let mut guest = Vec::new();
+        while let Ok(chunk) = to_rx.try_recv() {
+            guest.extend_from_slice(&chunk);
+        }
+        (guest, sink.take())
+    }
+
+    /// A real rustls ClientHello for `name`, so the proxy's own SNI parser sees what a guest
+    /// would send.
+    fn client_hello_for(state: &TlsState, name: &str) -> Vec<u8> {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(state.intercept_ca.cert_der.clone()).unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(config),
+            ServerName::try_from(name.to_owned()).unwrap(),
+        )
+        .unwrap();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        hello
+    }
+
+    /// `tls-sni`: one record per refused decision, with the ClientHello's name, at the revision
+    /// the SNI decision consulted. The in-tunnel deny response is a presentation of that decision
+    /// and adds nothing.
+    #[tokio::test]
+    async fn tls_sni_denial_is_recorded_once() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        for deny_response in [false, true] {
+            let state = test_tls_state(SecretsConfig::default());
+            let hello = client_hello_for(&state, "blocked.example");
+            let (guest, recorded) =
+                run_tls_probe(hello, None, NetworkPolicy::none(), deny_response, state).await;
+
+            assert_eq!(
+                recorded,
+                vec![NetworkRefusal {
+                    site: RefusalSite::TlsSni,
+                    layer: RefusalLayer::Tenant,
+                    protocol: microsandbox_types::Protocol::Tcp,
+                    dst_ip: Some("203.0.113.10".parse().unwrap()),
+                    dst_port: Some(443),
+                    name: Some("blocked.example".to_owned()),
+                    name_source: NameSource::Sni,
+                    revision: INITIAL_NETWORK_POLICY_REVISION,
+                }],
+                "deny_response={deny_response}: one record for the decision"
+            );
+            assert_eq!(
+                !guest.is_empty(),
+                deny_response,
+                "deny_response={deny_response}: the deny response is presentation only"
+            );
+        }
+    }
+
+    /// `tls-connect-mismatch`: the record names the ClientHello's SNI, and an IP that stands in
+    /// for a missing SNI is never recorded as a name.
+    #[tokio::test]
+    async fn tls_connect_mismatch_is_recorded_with_the_client_hello_sni() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        for (hello, expected_name) in [
+            (
+                Some("blocked.example"),
+                Some(("blocked.example", NameSource::Sni)),
+            ),
+            // A ClientHello without SNI: the mismatch still refuses, without name evidence.
+            (None, None),
+        ] {
+            let state = test_tls_state(SecretsConfig::default());
+            let hello = match hello {
+                Some(name) => client_hello_for(&state, name),
+                None => legacy_client_hello(None),
+            };
+            let (_, recorded) = run_tls_probe(
+                hello,
+                Some("allowed.example"),
+                NetworkPolicy::allow_all(),
+                false,
+                state,
+            )
+            .await;
+
+            assert_eq!(recorded.len(), 1, "one record for the mismatch");
+            assert_eq!(recorded[0].site, RefusalSite::TlsConnectMismatch);
+            assert_eq!(recorded[0].layer, RefusalLayer::Tenant);
+            match expected_name {
+                Some((name, name_source)) => {
+                    assert_eq!(recorded[0].name.as_deref(), Some(name));
+                    assert_eq!(recorded[0].name_source, name_source);
+                }
+                None => {
+                    assert_eq!(
+                        recorded[0].name, None,
+                        "the destination IP text is never recorded as a name"
+                    );
+                    assert_eq!(recorded[0].name_source, NameSource::Absent);
+                }
+            }
         }
     }
 
@@ -1589,6 +1878,118 @@ mod tests {
             .unwrap()
             .unwrap();
         server.await.unwrap()
+    }
+
+    //----------------------------------------------------------------------------------------------
+    // The SNI decision reads the live tenant policy
+    //----------------------------------------------------------------------------------------------
+
+    /// The SNI decision loads the policy *after* `read_client_hello` returns.
+    ///
+    /// Discrimination method: the ClientHello is delivered minus its last byte, so the proxy is
+    /// blocked inside `read_client_hello` when the replace lands; the last byte is written only
+    /// afterwards. A proxy that sampled the policy at spawn would decide under the old policy.
+    #[tokio::test]
+    async fn sni_decision_loads_the_policy_after_the_client_hello() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        // (policy at spawn, replacement, whether the flow must reach upstream)
+        let cases: [(&str, NetworkPolicy, NetworkPolicy, bool); 2] = [
+            (
+                "grant lands during the ClientHello",
+                NetworkPolicy::none(),
+                NetworkPolicy::none().allow_domain("example.com").unwrap(),
+                true,
+            ),
+            (
+                "revoke lands during the ClientHello",
+                NetworkPolicy::none().allow_domain("example.com").unwrap(),
+                NetworkPolicy::none(),
+                false,
+            ),
+        ];
+
+        for (label, initial, replacement, reaches_upstream) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = listener.local_addr().unwrap();
+            let (shared, refusals) = recording_state(8);
+            shared.set_http_config(microsandbox_types::HttpConfig {
+                deny_response: false,
+                ..Default::default()
+            });
+            // A `Domain` allow must be corroborated by the DNS-index binding for the destination
+            // IP, exactly as a real guest would have produced it before connecting.
+            cache_name(&shared, "example.com", upstream.ip());
+            // Bypass the client's SNI so a denied flow closes silently instead of trying to
+            // terminate TLS for a raw ClientHello fixture.
+            let state = Arc::new(isolated_tls_state(
+                TlsConfig {
+                    bypass: vec!["example.com".to_string()],
+                    ..Default::default()
+                },
+                SecretsHandle::new(SecretsConfig::default()),
+            ));
+            let policy_handle = NetworkPolicyHandle::new(initial);
+
+            let hello = legacy_client_hello(Some("example.com"));
+            let (last, head) = hello.split_last().unwrap();
+            let (tx, rx) = mpsc::channel::<Bytes>(8);
+            let (to_tx, _to_rx) = mpsc::channel::<Bytes>(1);
+            let proxy = TlsProxy::new(
+                // No pre-connected upstream: the proxy dials only after the SNI decision.
+                None,
+                upstream,
+                UpstreamTcpTarget::direct(upstream),
+                rx,
+                to_tx,
+                shared,
+                state,
+                policy_handle.clone(),
+                false,
+                Arc::new(ProxyConnectState::new()),
+                NetworkExtensions::default(),
+                None,
+                tokio::sync::watch::channel(None).1,
+            );
+            let task = tokio::spawn(proxy.try_run());
+
+            tx.send(Bytes::copy_from_slice(head)).await.unwrap();
+            // The proxy is now blocked waiting for the rest of the ClientHello.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(policy_handle.replace(replacement), Ok(2));
+            tx.send(Bytes::copy_from_slice(&[*last])).await.unwrap();
+            drop(tx);
+
+            // The bypass relay stays open once it dials, so the observable is the dial itself.
+            let dialed = tokio::time::timeout(Duration::from_millis(500), listener.accept()).await;
+            assert_eq!(
+                dialed.is_ok(),
+                reaches_upstream,
+                "{label}: the SNI decision must use the policy current at the decision"
+            );
+
+            if reaches_upstream {
+                task.abort();
+                assert!(
+                    refusals.take().is_empty(),
+                    "{label}: an admitted SNI records nothing"
+                );
+            } else {
+                // A refused flow closes on its own without dialing.
+                tokio::time::timeout(Duration::from_secs(5), task)
+                    .await
+                    .expect("proxy did not finish")
+                    .unwrap()
+                    .unwrap();
+                // The refusal reports the revision of the policy the SNI decision consulted —
+                // the one the replace published while the ClientHello was in flight.
+                let recorded = refusals.take();
+                assert_eq!(recorded.len(), 1, "{label}: one refusal, one record");
+                assert_eq!(recorded[0].site, RefusalSite::TlsSni, "{label}");
+                assert_eq!(recorded[0].revision, 2, "{label}");
+                assert_eq!(recorded[0].name.as_deref(), Some("example.com"), "{label}");
+                assert_eq!(recorded[0].name_source, NameSource::Sni, "{label}");
+            }
+        }
     }
 
     fn guest_client(tls_state: &TlsState) -> rustls::ClientConnection {
@@ -1878,7 +2279,7 @@ mod tests {
                 let mut secrets = host_bound_secret_config();
                 secrets.secrets[0].allowed_hosts = vec![HostPattern::Exact("github.com".into())];
                 let tls_state = test_tls_state(secrets);
-                let shared = Arc::new(SharedState::new(8));
+                let (shared, refusals) = recording_state(8);
                 shared.set_http_config(microsandbox_types::HttpConfig {
                     deny_response: enabled,
                     deny_response_format: microsandbox_types::HttpDenyResponseFormat::Json,
@@ -1928,17 +2329,20 @@ mod tests {
                 let (to_tx, mut to_rx) = mpsc::channel(8);
                 let mut client = guest_client(&tls_state);
                 send_client_tls_output(&mut client, &from_tx).await;
+                let snapshot = PolicySnapshot::initial(Arc::new(NetworkPolicy::none()));
                 let relay = tokio::spawn(intercept_relay(
+                    "203.0.113.10:443".parse().unwrap(),
                     "203.0.113.10:443".parse().unwrap(),
                     UpstreamTcpTarget::direct(upstream),
                     "example.com",
                     true,
                     false,
                     true,
+                    snapshot,
                     Vec::new(),
                     from_rx,
                     to_tx,
-                    shared,
+                    Arc::clone(&shared),
                     tls_state,
                     Arc::new(ProxyConnectState::new()),
                     NetworkExtensions::default(),
@@ -2026,6 +2430,17 @@ mod tests {
                         "must not append a denial: {response:?}"
                     );
                 }
+                // The in-tunnel denial is a presentation of the decision recorded here: exactly
+                // one `secret-violation`, attributed to the connection's admitted revision, and
+                // one per violation even when the guest retries the placeholder.
+                let recorded = refusals.take();
+                assert_eq!(recorded.len(), 1, "one violation, one record");
+                assert_eq!(recorded[0].site, RefusalSite::SecretViolation);
+                assert_eq!(recorded[0].layer, RefusalLayer::Tenant);
+                assert_eq!(recorded[0].revision, INITIAL_NETWORK_POLICY_REVISION);
+                // The request's own `Host` is the name evidence (R4), not the connection SNI.
+                assert_eq!(recorded[0].name.as_deref(), Some("example.com"));
+                assert_eq!(recorded[0].name_source, NameSource::HttpHost);
             }
         };
         tokio::time::timeout(Duration::from_secs(10), check)
@@ -2046,13 +2461,16 @@ mod tests {
         let (to_tx, mut to_rx) = mpsc::channel(4);
         let mut client = guest_client(&tls_state);
         send_client_tls_output(&mut client, &from_tx).await;
+        let snapshot = PolicySnapshot::initial(Arc::new(NetworkPolicy::none()));
         let relay = tokio::spawn(intercept_relay(
+            guest_destination,
             guest_destination,
             UpstreamTcpTarget::direct(upstream),
             "example.com",
             true,
             false,
             true,
+            snapshot,
             Vec::new(),
             from_rx,
             to_tx,
@@ -2537,13 +2955,16 @@ mod tests {
         let (to_tx, mut to_rx) = mpsc::channel(4);
         let mut client = guest_client(&tls_state);
         send_client_tls_output(&mut client, &from_tx).await;
+        let snapshot = PolicySnapshot::initial(Arc::new(NetworkPolicy::none()));
         let relay = tokio::spawn(intercept_relay(
+            guest_destination,
             guest_destination,
             UpstreamTcpTarget::direct(upstream),
             "example.com",
             true,
             true,
             true,
+            snapshot,
             Vec::new(),
             from_rx,
             to_tx,
@@ -2634,13 +3055,16 @@ mod tests {
         let extensions = NetworkExtensions::new().with_authorized_requests(Arc::new(
             InterceptExtension::new(github_style_intercept_config()),
         ));
+        let snapshot = PolicySnapshot::initial(Arc::new(NetworkPolicy::none()));
         let relay = tokio::spawn(intercept_relay(
+            "203.0.113.10:443".parse().unwrap(),
             "203.0.113.10:443".parse().unwrap(),
             UpstreamTcpTarget::direct(upstream),
             "example.com",
             false,
             false,
             false,
+            snapshot,
             Vec::new(),
             from_rx,
             to_tx,
@@ -2703,13 +3127,16 @@ mod tests {
         let extensions = NetworkExtensions::new().with_authorized_requests(Arc::new(
             InterceptExtension::new(github_style_intercept_config()),
         ));
+        let snapshot = PolicySnapshot::initial(Arc::new(NetworkPolicy::none()));
         let relay = tokio::spawn(intercept_relay(
+            "203.0.113.10:443".parse().unwrap(),
             "203.0.113.10:443".parse().unwrap(),
             UpstreamTcpTarget::direct(upstream),
             "example.com",
             false,
             false,
             false,
+            snapshot,
             Vec::new(),
             from_rx,
             to_tx,
@@ -2773,5 +3200,414 @@ mod tests {
                 .windows(b"$MSB_KEY".len())
                 .any(|window| window == b"$MSB_KEY")
         );
+    }
+
+    /// The no-SNI fixtures dial an IP literal, so their ClientHello carries no
+    /// server name and the proxy names the route after the destination IP.
+    const NO_SNI_DESTINATION: &str = "203.0.113.10:443";
+
+    /// The route name the proxy derives for that destination: the IP literal.
+    const NO_SNI_ROUTE_NAME: &str = "203.0.113.10";
+
+    fn no_sni_destination() -> SocketAddr {
+        NO_SNI_DESTINATION.parse().unwrap()
+    }
+
+    /// A guest TLS client that sends no SNI: rustls omits the extension when
+    /// the server name is an IP literal.
+    fn no_sni_guest_client(tls_state: &TlsState) -> rustls::ClientConnection {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(tls_state.intercept_ca.cert_der.clone()).unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        rustls::ClientConnection::new(
+            Arc::new(config),
+            ServerName::IpAddress(no_sni_destination().ip().into()),
+        )
+        .unwrap()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    /// What one intercepted no-SNI exchange left behind.
+    struct NoSniOutcome {
+        /// Plaintext the upstream sink read before the connection ended.
+        upstream: Vec<u8>,
+        /// Decrypted plaintext the guest received.
+        guest: Vec<u8>,
+        /// The relay's return value.
+        relay: io::Result<()>,
+    }
+
+    /// Drive one intercepted, no-SNI request through [`TlsProxy`] to a loopback
+    /// upstream sink. The `Host` header and the request bytes are the caller's;
+    /// the TLS identity and the proxy's route name are both the destination IP.
+    async fn run_no_sni_probe(
+        tls_state: Arc<TlsState>,
+        shared: Arc<SharedState>,
+        extensions: NetworkExtensions,
+        request: &'static [u8],
+    ) -> NoSniOutcome {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap();
+        let sink = tokio::spawn(async move {
+            let stream = match accept_with_deadline(listener).await {
+                Ok(stream) => stream,
+                Err(_) => return Vec::new(),
+            };
+            let mut stream = match TlsAcceptor::from(upstream_server_config())
+                .accept(stream)
+                .await
+            {
+                Ok(stream) => stream,
+                // A blocked request drops the upstream socket during handshake.
+                Err(_) => return Vec::new(),
+            };
+            let mut received = Vec::new();
+            let mut buf = [0_u8; RELAY_BUF_SIZE];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(read) => received.extend_from_slice(&buf[..read]),
+                    // A fail-closed relay resets the connection; either way no
+                    // further request bytes arrive.
+                    Err(_) => return received,
+                }
+            }
+            let _ = stream.shutdown().await;
+            received
+        });
+
+        let (from_tx, from_rx) = mpsc::channel(8);
+        let (to_tx, mut to_rx) = mpsc::channel(8);
+        let mut client = no_sni_guest_client(&tls_state);
+        send_client_tls_output(&mut client, &from_tx).await;
+
+        let proxy = TlsProxy::new(
+            None,
+            no_sni_destination(),
+            UpstreamTcpTarget::direct(upstream),
+            from_rx,
+            to_tx,
+            shared,
+            tls_state,
+            NetworkPolicyHandle::new(NetworkPolicy::allow_all()),
+            false,
+            Arc::new(ProxyConnectState::new()),
+            extensions,
+            None,
+            tokio::sync::watch::channel(None).1,
+        );
+        let relay = tokio::spawn(proxy.try_run());
+
+        complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
+        client.writer().write_all(request).unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+        // Let the relay consume the request and apply its secret policy.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        drop(from_tx);
+
+        let mut guest = Vec::new();
+        while let Some(bytes) = to_rx.recv().await {
+            let mut input = bytes.as_ref();
+            if client.read_tls(&mut input).is_err() || client.process_new_packets().is_err() {
+                continue;
+            }
+            let mut plain = [0_u8; RELAY_BUF_SIZE];
+            loop {
+                match client.reader().read(&mut plain) {
+                    Ok(0) => break,
+                    Ok(read) => guest.extend_from_slice(&plain[..read]),
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let relay = relay.await.unwrap();
+        let upstream = tokio::time::timeout(Duration::from_secs(5), sink)
+            .await
+            .expect("upstream sink did not finish")
+            .unwrap();
+
+        NoSniOutcome {
+            upstream,
+            guest,
+            relay,
+        }
+    }
+
+    /// D9 (a): an origin-scoped header credential is never injected on a route
+    /// with no hostname authority, even when the DNS cache pins the credential's
+    /// origin to the destination IP and the request asks for that host.
+    #[tokio::test]
+    async fn no_sni_route_never_receives_an_origin_scoped_header_credential() {
+        let outcome = assert_no_sni_header_credential_not_injected(
+            b"GET / HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+        )
+        .await;
+        // The DNS pin must not reconstruct route authority. The hostname Host
+        // disagrees with the IP-only TLS identity, so fail closed before forwarding.
+        assert!(outcome.relay.is_err());
+        assert!(outcome.upstream.is_empty());
+    }
+
+    /// An IP-literal request Host cannot authorize a DNS-origin credential,
+    /// even when the destination IP has a live DNS pin for that origin.
+    #[tokio::test]
+    async fn no_sni_ip_host_never_receives_an_origin_scoped_header_credential() {
+        let outcome = assert_no_sni_header_credential_not_injected(
+            b"GET / HTTP/1.1\r\nHost: 203.0.113.10\r\n\r\n",
+        )
+        .await;
+        // Matching IP authority is forwarded unchanged, without a DNS credential.
+        assert!(contains(&outcome.upstream, b"GET / HTTP/1.1"));
+    }
+
+    async fn assert_no_sni_header_credential_not_injected(request: &'static [u8]) -> NoSniOutcome {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let shared = Arc::new(SharedState::new(8));
+        shared.cache_resolved_hostname(
+            "api.example.com",
+            crate::netstack::shared::ResolvedHostnameFamily::Ipv4,
+            [no_sni_destination().ip()],
+            Duration::from_secs(60),
+        );
+        let credential = ResolvedHeaderCredential::from_definition(
+            &microsandbox_types::DurableHeaderCredential {
+                id: "api".into(),
+                reference: "api-ref".into(),
+                origin: microsandbox_types::HttpsOrigin {
+                    host: "api.example.com".into(),
+                    port: 443,
+                },
+                header: "x-api-key".into(),
+                format: "%s".into(),
+            },
+            zeroize::Zeroizing::new("header-credential-value".to_owned()),
+        );
+        let tls_state =
+            test_tls_state_with_credentials(SecretsConfig::default(), false, vec![credential]);
+
+        let outcome =
+            run_no_sni_probe(tls_state, shared, NetworkExtensions::default(), request).await;
+
+        assert!(
+            !contains(&outcome.upstream, b"header-credential-value"),
+            "an origin-scoped credential must not be injected without hostname authority: {:?}",
+            String::from_utf8_lossy(&outcome.upstream)
+        );
+        assert!(!contains(&outcome.upstream, b"x-api-key"));
+        outcome
+    }
+
+    /// D9 (b): a host-bound secret placeholder is neither substituted nor
+    /// forwarded on a no-SNI route. The request is blocked: the relay fails and
+    /// nothing reaches upstream.
+    #[tokio::test]
+    async fn no_sni_route_blocks_a_host_bound_secret_placeholder() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let shared = Arc::new(SharedState::new(8));
+        // Even a DNS pin for the secret's host grants no hostname authority.
+        shared.cache_resolved_hostname(
+            "example.com",
+            crate::netstack::shared::ResolvedHostnameFamily::Ipv4,
+            [no_sni_destination().ip()],
+            Duration::from_secs(60),
+        );
+        let tls_state = test_tls_state(host_bound_secret_config());
+
+        let outcome = run_no_sni_probe(
+            tls_state,
+            shared,
+            NetworkExtensions::default(),
+            b"GET / HTTP/1.1\r\nHost: 203.0.113.10\r\nAuthorization: Bearer $MSB_KEY\r\n\r\n",
+        )
+        .await;
+
+        assert!(
+            outcome.relay.is_err(),
+            "a host-bound placeholder on a no-SNI route must fail the relay closed"
+        );
+        assert!(
+            outcome.upstream.is_empty(),
+            "no request bytes may reach upstream: {:?}",
+            String::from_utf8_lossy(&outcome.upstream)
+        );
+        assert!(!contains(&outcome.guest, b"real-secret-value"));
+    }
+
+    /// D9 (c): an `InterceptConfig` rule naming a host does not police the
+    /// IP-named route, so the hook never runs and the request is forwarded
+    /// untouched.
+    #[tokio::test]
+    async fn no_sni_route_does_not_invoke_a_hostname_intercept_rule() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("hook-ran");
+        let config = InterceptConfig {
+            rules: vec![InterceptRule {
+                host: "example.com".into(),
+                method: "GET".into(),
+                path_prefix: "/".into(),
+                dispatch_on_headers: true,
+            }],
+            hook: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("printf ran >> {}; cat", marker.display()),
+            ]),
+            max_request_bytes: 64 * 1024,
+        };
+        let extensions = NetworkExtensions::new()
+            .with_authorized_requests(Arc::new(InterceptExtension::new(config)));
+
+        let outcome = run_no_sni_probe(
+            test_tls_state(SecretsConfig::default()),
+            Arc::new(SharedState::new(8)),
+            extensions,
+            b"GET /anything HTTP/1.1\r\nHost: 203.0.113.10\r\n\r\n",
+        )
+        .await;
+
+        assert!(
+            !marker.exists(),
+            "a hostname rule must not police the IP-named route"
+        );
+        assert!(contains(&outcome.upstream, b"GET /anything HTTP/1.1"));
+        assert!(!outcome.relay.is_err());
+    }
+
+    /// D9 (d): a wildcard secret (`HostPattern::Any`) is still eligible for
+    /// placeholder substitution on the no-SNI, destination-IP route, because its
+    /// policy names no hostname identity to verify.
+    #[tokio::test]
+    async fn no_sni_route_still_substitutes_a_wildcard_secret() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut secrets = host_bound_secret_config();
+        secrets.secrets[0].allowed_hosts = vec![HostPattern::Any];
+
+        let outcome = run_no_sni_probe(
+            test_tls_state(secrets),
+            Arc::new(SharedState::new(8)),
+            NetworkExtensions::default(),
+            b"GET / HTTP/1.1\r\nHost: 203.0.113.10\r\nAuthorization: Bearer $MSB_KEY\r\n\r\n",
+        )
+        .await;
+
+        assert!(
+            contains(&outcome.upstream, b"real-secret-value"),
+            "a wildcard secret stays eligible for substitution: {:?}",
+            String::from_utf8_lossy(&outcome.upstream)
+        );
+        assert!(!contains(&outcome.upstream, b"$MSB_KEY"));
+    }
+
+    /// D9 (e): an `InterceptRule` whose `host` is the destination IP literal
+    /// does police the IP-named route, and the hook runs.
+    #[tokio::test]
+    async fn no_sni_route_matches_an_exact_ip_intercept_rule() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let directory = tempfile::tempdir().unwrap();
+        let marker = directory.path().join("hook-ran");
+        let config = InterceptConfig {
+            rules: vec![InterceptRule {
+                host: no_sni_destination().ip().to_string(),
+                method: "GET".into(),
+                path_prefix: "/allowed".into(),
+                dispatch_on_headers: true,
+            }],
+            hook: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("printf ran >> {}; cat", marker.display()),
+            ]),
+            max_request_bytes: 64 * 1024,
+        };
+        let extensions = NetworkExtensions::new()
+            .with_authorized_requests(Arc::new(InterceptExtension::new(config)));
+
+        let outcome = run_no_sni_probe(
+            test_tls_state(SecretsConfig::default()),
+            Arc::new(SharedState::new(8)),
+            extensions,
+            b"GET /allowed HTTP/1.1\r\nHost: 203.0.113.10\r\n\r\n",
+        )
+        .await;
+
+        assert!(
+            marker.exists(),
+            "an exact-IP rule must police the IP-named route"
+        );
+        assert!(
+            contains(&outcome.upstream, b"GET /allowed HTTP/1.1"),
+            "the hook-approved request must reach upstream: {:?}",
+            String::from_utf8_lossy(&outcome.upstream)
+        );
+    }
+
+    /// The DNS-pin guarantee: a secret placeholder on a route with no hostname
+    /// authority and no DNS pin for the destination is blocked, not substituted,
+    /// and nothing reaches upstream.
+    #[tokio::test]
+    async fn no_sni_route_without_a_dns_pin_blocks_a_host_bound_placeholder() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls_state = test_tls_state(host_bound_secret_config());
+        let (upstream, upstream_request, server) = spawn_upstream_request_sink().await;
+        let (from_tx, from_rx) = mpsc::channel(8);
+        let (to_tx, mut to_rx) = mpsc::channel(8);
+        let mut client = no_sni_guest_client(&tls_state);
+        send_client_tls_output(&mut client, &from_tx).await;
+
+        let snapshot = PolicySnapshot::initial(Arc::new(NetworkPolicy::none()));
+        let relay = tokio::spawn(intercept_relay(
+            no_sni_destination(),
+            no_sni_destination(),
+            UpstreamTcpTarget::direct(upstream),
+            NO_SNI_ROUTE_NAME,
+            false,
+            false,
+            false,
+            snapshot,
+            Vec::new(),
+            from_rx,
+            to_tx,
+            Arc::new(SharedState::new(8)),
+            tls_state,
+            Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::default(),
+            None,
+            None,
+        ));
+
+        complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
+        client
+            .writer()
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: 203.0.113.10\r\nAuthorization: Bearer $MSB_KEY\r\n\r\n",
+            )
+            .unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+
+        let result = tokio::time::timeout(Duration::from_secs(5), relay)
+            .await
+            .expect("relay did not close on the blocked placeholder")
+            .unwrap();
+        assert!(result.is_err(), "the relay must fail closed");
+        drop(from_tx);
+
+        let received = tokio::time::timeout(Duration::from_secs(5), upstream_request)
+            .await
+            .expect("upstream sink did not finish")
+            .unwrap();
+        assert!(
+            received.is_empty(),
+            "a blocked placeholder must not reach upstream: {received:02x?}"
+        );
+        server.await.unwrap().unwrap();
     }
 }

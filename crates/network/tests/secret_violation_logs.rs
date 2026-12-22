@@ -12,12 +12,14 @@ use bytes::Bytes;
 use microsandbox_network::config::builder::SecretBuilder;
 use microsandbox_network::conn::ProxyConnectState;
 use microsandbox_network::policy::NetworkPolicy;
+use microsandbox_network::refusal::RefusalSink;
 use microsandbox_network::secrets::config::{SecretViolationAction, SecretsConfig};
 use microsandbox_network::secrets::handle::SecretsHandle;
 use microsandbox_network::secrets::handler::SecretsHandler;
 use microsandbox_network::shared::{ResolvedHostnameFamily, SharedState};
 use microsandbox_network::tcp::proxy::spawn_tcp_proxy;
 use microsandbox_network::tls::state::TlsState;
+use microsandbox_types::{NameSource, NetworkRefusal, RefusalSite};
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -37,6 +39,10 @@ struct CapturedEvent {
     fields: BTreeMap<String, String>,
 }
 
+/// Collects the egress refusals the engine reports, beside the tracing capture.
+#[derive(Default)]
+struct CollectingRefusals(Mutex<Vec<NetworkRefusal>>);
+
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
@@ -45,6 +51,17 @@ impl Visit for CapturedEvent {
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         self.fields
             .insert(field.name().into(), format!("{value:?}"));
+    }
+}
+
+impl RefusalSink for CollectingRefusals {
+    /// A test sink keeps everything: it never suppresses a refusal.
+    fn admits(&self, _site: RefusalSite) -> bool {
+        true
+    }
+
+    fn record(&self, refusal: NetworkRefusal) {
+        self.0.lock().unwrap().push(refusal);
     }
 }
 
@@ -113,6 +130,8 @@ async fn assert_proxy_violation_logs(logs: &CapturedLogs) {
                 )
             });
             let shared = Arc::new(SharedState::new(4));
+            let refusals = Arc::new(CollectingRefusals::default());
+            shared.set_refusal_sink(refusals.clone());
             shared.cache_resolved_hostname(
                 "api.example.com",
                 ResolvedHostnameFamily::Ipv4,
@@ -178,6 +197,20 @@ async fn assert_proxy_violation_logs(logs: &CapturedLogs) {
                 terminated.load(Ordering::SeqCst),
                 action == SecretViolationAction::BlockAndTerminate
             );
+
+            let recorded = refusals.0.lock().unwrap().clone();
+            assert_eq!(
+                recorded.len(),
+                1,
+                "{path}/{action:?}: one record per violation"
+            );
+            assert_eq!(recorded[0].site, RefusalSite::SecretViolation);
+            assert_eq!(
+                recorded[0].revision, 1,
+                "{path}/{action:?}: the connection's admitted revision"
+            );
+            assert_eq!(recorded[0].name.as_deref(), Some("api.example.com"));
+            assert_eq!(recorded[0].name_source, NameSource::HttpHost);
 
             let events = logs.0.lock().unwrap();
             let violations: Vec<_> = events
