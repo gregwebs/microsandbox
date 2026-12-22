@@ -1190,6 +1190,10 @@ mod tests {
             tokio_handle: tokio::runtime::Handle::current(),
             backend_v4: EchoBackend::Available,
             backend_v6: EchoBackend::Available,
+            #[cfg(windows)]
+            echo_slots: Arc::new(tokio::sync::Semaphore::new(
+                super::super::windows::MAX_IN_FLIGHT,
+            )),
         }
     }
 

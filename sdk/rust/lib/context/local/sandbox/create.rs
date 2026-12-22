@@ -242,7 +242,7 @@ impl LocalContext {
                 crate::runtime::launch_contract::require_header_credentials(&msb_path).await?;
             }
         }
-        #[cfg(not(feature = "net"))]
+        #[cfg(any(not(feature = "net"), windows))]
         let _ = &resolver;
 
         let image = options.resolve_image(&self.inner.config);

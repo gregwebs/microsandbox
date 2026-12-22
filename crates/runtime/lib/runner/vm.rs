@@ -1601,6 +1601,8 @@ fn run(
     // Auto-publish: poll the guest's /proc/net/tcp{,6} and mirror new LISTEN
     // sockets onto host listeners. Only spawned when the sandbox opted in
     // (`NetworkConfig.auto_publish`) and a unix host made the handles available.
+    #[cfg(not(all(feature = "net", unix)))]
+    let _ = auto_publish_handles;
     #[cfg(all(feature = "net", unix))]
     if let Some(handles) = auto_publish_handles {
         // Adapter so the network-agnostic poll task never imports `AgentRelay`.
