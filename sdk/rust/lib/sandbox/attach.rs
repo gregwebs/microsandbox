@@ -1,6 +1,12 @@
 //! Interactive attach types for terminal bridging with sandboxes.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use microsandbox_protocol::{
     exec::{
@@ -102,10 +108,22 @@ enum AttachMessage {
 
 /// Queues terminal input while one write waits for guest stdin credit.
 struct TerminalInput {
-    queued: VecDeque<Vec<u8>>,
-    queued_bytes: usize,
+    queued: VecDeque<BudgetedInput>,
+    budget: Arc<InputBudget>,
     pending_write: Option<AbortOnDropHandle<MicrosandboxResult<()>>>,
     closed: bool,
+}
+
+/// One byte budget for queued terminal chunks and the in-flight pending write.
+#[derive(Default)]
+struct InputBudget {
+    bytes: AtomicUsize,
+}
+
+struct BudgetedInput {
+    data: Vec<u8>,
+    charged: usize,
+    budget: Arc<InputBudget>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -406,11 +424,45 @@ impl AttachProtocol {
     }
 }
 
+impl InputBudget {
+    fn charge(self: &Arc<Self>, data: Vec<u8>) -> MicrosandboxResult<BudgetedInput> {
+        let charged = data.len();
+        let mut current = self.bytes.load(Ordering::Acquire);
+        loop {
+            let next = current
+                .checked_add(charged)
+                .filter(|total| *total <= MAX_TERMINAL_INPUT_BACKLOG)
+                .ok_or_else(terminal_backlog_error)?;
+            match self.bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(BudgetedInput {
+                        data,
+                        charged,
+                        budget: Arc::clone(self),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for BudgetedInput {
+    fn drop(&mut self) {
+        self.budget.bytes.fetch_sub(self.charged, Ordering::AcqRel);
+    }
+}
+
 impl TerminalInput {
     fn new() -> Self {
         Self {
             queued: VecDeque::new(),
-            queued_bytes: 0,
+            budget: Arc::new(InputBudget::default()),
             pending_write: None,
             closed: false,
         }
@@ -429,23 +481,26 @@ impl TerminalInput {
             return Ok(());
         }
 
+        let data = self.budget.charge(data)?;
+        self.push_budgeted(client, id, window, data);
+        Ok(())
+    }
+
+    fn push_budgeted(
+        &mut self,
+        client: &Arc<AgentClient>,
+        id: u32,
+        window: Option<Arc<InputWindow>>,
+        data: BudgetedInput,
+    ) {
+        if self.closed {
+            return;
+        }
         if self.pending_write.is_none() {
             self.pending_write = Some(spawn_stdin_write(Arc::clone(client), id, window, data));
-            return Ok(());
+        } else {
+            self.queued.push_back(data);
         }
-
-        let queued_bytes = self.queued_bytes.checked_add(data.len()).ok_or_else(|| {
-            MicrosandboxError::Terminal("terminal input backlog size overflow".into())
-        })?;
-        if queued_bytes > MAX_TERMINAL_INPUT_BACKLOG {
-            return Err(MicrosandboxError::Terminal(
-                "terminal input backlog exceeded 64 MiB while guest stdin was blocked".into(),
-            ));
-        }
-
-        self.queued_bytes = queued_bytes;
-        self.queued.push_back(data);
-        Ok(())
     }
 
     /// Start the next queued write after the previous one completes.
@@ -458,7 +513,6 @@ impl TerminalInput {
         self.pending_write = None;
 
         if let Some(data) = self.queued.pop_front() {
-            self.queued_bytes -= data.len();
             self.pending_write = Some(spawn_stdin_write(Arc::clone(client), id, window, data));
         }
     }
@@ -473,7 +527,6 @@ impl TerminalInput {
         self.closed = true;
         self.pending_write = None;
         self.queued.clear();
-        self.queued_bytes = 0;
         true
     }
 }
@@ -509,19 +562,33 @@ pub(crate) fn input_contains_detach_sequence(
 }
 
 /// Keep receiving agent messages while stdin waits for guest start or credit.
+fn terminal_backlog_error() -> MicrosandboxError {
+    MicrosandboxError::Terminal(
+        "terminal input backlog exceeded 64 MiB while guest stdin was blocked".into(),
+    )
+}
+
 fn spawn_stdin_write(
     client: Arc<AgentClient>,
     id: u32,
     window: Option<Arc<InputWindow>>,
-    data: Vec<u8>,
+    mut data: BudgetedInput,
 ) -> AbortOnDropHandle<MicrosandboxResult<()>> {
     AbortOnDropHandle::new(tokio::spawn(async move {
         if let Some(window) = window {
             window.wait_started().await?;
-            window.send(&client, id, data).await
+            window
+                .send(&client, id, std::mem::take(&mut data.data))
+                .await
         } else {
             client
-                .send(id, MessageType::ExecStdin, &ExecStdin { data })
+                .send(
+                    id,
+                    MessageType::ExecStdin,
+                    &ExecStdin {
+                        data: std::mem::take(&mut data.data),
+                    },
+                )
                 .await?;
             Ok(())
         }
@@ -1141,6 +1208,34 @@ mod tests {
                 .build()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn input_budget_releases_on_drop_and_rejects_over_limit() {
+        let budget = Arc::new(InputBudget::default());
+        let held = budget
+            .charge(vec![0; MAX_TERMINAL_INPUT_BACKLOG - 1024])
+            .unwrap();
+        assert_eq!(
+            budget.bytes.load(Ordering::Acquire),
+            MAX_TERMINAL_INPUT_BACKLOG - 1024
+        );
+        assert!(matches!(
+            budget.charge(vec![0; 2048]),
+            Err(MicrosandboxError::Terminal(message)) if message.contains("backlog exceeded 64 MiB")
+        ));
+        assert!(budget.charge(vec![0; 1024]).is_ok());
+        drop(held);
+        assert_eq!(budget.bytes.load(Ordering::Acquire), 1024);
+    }
+
+    #[test]
+    fn failed_charge_does_not_change_budget() {
+        let budget = Arc::new(InputBudget::default());
+        let before = budget.bytes.load(Ordering::Acquire);
+        let result = budget.charge(vec![0; MAX_TERMINAL_INPUT_BACKLOG + 1]);
+        assert!(result.is_err());
+        assert_eq!(budget.bytes.load(Ordering::Acquire), before);
     }
 
     #[test]
