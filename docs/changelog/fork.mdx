@@ -9,6 +9,17 @@ This fork tracks upstream microsandbox and adds the features below. They are not
 weekly pages, which upstream owns; this page is the fork's own changelog and is the place new
 fork-only entries belong.
 
+## Re-applied on v0.8.7
+
+The fork is based on upstream v0.8.7. Fork network messages use protocol generation 14; upstream
+keeps generation 11 for resource observation, and the previous fork generation-11 assignments are
+retired. Auto-publish requires a generation-14 guest agent.
+
+Placeholder passthrough is the upstream sandbox-wide mechanism. The previous location-scoped
+placeholder refusal and the `StdinFilter` hooks are not carried. `agent-vm` sets placeholder
+passthrough hosts to the projected egress allowlist at launch and on live policy replacement, and
+sets `MSB_SECRET_STORE=file` so file-backed secrets never prompt the host keychain.
+
 ## File-backed (rotating) secrets
 
 Secrets can be bound to a host file instead of an environment variable. The network engine
