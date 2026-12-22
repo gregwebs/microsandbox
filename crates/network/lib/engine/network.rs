@@ -1510,16 +1510,18 @@ mod tests {
 
     #[test]
     fn multi_tenant_profile_refuses_active_interception() {
-        let mut config = NetworkConfig::default();
-        config.intercept = InterceptConfig {
-            rules: vec![InterceptRule {
-                host: "api.example.com".into(),
-                method: "GET".into(),
-                path_prefix: "/".into(),
-                dispatch_on_headers: false,
-            }],
-            hook: Some(vec!["/bin/true".into()]),
-            max_request_bytes: 1024,
+        let config = NetworkConfig {
+            intercept: InterceptConfig {
+                rules: vec![InterceptRule {
+                    host: "api.example.com".into(),
+                    method: "GET".into(),
+                    path_prefix: "/".into(),
+                    dispatch_on_headers: false,
+                }],
+                hook: Some(vec!["/bin/true".into()]),
+                max_request_bytes: 1024,
+            },
+            ..Default::default()
         };
         let mut resolved = resolved(config);
 
