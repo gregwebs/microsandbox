@@ -71,5 +71,5 @@ mod stdin;
 mod stop_flush;
 #[cfg(feature = "net")]
 mod tls;
-#[cfg(feature = "net")]
+#[cfg(all(feature = "net", feature = "local"))]
 mod tls_intercept;

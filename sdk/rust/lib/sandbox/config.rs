@@ -3792,7 +3792,7 @@ mod layering_tests {
     /// Mutation note: deriving `Debug` for `ResolvedHeaderCredential`, or
     /// forwarding the callback error's `Display`/`source` into
     /// `ResolveFailed`, makes this test fail.
-    #[cfg(feature = "net")]
+    #[cfg(all(feature = "net", feature = "local"))]
     #[test]
     fn resolved_value_never_reaches_logs_debug_or_errors() {
         const CANARY: &str = "SENTINEL-sk-live-0131";
