@@ -321,7 +321,7 @@ fn neutral_envelope_preserves_existing_agent_encoding() {
         assert_eq!(agent_bytes, neutral_bytes, "agent generation {generation}");
     }
     assert_eq!(
-        CONTROL_GENERATION, 2,
+        CONTROL_GENERATION, 3,
         "agent observations must not bump control generation"
     );
 }
@@ -454,7 +454,7 @@ fn handshake_limits_and_generation_are_validated_in_both_directions() {
             welcome.max_frame_size,
             welcome.max_in_flight
         ),
-        (2, 8192, 4)
+        (3, 8192, 4)
     );
     welcome.validate_for(&hello).unwrap();
     let mut bad = welcome.clone();
@@ -466,7 +466,7 @@ fn handshake_limits_and_generation_are_validated_in_both_directions() {
     bad = welcome;
     bad.generation = 8;
     assert!(bad.validate_for(&hello).is_err());
-    hello.min_generation = 3;
+    hello.min_generation = 4;
     assert_eq!(
         ControlWelcome::negotiate(&hello, 64).unwrap_err().code,
         "unsupported_generation"
@@ -586,6 +586,15 @@ fn generation_two_inventory_and_requests_are_additive() {
         names
             .iter()
             .all(|name| control_message_min_generation(name) == Some(2))
+    );
+    let mut gen3 = CONTROL_GENERATION_THREE_MESSAGES.to_vec();
+    gen3.sort_unstable();
+    gen3.dedup();
+    assert_eq!(gen3.len(), CONTROL_GENERATION_THREE_MESSAGES.len());
+    assert!(
+        gen3
+            .iter()
+            .all(|name| control_message_min_generation(name) == Some(3))
     );
 
     let requests = [

@@ -584,7 +584,7 @@ mod tests {
         use crate::exec::ExecExited;
 
         let msg =
-            Message::with_payload(MessageType::ExecExited, 7, &ExecExited { code: 42 }).unwrap();
+            Message::with_payload(MessageType::ExecExited, 7, &ExecExited { code: 42, signal: None }).unwrap();
 
         let mut buf = Vec::new();
         write_message(&mut buf, &msg).await.unwrap();
@@ -635,7 +635,7 @@ mod tests {
         use crate::exec::ExecExited;
 
         let msg =
-            Message::with_payload(MessageType::ExecExited, 5, &ExecExited { code: 0 }).unwrap();
+            Message::with_payload(MessageType::ExecExited, 5, &ExecExited { code: 0, signal: None }).unwrap();
 
         let mut buf = Vec::new();
         encode_to_buf(&msg, &mut buf).unwrap();
@@ -655,7 +655,7 @@ mod tests {
         use crate::exec::ExecExited;
 
         let msg =
-            Message::with_payload(MessageType::ExecExited, 5, &ExecExited { code: 0 }).unwrap();
+            Message::with_payload(MessageType::ExecExited, 5, &ExecExited { code: 0, signal: None }).unwrap();
 
         let mut buf = Vec::new();
         encode_to_buf(&msg, &mut buf).unwrap();
@@ -975,7 +975,7 @@ mod tests {
         use crate::exec::ExecExited;
 
         let msg =
-            Message::with_payload(MessageType::ExecExited, 13, &ExecExited { code: 7 }).unwrap();
+            Message::with_payload(MessageType::ExecExited, 13, &ExecExited { code: 7, signal: None }).unwrap();
 
         let mut buf = Vec::new();
         encode_to_buf(&msg, &mut buf).unwrap();

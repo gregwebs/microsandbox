@@ -157,6 +157,10 @@ pub struct ExecStderr {
 pub struct ExecExited {
     /// The exit code of the process.
     pub code: i32,
+
+    /// Termination signal when the process was killed by a signal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
 }
 
 /// Notification that a command failed to start (the user's program

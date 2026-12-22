@@ -245,7 +245,7 @@ fn render_payload_shapes() -> String {
                 validate_only: true,
             }),
             "ExecDefaultsUpdated": entry(&ExecDefaultsUpdated {}),
-            "ExecExited": entry(&ExecExited { code: 0 }),
+            "ExecExited": entry(&ExecExited { code: -1, signal: Some(15) }),
             "ExecFailed": entry(&ExecFailed {
                 kind: ExecFailureKind::NotFound,
                 errno: Some(2),

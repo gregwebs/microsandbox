@@ -90,6 +90,20 @@ pub struct RuntimeCapabilities {
     pub disk_checkpoint_create: bool,
 }
 
+/// Generation-three additive capability record, kept separate from the released gen-2 struct.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeCapabilitiesGenerationThree {
+    /// Generation-two capabilities, flattened on the wire.
+    #[serde(flatten)]
+    pub base: RuntimeCapabilities,
+    /// The running tenant network policy can be replaced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub network_policy_update: bool,
+    /// Live placeholder passthrough hosts can be updated with the policy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placeholder_passthrough_update: bool,
+}
+
 /// Purpose of a full checkpoint capture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -291,6 +305,23 @@ pub struct DiskCompact {
     /// Resolve without applying the plan.
     #[serde(default)]
     pub dry_run: bool,
+}
+
+/// Replace the running sandbox's whole tenant network policy and optional passthrough hosts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkPolicyReplace {
+    /// Complete replacement; the runtime accepts it only if it would decode at boot.
+    pub policy: microsandbox_types::NetworkPolicy,
+    /// Optional complete replacement for live placeholder passthrough hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_passthrough_hosts: Option<Vec<microsandbox_types::HostPattern>>,
+}
+
+/// Tenant policy revision in force after a successful replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkPolicyResult {
+    /// Monotonic per runtime boot; the launch policy is revision 1.
+    pub revision: u64,
 }
 
 /// Accepted and observed memory quantities, all in MiB.

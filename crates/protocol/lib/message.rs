@@ -9,7 +9,7 @@ use crate::error::ProtocolResult;
 //--------------------------------------------------------------------------------------------------
 
 /// Current protocol version.
-pub const PROTOCOL_VERSION: u8 = 13;
+pub const PROTOCOL_VERSION: u8 = 14;
 
 /// Frame flag: this is the last message for the given correlation ID.
 ///
@@ -310,6 +310,26 @@ pub enum MessageType {
     /// Host supplies one-shot guest bootstrap configuration.
     #[strum(serialize = "core.bootstrap")]
     Bootstrap,
+
+    /// Host-side broadcast that a published-port mapping was added or removed.
+    #[strum(serialize = "core.port.event")]
+    PortEvent,
+
+    /// Host requests an in-guest loopback forwarder.
+    #[strum(serialize = "core.loopback.forward")]
+    LoopbackForward,
+
+    /// Host cancels an in-guest loopback forwarder.
+    #[strum(serialize = "core.loopback.forward.cancel")]
+    LoopbackForwardCancel,
+
+    /// Agent acknowledges a loopback forwarder operation. Terminal.
+    #[strum(serialize = "core.loopback.forward.resp")]
+    LoopbackForwardResp,
+
+    /// Host requests an internal filesystem maintenance operation excluded from idle activity.
+    #[strum(serialize = "core.fs.maintenance")]
+    FsMaintenance,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -390,7 +410,8 @@ impl MessageType {
             | Self::ExecDefaultsUpdated
             | Self::FsResponse
             | Self::TcpClosed
-            | Self::TcpFailed => FLAG_TERMINAL,
+            | Self::TcpFailed
+            | Self::LoopbackForwardResp => FLAG_TERMINAL,
             Self::ExecRequest
             | Self::ExecDefaultsUpdate
             | Self::FsRequest
@@ -443,6 +464,11 @@ impl MessageType {
             Self::ExecOutputAck | Self::ExecStdinAck => 10,
             Self::ExecDefaultsUpdate | Self::ExecDefaultsUpdated => 13,
             Self::FsRequest | Self::FsResponse | Self::FsData => 2,
+            Self::PortEvent
+            | Self::LoopbackForward
+            | Self::LoopbackForwardCancel
+            | Self::LoopbackForwardResp
+            | Self::FsMaintenance => 14,
             Self::FsReadFile | Self::FsWriteFile => 12,
             Self::CoreError => 5,
             Self::Ping | Self::Pong | Self::Touch | Self::Touched => 6,
@@ -610,6 +636,11 @@ mod tests {
             (MessageType::TcpClose, "core.tcp.close"),
             (MessageType::TcpClosed, "core.tcp.closed"),
             (MessageType::TcpFailed, "core.tcp.failed"),
+            (MessageType::PortEvent, "core.port.event"),
+            (MessageType::LoopbackForward, "core.loopback.forward"),
+            (MessageType::LoopbackForwardCancel, "core.loopback.forward.cancel"),
+            (MessageType::LoopbackForwardResp, "core.loopback.forward.resp"),
+            (MessageType::FsMaintenance, "core.fs.maintenance"),
         ];
 
         for (mt, expected_str) in &types {
@@ -664,6 +695,11 @@ mod tests {
             MessageType::TcpClose,
             MessageType::TcpClosed,
             MessageType::TcpFailed,
+            MessageType::PortEvent,
+            MessageType::LoopbackForward,
+            MessageType::LoopbackForwardCancel,
+            MessageType::LoopbackForwardResp,
+            MessageType::FsMaintenance,
         ];
 
         for mt in &types {
@@ -683,8 +719,15 @@ mod tests {
     fn test_message_with_payload_roundtrip() {
         use crate::exec::ExecExited;
 
-        let msg =
-            Message::with_payload(MessageType::ExecExited, 7, &ExecExited { code: 42 }).unwrap();
+        let msg = Message::with_payload(
+            MessageType::ExecExited,
+            7,
+            &ExecExited {
+                code: 42,
+                signal: None,
+            },
+        )
+        .unwrap();
 
         assert_eq!(msg.t, MessageType::ExecExited);
         assert_eq!(msg.id, 7);
@@ -701,6 +744,7 @@ mod tests {
         assert_eq!(MessageType::FsResponse.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::TcpClosed.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::TcpFailed.flags(), FLAG_TERMINAL);
+        assert_eq!(MessageType::LoopbackForwardResp.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::Pong.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::Touched.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::WorkloadFrozen.flags(), FLAG_TERMINAL);
@@ -735,6 +779,10 @@ mod tests {
         assert_eq!(MessageType::TcpData.flags(), 0);
         assert_eq!(MessageType::TcpEof.flags(), 0);
         assert_eq!(MessageType::TcpClose.flags(), 0);
+        assert_eq!(MessageType::PortEvent.flags(), 0);
+        assert_eq!(MessageType::LoopbackForward.flags(), 0);
+        assert_eq!(MessageType::LoopbackForwardCancel.flags(), 0);
+        assert_eq!(MessageType::FsMaintenance.flags(), 0);
     }
 
     #[test]
@@ -806,6 +854,17 @@ mod tests {
         assert!(MessageType::ExecDefaultsUpdate.is_available_at(13));
         assert!(!MessageType::ExecDefaultsUpdated.is_available_at(12));
         assert!(MessageType::ExecDefaultsUpdated.is_available_at(13));
+        // Fork network messages and internal FS maintenance are generation-14 only.
+        for mt in [
+            MessageType::PortEvent,
+            MessageType::LoopbackForward,
+            MessageType::LoopbackForwardCancel,
+            MessageType::LoopbackForwardResp,
+            MessageType::FsMaintenance,
+        ] {
+            assert!(!mt.is_available_at(13));
+            assert!(mt.is_available_at(14));
+        }
     }
 
     #[test]
@@ -892,12 +951,23 @@ mod tests {
             );
         }
 
+        for mt in [
+            MessageType::PortEvent,
+            MessageType::LoopbackForward,
+            MessageType::LoopbackForwardCancel,
+            MessageType::LoopbackForwardResp,
+            MessageType::FsMaintenance,
+        ] {
+            assert_eq!(mt.min_protocol_version(), 14, "{mt:?} should require gen 14");
+        }
+
         // Every current type must be sendable to a current peer.
         assert!(MessageType::FsRequest.min_protocol_version() <= PROTOCOL_VERSION);
         assert!(MessageType::FsReadFile.min_protocol_version() <= PROTOCOL_VERSION);
         assert!(MessageType::FsWriteFile.min_protocol_version() <= PROTOCOL_VERSION);
         assert!(MessageType::ExecDefaultsUpdate.min_protocol_version() <= PROTOCOL_VERSION);
         assert!(MessageType::ExecDefaultsUpdated.min_protocol_version() <= PROTOCOL_VERSION);
+        assert!(MessageType::FsMaintenance.min_protocol_version() <= PROTOCOL_VERSION);
     }
 
     #[test]

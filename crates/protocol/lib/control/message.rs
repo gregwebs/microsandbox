@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     BranchCreate, CheckpointCreate, ControlRequest, CpuTarget, DiskCheckpointCreate, DiskCompact,
-    Empty, MemoryTarget, Pause, RootDiskGrow, SecretsResult, SecretsUpdate,
+    Empty, MemoryTarget, NetworkPolicyReplace, Pause, RootDiskGrow, SecretsResult, SecretsUpdate,
 };
 use crate::wire::{Envelope, WireError, decode_value, validate_record};
 
@@ -31,6 +31,12 @@ pub const CONTROL_GENERATION_TWO_MESSAGES: &[&str] = &[
     "control.root-disk.state",
     "control.disk.compact",
     "control.disk.compact.result",
+];
+
+/// Application messages introduced by framed control generation three.
+pub const CONTROL_GENERATION_THREE_MESSAGES: &[&str] = &[
+    "control.network-policy.replace",
+    "control.network-policy.result",
 ];
 
 //--------------------------------------------------------------------------------------------------
@@ -109,6 +115,8 @@ pub enum ControlOperation {
     RootDiskGrow(RootDiskGrow),
     /// Compact selected owned disk chains.
     DiskCompact(DiskCompact),
+    /// Replace the running tenant network policy and optional placeholder passthrough.
+    NetworkPolicyReplace(NetworkPolicyReplace),
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -180,6 +188,13 @@ impl ControlOperation {
                 }
                 Self::DiskCompact(value.deserialized().map_err(|_| WireError::InvalidRecord)?)
             }
+            "control.network-policy.replace" if generation >= 3 => {
+                let value = decode_value(&envelope.p)?;
+                validate_policy_records(&value)?;
+                Self::NetworkPolicyReplace(
+                    value.deserialized().map_err(|_| WireError::InvalidRecord)?,
+                )
+            }
             _ => Self::GenerationOne(ControlRequest::from_envelope(envelope)?),
         };
         Ok(operation)
@@ -190,6 +205,9 @@ impl ControlOperation {
 ///
 /// Unknown extension names remain caller-owned and therefore return `None`.
 pub fn control_message_min_generation(name: &str) -> Option<u8> {
+    if CONTROL_GENERATION_THREE_MESSAGES.contains(&name) {
+        return Some(3);
+    }
     if matches!(
         name,
         "control.jobs"
@@ -216,6 +234,43 @@ pub fn control_message_min_generation(name: &str) -> Option<u8> {
         | "control.error" => 1,
         _ => return None,
     })
+}
+
+fn validate_policy_records(value: &Value) -> Result<(), WireError> {
+    validate_record(value)?;
+    let Value::Map(fields) = value else {
+        unreachable!()
+    };
+    let Some((_, policy)) = fields
+        .iter()
+        .find(|(key, _)| key.as_text() == Some("policy"))
+    else {
+        return Ok(());
+    };
+    validate_record(policy)?;
+    let Value::Map(policy_fields) = policy else {
+        unreachable!()
+    };
+    let Some((_, Value::Array(rules))) = policy_fields
+        .iter()
+        .find(|(key, _)| key.as_text() == Some("rules"))
+    else {
+        return Ok(());
+    };
+    for rule in rules {
+        validate_record(rule)?;
+        let Value::Map(rule_fields) = rule else {
+            unreachable!()
+        };
+        if let Some((_, destination)) = rule_fields
+            .iter()
+            .find(|(key, _)| key.as_text() == Some("destination"))
+            && matches!(destination, Value::Map(_))
+        {
+            validate_record(destination)?;
+        }
+    }
+    Ok(())
 }
 
 impl ControlRequest {

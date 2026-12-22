@@ -21,6 +21,9 @@ pub mod labels_delta;
 /// Operation-bound CPU and memory resize tracking over host control.
 pub mod resize;
 
+/// Host-to-host port publication events and loopback forwarding messages.
+pub mod network;
+
 //--------------------------------------------------------------------------------------------------
 // Constants: Host↔Guest Shutdown Timings
 //--------------------------------------------------------------------------------------------------
