@@ -1,4 +1,4 @@
-#![cfg(unix)]
+#![cfg(all(unix, feature = "local"))]
 
 //! Regression fixture for issue #53: an interactive attach session that has
 //! already produced a terminal output burst must still deliver its trailing

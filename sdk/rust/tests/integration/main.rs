@@ -1,6 +1,6 @@
 //! Consolidated live local microVM integration tests for `microsandbox`.
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "local"))]
 mod attach_burst;
 #[cfg(unix)]
 mod attach_output;
