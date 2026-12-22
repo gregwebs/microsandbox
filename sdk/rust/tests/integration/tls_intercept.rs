@@ -2752,8 +2752,8 @@ echo "status=$status"
 
     let stdout = out.stdout().expect("utf8 stdout");
     assert!(
-        !stdout.contains("status=0"),
-        "expected curl to fail (placeholder blocked), stdout: {stdout}, stderr: {}",
+        stdout.contains("code=403"),
+        "expected a synthesized 403 refusal when the secret file is missing, stdout: {stdout}, stderr: {}",
         out.stderr().unwrap_or_default()
     );
 
