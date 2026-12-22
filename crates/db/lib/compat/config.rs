@@ -170,10 +170,6 @@ fn reject_network_features(raw: &str, caller_overrides: bool) -> Result<(), &'st
     if field_has_content(network.get("auto_publish")) {
         return Err("automatic port publishing requires v0.8.7 or later");
     }
-    if field_has_content(network.get("proxy_from_env")) {
-        return Err("network proxy_from_env requires v0.8.7 or later");
-    }
-
     if let Some(secrets) = network.get("secrets") {
         if field_has_content(secrets.get("header_credentials")) {
             return Err("origin-scoped header credentials require v0.8.7 or later");
@@ -536,10 +532,6 @@ mod tests {
                 "automatic port publishing",
             ),
             (
-                serde_json::json!({"network":{"proxy_from_env":true}}),
-                "proxy_from_env",
-            ),
-            (
                 serde_json::json!({"network":{"secrets":{"header_credentials":[{
                     "id":"one","reference":"msb-managed/cat/owner/one"
                 }]}}}),
@@ -599,7 +591,6 @@ mod tests {
         for network in [
             serde_json::json!({"intercept":{"replace":{"rules":[]}}}),
             serde_json::json!({"auto_publish":{"replace":{}}}),
-            serde_json::json!({"proxy_from_env":true}),
             serde_json::json!({"secrets":{"header_credentials":{"replace":[{
                 "id":"one","reference":"msb-managed/cat/owner/one"
             }]}}}),

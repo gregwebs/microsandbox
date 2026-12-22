@@ -1155,6 +1155,28 @@ fn reply_for_maps_policy_results_refusal_effects_and_capabilities() {
         _ => panic!("expected a refusal"),
     }
 
+    // Pre-mutation refusal codes restore their historical `none` effect on a
+    // mutation request even when the executor leaves an explicit effect unset.
+    for code in ["configuration_not_applied", "memory_pressure"] {
+        let refusal = super::handler::reply_for(
+            RuntimeControlResponse {
+                ok: false,
+                error_code: Some(code.into()),
+                error: Some("artificial refusal".into()),
+                ..Default::default()
+            },
+            true,
+            2,
+        );
+        match refusal {
+            Reply::Error(error) => {
+                assert_eq!(error.code, code);
+                assert_eq!(error.effect, ErrorEffect::None);
+            }
+            _ => panic!("expected a refusal"),
+        }
+    }
+
     // Without an explicit effect a mutation keeps the blanket `unknown`.
     let unexplained = super::handler::reply_for(
         RuntimeControlResponse {

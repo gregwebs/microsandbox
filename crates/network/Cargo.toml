@@ -118,6 +118,7 @@ core-foundation = { version = "0.9", optional = true }
 system-configuration = { version = "0.7", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+cap-primitives = { workspace = true }
 rustls-platform-verifier = { workspace = true, optional = true }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_Dns", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_IO", "Win32_System_LibraryLoader"], optional = true }
 

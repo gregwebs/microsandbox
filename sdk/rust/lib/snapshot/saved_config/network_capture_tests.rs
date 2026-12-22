@@ -47,6 +47,41 @@ fn capture(
         .project_network(bindings, &NetworkCaptureControls::default())
 }
 
+#[test]
+fn network_capture_refuses_nonportable_fork_network_features() {
+    let cases = [
+        (
+            "intercept",
+            json!({
+                "rules": [{
+                    "host": "api.example.com",
+                    "method": "GET",
+                    "path_prefix": "/",
+                    "dispatch_on_headers": false
+                }],
+                "hook": ["/bin/true"],
+                "max_request_bytes": 1024
+            }),
+            "network.intercept",
+        ),
+        ("proxy_from_env", json!(true), "network.proxy_from_env"),
+        (
+            "auto_publish",
+            json!({"poll_interval_ms": 2000, "host_bind": "127.0.0.1"}),
+            "network.auto_publish",
+        ),
+    ];
+    for (field, value, expected) in cases {
+        let mut raw = source();
+        raw["network"][field] = value;
+        let error = capture(&raw, NetworkCaptureBindings::default()).unwrap_err();
+        assert!(
+            error.to_string().contains(expected),
+            "expected {expected} refusal, got {error}"
+        );
+    }
+}
+
 fn is_unknown<T>(value: &Option<SavedValue<T>>) -> bool {
     matches!(
         value,

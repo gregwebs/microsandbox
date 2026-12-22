@@ -263,22 +263,32 @@ pub(super) fn reply_for(
     mutation: bool,
     generation: u8,
 ) -> Reply {
-    let error = || ControlError {
-        code: result
+    let error = || {
+        let code = result
             .error_code
             .clone()
-            .unwrap_or_else(|| "operation_failed".into()),
-        message: result
+            .unwrap_or_else(|| "operation_failed".into());
+        let message = result
             .error
             .clone()
-            .unwrap_or_else(|| "control operation failed".into()),
-        // A refusal that provably precedes the change reports `none`; every other failure of a
-        // mutation keeps the blanket `unknown`.
-        effect: result.error_effect.unwrap_or(if mutation {
-            ErrorEffect::Unknown
-        } else {
-            ErrorEffect::None
-        }),
+            .unwrap_or_else(|| "control operation failed".into());
+        let provably_no_effect = matches!(
+            code.as_str(),
+            "configuration_not_applied" | "memory_pressure"
+        );
+        ControlError {
+            code,
+            message,
+            // A refusal that provably precedes the change reports `none`; every other failure of a
+            // mutation keeps the blanket `unknown`.
+            effect: result
+                .error_effect
+                .unwrap_or(if !mutation || provably_no_effect {
+                    ErrorEffect::None
+                } else {
+                    ErrorEffect::Unknown
+                }),
+        }
     };
     if let Some(secrets) = result.secret_result.clone() {
         Reply::Secrets(secrets)

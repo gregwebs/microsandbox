@@ -41,14 +41,11 @@ async fn read_through_local_backend(strict: bool) -> Vec<MicrosandboxResult<usiz
 }
 
 #[tokio::test]
-async fn local_backend_log_readers_apply_its_strict_host_file_policy() {
-    for result in read_through_local_backend(false).await {
-        assert_eq!(result.unwrap(), 1);
-    }
-
-    for result in read_through_local_backend(true).await {
-        let message = result.unwrap_err().to_string();
-        assert!(message.contains("runtime.strict_host_files"), "{message}");
-        assert!(message.contains("\"logs\""), "{message}");
+async fn local_backend_log_readers_reject_symlinked_logs_even_without_strict_host_files() {
+    for strict in [false, true] {
+        for result in read_through_local_backend(strict).await {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("\"logs\""), "{message}");
+        }
     }
 }

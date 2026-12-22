@@ -27,7 +27,7 @@ use std::future::Future;
 use std::path::Path;
 #[cfg(feature = "stream")]
 use std::pin::Pin;
-use std::sync::{Arc, atomic::AtomicU32};
+use std::sync::{Arc, Mutex, atomic::AtomicU32};
 #[cfg(feature = "stream")]
 use std::time::Duration;
 
@@ -55,7 +55,7 @@ use tokio::net::UnixStream;
 use tokio::net::windows::named_pipe::ClientOptions;
 #[cfg(all(feature = "stream", feature = "uds", unix))]
 use tokio::sync::watch;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 #[cfg(feature = "stream")]
 use tokio::time::Instant;
@@ -182,6 +182,16 @@ enum WriterFrame {
     LocalBulk(PreparedLocalBulk),
 }
 
+/// Lock the correlation route map without requiring an async runtime or
+/// panicking on poison; map operations never hold the lock across an await.
+fn lock_pending(
+    pending: &Mutex<HashMap<u32, CorrelationRoute>>,
+) -> std::sync::MutexGuard<'_, HashMap<u32, CorrelationRoute>> {
+    pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// One decoded transport item before the caller chooses its raw or typed API view.
 enum InboundFrame {
     Raw(RawFrame),
@@ -221,18 +231,7 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        let pending = Arc::clone(&self.pending);
-        let id = self.id;
-        if let Ok(mut map) = pending.try_lock() {
-            map.remove(&id);
-        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            // The map is momentarily contended because a frame is being
-            // dispatched; hand removal to the runtime rather than blocking a
-            // synchronous drop on an async lock.
-            handle.spawn(async move {
-                pending.lock().await.remove(&id);
-            });
-        }
+        lock_pending(&self.pending).remove(&self.id);
     }
 }
 
@@ -494,7 +493,7 @@ impl AgentClient {
     pub async fn abort(&self) {
         self.reader_handle.abort();
         self.writer_handle.abort();
-        self.pending.lock().await.clear();
+        lock_pending(&self.pending).clear();
     }
 
     /// Whether the transport has stopped carrying frames.
@@ -539,7 +538,7 @@ impl AgentClient {
         let id = self.reserve_id(tx).await?;
 
         if let Err(e) = self.write_frame_owned(id, flags, body).await {
-            self.pending.lock().await.remove(&id);
+            lock_pending(&self.pending).remove(&id);
             return Err(e);
         }
 
@@ -548,7 +547,7 @@ impl AgentClient {
             .await
             .ok_or(AgentClientError::ReaderClosed(id))?
             .into_raw_frame()?;
-        self.pending.lock().await.remove(&id);
+        lock_pending(&self.pending).remove(&id);
         Ok(frame)
     }
 
@@ -579,7 +578,7 @@ impl AgentClient {
         let id = self.reserve_id(tx).await?;
 
         if let Err(e) = self.write_frame_owned(id, flags, body).await {
-            self.pending.lock().await.remove(&id);
+            lock_pending(&self.pending).remove(&id);
             return Err(e);
         }
 
@@ -597,7 +596,7 @@ impl AgentClient {
 
     /// Remove a streaming correlation from local dispatch after its peer has been told to stop.
     pub async fn forget_stream(&self, id: u32) {
-        self.pending.lock().await.remove(&id);
+        lock_pending(&self.pending).remove(&id);
     }
 
     /// The cached `core.ready` handshake frame body bytes (CBOR-encoded).
@@ -728,9 +727,9 @@ impl AgentClient {
     pub async fn subscribe(&self, id: u32) -> AgentClientResult<Subscription> {
         let (raw_tx, raw_rx) = mpsc::channel(STREAM_QUEUE_CAPACITY);
         {
-            let mut pending = self.pending.lock().await;
+            let mut pending = lock_pending(&self.pending);
             if pending.contains_key(&id) {
-                return Err(AgentClientError::IdRangeExhausted);
+                return Err(AgentClientError::SubscriptionIdOccupied(id));
             }
             pending.insert(
                 id,
@@ -830,7 +829,7 @@ impl AgentClient {
 
     /// Cancel an entire raw-bulk correlation and retain its route through terminal cleanup.
     pub async fn cancel_bulk(&self, id: u32, cancel: &BulkCancel) -> AgentClientResult<()> {
-        if let Some(route) = self.pending.lock().await.get_mut(&id) {
+        if let Some(route) = lock_pending(&self.pending).get_mut(&id) {
             route.state = CorrelationState::Cancelling;
         }
         self.send(id, MessageType::BulkCancel, cancel).await
@@ -866,7 +865,7 @@ impl AgentClient {
             return Err(AgentClientError::IdRangeExhausted);
         }
 
-        let replaced = self.pending.lock().await.insert(
+        let replaced = lock_pending(&self.pending).insert(
             id,
             CorrelationRoute {
                 tx,
@@ -1443,7 +1442,7 @@ async fn reader_loop<R>(
     let _ = connection_shutdown_tx.send(true);
 
     // Reader exited — drop all senders so outstanding receivers wake up.
-    let mut map = pending.lock().await;
+    let mut map = lock_pending(&pending);
     map.clear();
 }
 
@@ -1463,7 +1462,7 @@ where
         dispatch_frame(InboundFrame::Raw(frame), &pending).await;
     }
 
-    pending.lock().await.clear();
+    lock_pending(&pending).clear();
 }
 
 #[cfg(feature = "stream")]
@@ -1473,7 +1472,7 @@ async fn dispatch_frame(frame: InboundFrame, pending: &Arc<Mutex<HashMap<u32, Co
     let is_terminal = (flags & FLAG_TERMINAL) != 0;
 
     let tx = {
-        let mut map = pending.lock().await;
+        let mut map = lock_pending(pending);
         let Some(route) = map.get(&id) else {
             tracing::trace!("agent client: no pending handler for id={id}");
             return;
@@ -1489,7 +1488,7 @@ async fn dispatch_frame(frame: InboundFrame, pending: &Arc<Mutex<HashMap<u32, Co
     };
 
     if tx.send(frame).await.is_err() {
-        pending.lock().await.remove(&id);
+        lock_pending(pending).remove(&id);
     }
 }
 
@@ -2537,12 +2536,12 @@ mod tests {
             .await
             .unwrap();
         late_observed.await.unwrap();
-        assert!(client.pending.lock().await.contains_key(&id));
+        assert!(lock_pending(&client.pending).contains_key(&id));
         let _ = send_terminal.send(());
         assert!(
             matches!(frames.recv().await, Some(AgentFrame::Control(message)) if message.t == MessageType::TcpClosed)
         );
-        assert!(!client.pending.lock().await.contains_key(&id));
+        assert!(!lock_pending(&client.pending).contains_key(&id));
         server.await.unwrap();
     }
 
@@ -2647,6 +2646,27 @@ mod tests {
         let _server_io = server.await.unwrap();
     }
 
+    #[test]
+    fn subscription_drop_removes_route_without_an_async_runtime() {
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _rx) = mpsc::channel(1);
+        lock_pending(&pending).insert(
+            7,
+            CorrelationRoute {
+                tx,
+                state: CorrelationState::Active,
+            },
+        );
+        let (_raw_tx, raw_rx) = mpsc::channel(1);
+        let sub = Subscription {
+            id: 7,
+            rx: raw_rx,
+            pending: Arc::clone(&pending),
+        };
+        std::thread::spawn(move || drop(sub)).join().unwrap();
+        assert!(!lock_pending(&pending).contains_key(&7));
+    }
+
     #[cfg(feature = "stream")]
     #[tokio::test]
     async fn subscribe_delivers_reserved_broadcasts_and_unregisters_on_drop() {
@@ -2692,33 +2712,19 @@ mod tests {
         assert_eq!(received.t, MessageType::PortEvent);
         let got: PortEvent = received.payload().unwrap();
         assert_eq!(got, event);
-        assert!(
-            client
-                .pending
-                .lock()
-                .await
-                .contains_key(&PORT_EVENT_BROADCAST_ID)
-        );
+        assert!(lock_pending(&client.pending).contains_key(&PORT_EVENT_BROADCAST_ID));
+        let duplicate = match client.subscribe(PORT_EVENT_BROADCAST_ID).await {
+            Ok(_) => panic!("duplicate subscription must be refused"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            duplicate,
+            AgentClientError::SubscriptionIdOccupied(id) if id == PORT_EVENT_BROADCAST_ID
+        ));
 
         drop(sub);
-        // Removal is synchronous unless the map was contended; poll briefly.
-        for _ in 0..50 {
-            if !client
-                .pending
-                .lock()
-                .await
-                .contains_key(&PORT_EVENT_BROADCAST_ID)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         assert!(
-            !client
-                .pending
-                .lock()
-                .await
-                .contains_key(&PORT_EVENT_BROADCAST_ID),
+            !lock_pending(&client.pending).contains_key(&PORT_EVENT_BROADCAST_ID),
             "dropping the subscription must unregister the correlation"
         );
     }

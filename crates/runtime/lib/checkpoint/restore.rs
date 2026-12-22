@@ -616,6 +616,11 @@ fn parse_restored_agent_resource(
 
     let ready: GuestReady = serde_json::from_str(value("ready")?)
         .map_err(|error| format!("checkpoint guest readiness is invalid: {error}"))?;
+    if protocol_generation == 11 && ready.freeze_resources_version != Some(1) {
+        return Err(
+            "checkpoint guest agent protocol generation 11 lacks upstream resource-observation evidence; this is an ambiguous retired fork generation-11 checkpoint — recapture it with an upstream or current build".into(),
+        );
+    }
     if ready.public.workload_transport_barrier_version != Some(WORKLOAD_TRANSPORT_BARRIER_VERSION) {
         return Err("checkpoint guest has an unsupported development transport-credit contract; recreate the full snapshot with a matching build".into());
     }
@@ -876,6 +881,27 @@ mod tests {
         let bytes = std::fs::read(sandbox.path().join("restore-mount-warnings.json")).unwrap();
         assert_eq!(bytes, b"[]");
         assert_eq!(std::fs::read_dir(sandbox.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn refuses_ambiguous_fork_generation_11_but_admits_upstream_generation_11() {
+        let fork = agent_resource(11);
+        let error = parse_restored_agent_resource(&fork, "attempt")
+            .err()
+            .unwrap();
+        assert!(
+            error.contains("ambiguous retired fork generation-11 checkpoint"),
+            "{error}"
+        );
+
+        let mut upstream = agent_resource(11);
+        let mut ready: serde_json::Value =
+            serde_json::from_str(&upstream.binding["ready"]).unwrap();
+        ready["freeze_resources_version"] = serde_json::json!(1);
+        upstream.binding.insert("ready".into(), ready.to_string());
+        let restored = parse_restored_agent_resource(&upstream, "attempt").unwrap();
+        assert_eq!(restored.protocol_generation, 11);
+        assert_eq!(restored.ready.freeze_resources_version, Some(1));
     }
 
     #[test]

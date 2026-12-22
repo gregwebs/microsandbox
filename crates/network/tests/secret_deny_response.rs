@@ -413,7 +413,7 @@ async fn secret_denials_answer_only_when_an_http_response_is_safe() {
 async fn file_backed_secret_denial_names_the_unreadable_credential() {
     let check = async {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("token");
+        let path = dir.path().canonicalize().unwrap().join("token");
         let secrets = || {
             Arc::new(SecretsConfig {
                 violation_action: SecretViolationAction::Block,

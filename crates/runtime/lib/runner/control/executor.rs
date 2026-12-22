@@ -621,22 +621,13 @@ impl RuntimeControlExecutor {
                     | ControlRequest::BranchCreate { .. }
                     | ControlRequest::BranchCreateMemfd { .. }
             );
-        if mutation
-            && state.retention.record().pending
-                == Some(crate::retention::RetentionTransition::Start)
-        {
-            return control_error(
-                "runtime_busy",
-                "runtime activation has not confirmed its configuration",
-            );
-        }
-        if mutation && state.lifecycle != RuntimeLifecycle::Running && !resident_operation {
-            return control_error(
-                "runtime_busy",
-                "runtime lifecycle does not currently admit mutations",
-            );
-        }
-        if let Some(refused) = exhausted_mutation_refusal(mutation, state.revision) {
+        if let Some(refused) = mutation_preflight_refusal(
+            mutation,
+            resident_operation,
+            state.lifecycle,
+            state.revision,
+            state.retention.record().pending,
+        ) {
             return refused;
         }
 
@@ -1082,17 +1073,13 @@ impl RuntimeControlExecutor {
             let id = resize_id.unwrap_or_else(|| format!("legacy-{}", new_runtime_boot_id()));
             state.resize.accepted(id, target, accepted, status);
         }
-        if mutation && (response.ok || partial) {
-            match state.revision.checked_add(1) {
-                Some(revision) => state.revision = revision,
-                None => {
-                    state.lifecycle = RuntimeLifecycle::Retiring;
-                    return control_error(
-                        "revision_exhausted",
-                        "runtime mutation revision is exhausted",
-                    );
-                }
-            }
+        if let Some(refused) = commit_mutation_revision(
+            mutation,
+            response.ok || partial,
+            &mut state.revision,
+            &mut state.lifecycle,
+        ) {
+            return refused;
         }
         if configuration_change && response.ok {
             // Native setters clamp/round requests. Persist their accepted target, not the
@@ -1406,66 +1393,58 @@ fn retained_source_after(
     Some(source)
 }
 
-/// What one mutation attempt leaves behind: the lifecycle and revision it ends at, and its reply.
-#[cfg(test)]
-struct MutationOutcome {
-    lifecycle: RuntimeLifecycle,
-    revision: u64,
-    response: ControlResponse,
+/// Commit the bookkeeping half of a dispatched mutation.
+///
+/// Production dispatch and the control-path tests call this same function, so revision
+/// exhaustion cannot be tested against a divergent copy of the lifecycle transition.
+fn commit_mutation_revision(
+    mutation: bool,
+    applied: bool,
+    revision: &mut u64,
+    lifecycle: &mut RuntimeLifecycle,
+) -> Option<ControlResponse> {
+    if !mutation || !applied {
+        return None;
+    }
+    match revision.checked_add(1) {
+        Some(next) => {
+            *revision = next;
+            None
+        }
+        None => {
+            *lifecycle = RuntimeLifecycle::Retiring;
+            Some(control_error(
+                "revision_exhausted",
+                "runtime mutation revision is exhausted",
+            ))
+        }
+    }
 }
 
-/// Test seam for the mutation gate, revision preflight, dispatch, and bookkeeping tail.
-#[cfg(test)]
-fn admit_mutation<F>(
+/// Shared preflight for mutation admission and revision exhaustion.
+///
+/// Production dispatch and the test seam call this same gate so tests cannot
+/// drift from the lifecycle and refusal behavior they claim to cover.
+fn mutation_preflight_refusal(
     mutation: bool,
     resident_operation: bool,
     lifecycle: RuntimeLifecycle,
     revision: u64,
-    resident_paused: &std::sync::atomic::AtomicBool,
-    dispatch: F,
-) -> MutationOutcome
-where
-    F: FnOnce() -> (RuntimeLifecycle, ControlResponse),
-{
+    pending: Option<crate::retention::RetentionTransition>,
+) -> Option<ControlResponse> {
+    if mutation && pending == Some(crate::retention::RetentionTransition::Start) {
+        return Some(control_error(
+            "runtime_busy",
+            "runtime activation has not confirmed its configuration",
+        ));
+    }
     if mutation && lifecycle != RuntimeLifecycle::Running && !resident_operation {
-        return MutationOutcome {
-            lifecycle,
-            revision,
-            response: control_error(
-                "runtime_busy",
-                "runtime lifecycle does not currently admit mutations",
-            ),
-        };
+        return Some(control_error(
+            "runtime_busy",
+            "runtime lifecycle does not currently admit mutations",
+        ));
     }
-    if let Some(refused) = exhausted_mutation_refusal(mutation, revision) {
-        return MutationOutcome {
-            lifecycle: RuntimeLifecycle::Retiring,
-            revision,
-            response: refused,
-        };
-    }
-    let (lifecycle, response) = dispatch();
-    resident_paused.store(
-        lifecycle != RuntimeLifecycle::Running,
-        std::sync::atomic::Ordering::Release,
-    );
-    let partial = matches!(
-        response.secret_result,
-        Some(microsandbox_protocol::control::SecretsResult::Failed {
-            applied_count: 1..,
-            ..
-        })
-    );
-    let revision = if mutation && (response.ok || partial) {
-        revision + 1
-    } else {
-        revision
-    };
-    MutationOutcome {
-        lifecycle,
-        revision,
-        response,
-    }
+    exhausted_mutation_refusal(mutation, revision)
 }
 
 /// Refusal for a mutation whose bookkeeping revision cannot advance.
@@ -1702,14 +1681,13 @@ mod tests {
 
     /// A refused preflight never reaches the swap point, so the policy keeps its revision.
     ///
-    /// The dispatcher is the real one (`apply_network_policy_replace` against a real handle), and
-    /// it reports whether it ran at all: if the preflight were dropped or moved after dispatch,
-    /// the policy would change here and the test would see it.
+    /// The production preflight and revision bookkeeping functions are used directly with the
+    /// real dispatcher (`apply_network_policy_replace` against a real handle). If the gate were
+    /// dropped or moved after dispatch, the policy would change here and the test would see it.
     #[cfg(feature = "net")]
     #[test]
     fn a_refused_preflight_leaves_the_network_policy_untouched() {
         use std::cell::Cell;
-        use std::sync::atomic::AtomicBool;
 
         use microsandbox_network::policy::NetworkPolicy;
         use microsandbox_network::policy::handle::NetworkPolicyHandle;
@@ -1723,59 +1701,46 @@ mod tests {
             rules: Vec::new(),
         };
         let dispatched = Cell::new(false);
+        let mut lifecycle = RuntimeLifecycle::Running;
+        let mut revision = u64::MAX;
 
-        let outcome = admit_mutation(
-            true,
-            false,
-            RuntimeLifecycle::Running,
-            u64::MAX,
-            &AtomicBool::new(false),
-            || {
-                dispatched.set(true);
-                (
-                    RuntimeLifecycle::Running,
-                    apply_network_policy_replace(Some(&handle), None, replacement.clone(), None),
-                )
-            },
-        );
-
+        let refused = mutation_preflight_refusal(true, false, lifecycle, revision, None)
+            .expect("exhausted revision must be refused");
         assert!(!dispatched.get(), "the preflight must precede dispatch");
-        assert!(!outcome.response.ok);
+        assert!(!refused.ok);
+        assert_eq!(refused.error_code.as_deref(), Some("revision_exhausted"));
+        assert_eq!(refused.error_effect, Some(ErrorEffect::None));
         assert_eq!(
-            outcome.response.error_code.as_deref(),
-            Some("revision_exhausted")
+            lifecycle,
+            RuntimeLifecycle::Running,
+            "a refused preflight must not retire the runtime"
         );
-        assert_eq!(
-            outcome.response.error_effect,
-            Some(ErrorEffect::None),
-            "the refusal precedes any change"
-        );
-        assert_eq!(outcome.lifecycle, RuntimeLifecycle::Retiring);
-        assert_eq!(outcome.revision, u64::MAX);
+        assert_eq!(revision, u64::MAX);
         assert_eq!(handle.revision(), 1, "the policy must be untouched");
         assert!(handle.load().rules.is_empty());
+        assert!(commit_mutation_revision(true, false, &mut revision, &mut lifecycle).is_none());
 
         // One revision below the terminal value the same dispatcher runs, the swap lands and the
-        // bookkeeping revision advances: the tail is part of the same unit.
-        let outcome = admit_mutation(
-            true,
-            false,
-            RuntimeLifecycle::Running,
-            u64::MAX - 1,
-            &AtomicBool::new(false),
-            || {
-                dispatched.set(true);
-                (
-                    RuntimeLifecycle::Running,
-                    apply_network_policy_replace(Some(&handle), None, replacement, None),
-                )
-            },
-        );
-
+        // production bookkeeping advances the revision: the tail is part of the same unit.
+        revision = u64::MAX - 1;
+        assert!(mutation_preflight_refusal(true, false, lifecycle, revision, None).is_none());
+        dispatched.set(true);
+        let response = apply_network_policy_replace(Some(&handle), None, replacement, None);
+        assert!(response.ok, "{:?}", response.error_code);
+        assert!(commit_mutation_revision(true, true, &mut revision, &mut lifecycle).is_none());
         assert!(dispatched.get());
-        assert!(outcome.response.ok, "{:?}", outcome.response.error_code);
-        assert_eq!(outcome.revision, u64::MAX);
+        assert_eq!(revision, u64::MAX);
         assert_eq!(handle.revision(), 2);
+
+        // Dispatch can race with another path that consumes the last revision; committing
+        // after dispatch must refuse and retire instead of wrapping or leaving state usable.
+        let mut lifecycle = RuntimeLifecycle::Running;
+        let mut revision = u64::MAX;
+        let refused = commit_mutation_revision(true, true, &mut revision, &mut lifecycle)
+            .expect("terminal revision rejection");
+        assert_eq!(refused.error_code.as_deref(), Some("revision_exhausted"));
+        assert_eq!(lifecycle, RuntimeLifecycle::Retiring);
+        assert_eq!(revision, u64::MAX);
     }
 
     #[test]

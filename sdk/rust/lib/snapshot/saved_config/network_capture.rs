@@ -69,6 +69,26 @@ impl RuntimeCaptureSource<'_> {
         bindings: NetworkCaptureBindings,
         controls: &NetworkCaptureControls,
     ) -> MicrosandboxResult<SavedNetworkConfig> {
+        let network = &self.config.spec.network;
+        if network
+            .intercept
+            .as_ref()
+            .is_some_and(microsandbox_types::InterceptConfig::is_active)
+        {
+            return Err(manifest_error(
+                "SCFG_NONPORTABLE: network.intercept is active and cannot be captured in a portable snapshot",
+            ));
+        }
+        if network.proxy_from_env {
+            return Err(manifest_error(
+                "SCFG_NONPORTABLE: network.proxy_from_env is enabled and cannot be captured in a portable snapshot",
+            ));
+        }
+        if network.auto_publish.is_some() {
+            return Err(manifest_error(
+                "SCFG_NONPORTABLE: network.auto_publish is enabled and cannot be captured in a portable snapshot",
+            ));
+        }
         let NetworkSpec {
             enabled,
             interface: _,

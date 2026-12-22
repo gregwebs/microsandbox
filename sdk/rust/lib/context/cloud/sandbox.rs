@@ -999,6 +999,21 @@ fn reject_dropped_cloud_create_fields(config: &SandboxConfig) -> MicrosandboxRes
         return Err(unsupported("network.http.deny_response (local-only)"));
     }
 
+    if let Some(intercept) = &config.spec.network.intercept {
+        // Local network normalization fills an inert default subdocument. Accept that
+        // exact default; reject any configured interception, active or not.
+        let actual = serde_json::to_value(intercept)?;
+        let default = serde_json::to_value(microsandbox_types::InterceptConfig::default())?;
+        if actual != default {
+            return Err(unsupported("network.intercept"));
+        }
+    }
+    if config.spec.network.auto_publish.is_some() {
+        return Err(unsupported("network.auto_publish"));
+    }
+    if config.spec.network.proxy_from_env {
+        return Err(unsupported("network.proxy_from_env"));
+    }
     if config.spec.network.outbound_proxy.is_some() {
         return Err(unsupported("network.outbound_proxy"));
     }
@@ -3053,6 +3068,38 @@ mod tests {
         });
         let err = CloudCreateBody::try_from(config).unwrap_err();
         assert!(matches!(err, MicrosandboxError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn cloud_create_request_rejects_local_only_network_features() {
+        let mut config = base_cloud_config();
+        config.spec.network.intercept = Some(microsandbox_types::InterceptConfig {
+            rules: vec![microsandbox_types::InterceptRule {
+                host: "api.example.com".into(),
+                method: "POST".into(),
+                path_prefix: "/v1/".into(),
+                dispatch_on_headers: false,
+            }],
+            hook: Some(vec!["/bin/true".into()]),
+            max_request_bytes: 1024,
+        });
+        assert_unsupported_config_field(config, "network.intercept");
+
+        let mut config = base_cloud_config();
+        config.spec.network.intercept = Some(Default::default());
+        reject_dropped_cloud_create_fields(&config).unwrap();
+
+        let mut config = base_cloud_config();
+        config.spec.network.auto_publish = Some(Default::default());
+        assert_unsupported_config_field(config, "network.auto_publish");
+
+        let mut config = base_cloud_config();
+        config.spec.network.proxy_from_env = true;
+        assert_unsupported_config_field(config, "network.proxy_from_env");
+
+        let mut config = base_cloud_config();
+        config.spec.network.proxy_from_env = false;
+        reject_dropped_cloud_create_fields(&config).unwrap();
     }
 
     #[cfg(feature = "net")]

@@ -159,6 +159,33 @@ impl LaunchContract {
             .await?;
         }
 
+        if self.machine && network.intercept.is_active() {
+            require_capability(
+                msb_path,
+                |capabilities| capabilities.network_intercept,
+                "network request interception",
+            )
+            .await?;
+        }
+
+        if self.machine && network.auto_publish.is_some() {
+            require_capability(
+                msb_path,
+                |capabilities| capabilities.auto_publish,
+                "automatic port publishing",
+            )
+            .await?;
+        }
+
+        if self.machine && network_has_file_secret_source(network) {
+            require_capability(
+                msb_path,
+                |capabilities| capabilities.file_secret_sources,
+                "file-backed secret sources",
+            )
+            .await?;
+        }
+
         // Ambient intent is gated regardless of explicit-proxy precedence, network
         // enablement, or ambient authentication: the bit covers the whole feature.
         if self.machine && network.proxy_from_env {
@@ -1737,6 +1764,9 @@ mod tests {
             http_connect_proxy: false,
             http_connect_proxy_auth: false,
             proxy_from_env: true,
+            network_intercept: false,
+            auto_publish: false,
+            file_secret_sources: false,
             guest_clock: false,
             fs_state_limit: false,
             configuration_retention: false,
@@ -2173,6 +2203,67 @@ mod tests {
             .require_network_capabilities(&without_auth, &plain)
             .await
             .unwrap();
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    #[tokio::test]
+    async fn fork_network_features_require_machine_capability_before_launch() {
+        use microsandbox_network::config::NetworkBuilder;
+
+        let _fixture_guard = PROBE_FIXTURES.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let machine = LaunchContract {
+            patch: 18,
+            machine: true,
+            header_fields: true,
+        };
+        let cases = [
+            (
+                NetworkBuilder::new()
+                    .secret(|s| s.env("TOKEN").file("/host/token").allow("api.example.com"))
+                    .build()
+                    .unwrap(),
+                "file-backed secret sources",
+            ),
+            (
+                NetworkBuilder::new()
+                    .intercept(|i| {
+                        i.hook(vec!["agent-vm".into()])
+                            .rule("api.example.com", "GET", "/v1/")
+                    })
+                    .build()
+                    .unwrap(),
+                "network request interception",
+            ),
+            (
+                NetworkBuilder::new().auto_publish().build().unwrap(),
+                "automatic port publishing",
+            ),
+        ];
+        for (network, expected) in cases {
+            for response in [
+                r#"printf '%s' '{"protocols":[2,1]}'"#,
+                r#"printf '%s' '{"protocols":[2,1],"network_intercept":false,"auto_publish":false,"file_secret_sources":false}'"#,
+            ] {
+                let old = script(dir.path(), "unsupported-fork-network-feature", response);
+                let error = machine
+                    .require_network_capabilities(&old, &network)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(expected), "{expected}: {error}");
+                assert!(error.contains("upgrade msb"), "{error}");
+            }
+            let supported = script(
+                dir.path(),
+                "supported-fork-network-feature",
+                r#"printf '%s' '{"protocols":[2,1],"network_intercept":true,"auto_publish":true,"file_secret_sources":true}'"#,
+            );
+            machine
+                .require_network_capabilities(&supported, &network)
+                .await
+                .unwrap();
+        }
     }
 
     #[cfg(all(unix, feature = "net"))]
@@ -2888,6 +2979,14 @@ mod tests {
             "multi_tenant": true,
             "deferred_command_bindings": true,
             "restored_exec_limits": true,
+            "network_intercept": true,
+            "auto_publish": true,
+            "file_secret_sources": true,
+            "proxy_from_env": true,
+            "http_connect_proxy": true,
+            "http_connect_proxy_auth": true,
+            "header_credentials": true,
+            "header_fields": true,
         }))
         .unwrap()
     }

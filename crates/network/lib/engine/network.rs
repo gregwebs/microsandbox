@@ -18,11 +18,14 @@ use microsandbox_protocol::bootstrap::{
 use microsandbox_protocol::{ENV_HOST_ALIAS, ENV_NET, ENV_NET_IPV4, ENV_NET_IPV6};
 use microsandbox_types::{
     DeploymentProfile, NetworkRateLimitDirection, RateLimitConfigError, RateLimiterConfig,
+    SecretSource,
 };
 use msb_krun::backends::net::NetBackend;
 
 pub use crate::config::MultiTenantConfig;
-use crate::config::{ConnectionLimit, IpFamilies, NetworkConfig, ResolvedNetworkConfig};
+use crate::config::{
+    AutoPublishConfig, ConnectionLimit, IpFamilies, NetworkConfig, ResolvedNetworkConfig,
+};
 use crate::dns::Nameserver;
 use crate::engine::tls::state::{TlsState, TlsStateError};
 use crate::extensions::NetworkExtensions;
@@ -141,65 +144,6 @@ pub struct HostIntegrations {
     pub refusals: Option<Arc<dyn RefusalSink>>,
 }
 
-impl HostIntegrations {
-    /// Install the ambient host HTTP `CONNECT` proxy, if the environment sets
-    /// one and no explicit configuration takes precedence.
-    ///
-    /// An explicit `outbound_proxy` (the guest's SOCKS proxy) wins over an
-    /// ambient `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`: the two are distinct
-    /// mechanisms, and silently replacing configured SOCKS egress with an
-    /// ambient HTTP proxy would ignore explicit configuration. A caller that
-    /// has already installed its own outbound extension also wins.
-    pub fn with_ambient_host_proxy(mut self, explicit_outbound_proxy: bool) -> Self {
-        let connector = crate::engine::host_proxy::HostHttpProxyConnector::from_env();
-        if explicit_outbound_proxy && connector.is_some() {
-            tracing::info!(
-                "explicit outbound_proxy configured; ignoring the ambient host HTTP proxy"
-            );
-            return self;
-        }
-        self.extensions = install_host_proxy_extension(self.extensions, connector);
-        self
-    }
-
-    /// Testable core of [`Self::with_ambient_host_proxy`].
-    #[cfg(test)]
-    fn with_host_proxy(
-        mut self,
-        connector: Option<crate::engine::host_proxy::HostHttpProxyConnector>,
-        explicit_outbound_proxy: bool,
-    ) -> Self {
-        if explicit_outbound_proxy {
-            return self;
-        }
-        self.extensions = install_host_proxy_extension(self.extensions, connector);
-        self
-    }
-}
-
-fn install_host_proxy_extension(
-    extensions: NetworkExtensions,
-    host_proxy: Option<crate::engine::host_proxy::HostHttpProxyConnector>,
-) -> NetworkExtensions {
-    let Some(host_proxy) = host_proxy else {
-        return extensions;
-    };
-    if extensions.outbound().is_some() {
-        tracing::debug!(
-            "caller-installed outbound connection extension takes precedence over host HTTP proxy"
-        );
-        return extensions;
-    }
-    let (https, http) = host_proxy.endpoint_displays();
-    tracing::info!(
-        https = ?https,
-        http = ?http,
-        no_proxy_configured = host_proxy.has_no_proxy_rules(),
-        "guest egress will use the host HTTP proxy"
-    );
-    extensions.with_outbound(Arc::new(host_proxy))
-}
-
 /// Errors that prevent the smoltcp network from being created safely.
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkInitError {
@@ -252,6 +196,17 @@ pub enum NetworkInitError {
     /// The operator supplied an empty multi-tenant DNS resolver list.
     #[error("multi-tenant nameserver list must not be empty")]
     EmptyMultiTenantNameservers,
+    /// Configured auto-publish polling would busy-loop.
+    #[error(
+        "auto-publish poll interval {poll_interval_ms} ms is below the minimum of {minimum_ms} ms"
+    )]
+    InvalidAutoPublishPollInterval {
+        /// Configured interval.
+        poll_interval_ms: u64,
+        /// Required minimum.
+        minimum_ms: u64,
+    },
+
     /// A stored secret configuration failed validation.
     #[error("invalid network secret configuration: {source}")]
     InvalidSecretConfig {
@@ -279,6 +234,20 @@ pub enum NetworkInitError {
         /// The origin port that is not intercepted.
         port: u16,
     },
+}
+
+fn validate_auto_publish(config: &NetworkConfig) -> Result<(), NetworkInitError> {
+    let Some(auto_publish) = &config.auto_publish else {
+        return Ok(());
+    };
+    let minimum_ms = AutoPublishConfig::MIN_POLL_INTERVAL_MS;
+    if auto_publish.poll_interval_ms < minimum_ms {
+        return Err(NetworkInitError::InvalidAutoPublishPollInterval {
+            poll_interval_ms: auto_publish.poll_interval_ms,
+            minimum_ms,
+        });
+    }
+    Ok(())
 }
 
 /// Validate the launch-only resolved credentials against the durable
@@ -521,10 +490,12 @@ impl SmoltcpNetwork {
         slot: u16,
         deployment_profile: DeploymentProfile,
         multi_tenant: &MultiTenantConfig,
-        host: HostIntegrations,
+        mut host: HostIntegrations,
         host_routes: HostRoutes,
     ) -> Result<Self, NetworkInitError> {
         enforce_deployment_profile(&mut config, deployment_profile, multi_tenant)?;
+        sanitize_host_integrations(deployment_profile, &mut host);
+        validate_auto_publish(config.config())?;
         // Capture the outbound proxy source exactly once, after profile
         // sanitization and explicit-proxy precedence make this startup eligible.
         let outbound_routing = Arc::new(OutboundRouting::capture(&config));
@@ -1067,6 +1038,12 @@ impl MetricsHandle {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+fn sanitize_host_integrations(profile: DeploymentProfile, host: &mut HostIntegrations) {
+    if profile != DeploymentProfile::SingleTenant {
+        host.resolved_header_credentials.clear();
+    }
+}
+
 /// Apply the platform-owned configuration floor before network resources are created.
 ///
 /// Policy rules are deliberately not flattened here. The poll loop evaluates
@@ -1109,6 +1086,14 @@ fn enforce_deployment_profile(
     let trusted_host_cas = config.trust_host_cas;
     let had_outbound_proxy = config.outbound_proxy.is_some();
     let had_proxy_from_env = config.proxy_from_env;
+    let had_auto_publish = config.auto_publish.is_some();
+    let had_intercept = config.intercept.is_active();
+    let had_header_credentials = !config.secrets.header_credentials.is_empty();
+    let had_file_secrets = config
+        .secrets
+        .secrets
+        .iter()
+        .any(|entry| matches!(entry.source, Some(SecretSource::File { .. })));
     config.interface = Default::default();
     config.ports.clear();
     config.dns.nameservers = multi_tenant.resolve_nameservers()?;
@@ -1117,6 +1102,15 @@ fn enforce_deployment_profile(
     // Clear ambient intent before discovery so a tenant never inherits the
     // server's host proxy settings.
     config.proxy_from_env = false;
+    // Tenant configuration cannot publish host ports implicitly, run a host
+    // interception hook, read host files, or inject host-resolved headers.
+    config.auto_publish = None;
+    config.intercept = Default::default();
+    config.secrets.header_credentials.clear();
+    config
+        .secrets
+        .secrets
+        .retain(|entry| !matches!(entry.source, Some(SecretSource::File { .. })));
     if interface_overridden
         || had_published_ports
         || had_custom_nameservers
@@ -1124,6 +1118,10 @@ fn enforce_deployment_profile(
         || trusted_host_cas
         || had_outbound_proxy
         || had_proxy_from_env
+        || had_auto_publish
+        || had_intercept
+        || had_header_credentials
+        || had_file_secrets
     {
         tracing::warn!(
             interface_overridden,
@@ -1133,6 +1131,10 @@ fn enforce_deployment_profile(
             trusted_host_cas,
             had_outbound_proxy,
             had_proxy_from_env,
+            had_auto_publish,
+            had_intercept,
+            had_header_credentials,
+            had_file_secrets,
             "multi-tenant deployment profile overrode unsafe network configuration"
         );
     }
@@ -1239,7 +1241,10 @@ mod published_ports_tests;
 
 #[cfg(test)]
 mod tests {
-    use microsandbox_types::{NetworkRefusal, RefusalSite};
+    use microsandbox_types::{
+        HostPattern, InterceptConfig, InterceptRule, NetworkRefusal, RefusalSite, SecretEntry,
+        SecretSubstitution,
+    };
 
     use std::cell::Cell;
 
@@ -1249,6 +1254,22 @@ mod tests {
     use crate::proxy::OutboundProxy;
     fn resolved(config: NetworkConfig) -> ResolvedNetworkConfig {
         config.resolve(&EnvNetworkSecretResolver).unwrap()
+    }
+
+    #[test]
+    fn auto_publish_rejects_below_minimum_poll_interval() {
+        let mut config = NetworkConfig {
+            auto_publish: Some(AutoPublishConfig {
+                poll_interval_ms: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let error = validate_auto_publish(&config).unwrap_err();
+        assert!(error.to_string().contains("below the minimum"), "{error}");
+        config.auto_publish.as_mut().unwrap().poll_interval_ms =
+            AutoPublishConfig::MIN_POLL_INTERVAL_MS;
+        assert!(validate_auto_publish(&config).is_ok());
     }
 
     fn routes(ipv4: bool, ipv6: bool) -> HostRoutes {
@@ -1428,6 +1449,36 @@ mod tests {
         });
         config.max_tcp_connections = Some(ConnectionLimit::from(257));
         config.policy = NetworkPolicy::allow_all();
+        config.auto_publish = Some(AutoPublishConfig::default());
+        config.intercept = InterceptConfig {
+            rules: vec![InterceptRule {
+                host: "api.example.com".into(),
+                method: "GET".into(),
+                path_prefix: "/".into(),
+                dispatch_on_headers: false,
+            }],
+            hook: Some(vec!["/bin/true".into()]),
+            max_request_bytes: 1024,
+        };
+        let (header_credential, resolved_header) = credential_definition_and_resolution(443);
+        config.secrets.header_credentials.push(header_credential);
+        config.secrets.secrets.push(SecretEntry {
+            env_var: "FILE_KEY".into(),
+            value: zeroize::Zeroizing::new(String::new()),
+            source: Some(SecretSource::File {
+                path: "/host/secret".into(),
+            }),
+            placeholder: "__FILE__".into(),
+            allowed_hosts: vec![HostPattern::Exact("api.example.com".into())],
+            substitution: SecretSubstitution::default(),
+            passthrough_hosts: Vec::new(),
+            violation_action: None,
+            require_tls_identity: true,
+        });
+        let mut host = HostIntegrations {
+            resolved_header_credentials: vec![resolved_header],
+            ..Default::default()
+        };
         let mut resolved = resolved(config);
 
         enforce_deployment_profile(
@@ -1452,6 +1503,12 @@ mod tests {
         assert_eq!(config.max_tcp_connections, Some(ConnectionLimit::from(257)));
         assert!(resolved.config().outbound_proxy.is_none());
         assert!(resolved.outbound_proxy().is_none());
+        assert!(config.auto_publish.is_none());
+        assert!(!config.intercept.is_active());
+        assert!(config.secrets.header_credentials.is_empty());
+        assert!(config.secrets.secrets.is_empty());
+        sanitize_host_integrations(DeploymentProfile::MultiTenant, &mut host);
+        assert!(host.resolved_header_credentials.is_empty());
         // Tenant policy stays intact and is intersected with the platform
         // policy at evaluation time instead of being reordered or flattened.
         assert!(config.policy.default_egress.is_allow());
@@ -2046,17 +2103,6 @@ mod tests {
                 source: RateLimitConfigError::EmptyLimiter,
             }
         ));
-    }
-
-    #[test]
-    fn ambient_host_proxy_is_installed_only_without_explicit_config() {
-        let connector = crate::engine::host_proxy::HostHttpProxyConnector::from_url(
-            "http://proxy.example:3128",
-        );
-        let installed = HostIntegrations::default().with_host_proxy(connector.clone(), false);
-        assert!(installed.extensions.outbound().is_some());
-        let skipped = HostIntegrations::default().with_host_proxy(connector, true);
-        assert!(skipped.extensions.outbound().is_none());
     }
 
     /// A canonical credential definition for `origin_port`, paired with its

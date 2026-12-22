@@ -970,6 +970,18 @@ msb create python --name devbox --net "public,host"
 
 Guest `127.0.0.1` is inside the sandbox, not the host. On cloud, the `host` group refers to the cloud worker, not the machine running your SDK.
 
+## Ambient host HTTP proxy
+
+A local sandbox can opt into the host's `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment at each network start. This is off by default; enable it with `network.proxy_from_env: true`, `--proxy-from-env`, or `MSB_PROXY_FROM_ENV=1`. An explicit outbound proxy still wins routing, and the selected endpoint, credentials, and bypass list remain in host memory rather than sandbox configuration or the guest environment. The `multi-tenant` profile clears ambient proxy discovery. See [Proxies](/networking/outbound-proxy#discover-a-proxy-from-the-host-environment).
+
+## Auto-published guest listeners
+
+A local sandbox can mirror guest TCP `LISTEN` sockets onto host listeners as the guest opens and closes them. Set `network.auto_publish: true` or configure `poll_interval_ms`, `host_bind`, and `host_port` bounds on the network. The runtime publishes host listeners with the configured queue depth and reports changes through `Sandbox::port_events`. Auto-publish requires a generation-14 guest agent; a restored pre-sync memory snapshot keeps its older agent and does not publish listeners—recreate the sandbox or restore it as disk-only. See [Network configuration](/cli/configuration#network) and [Auto-publish options](/sdk/rust/networking#network).
+
+## Fail-closed request interception
+
+Request interception adds a host-run hook decision in front of credential substitution for TLS-intercepted requests on policed hosts. Configure `network.intercept` with a hook and rules; a request that matches no rule on a policed host is refused rather than forwarded. The feature runs on the host and is local-only. See [Request interception](/sandboxes/intercept).
+
 ## Reference
 
 For exact APIs, see [TypeScript](/sdk/typescript/networking), [Rust](/sdk/rust/networking), [Python](/sdk/python/networking), [Go](/sdk/go/networking), or [Ruby](/sdk/ruby/networking). For flags and configuration, see [Sandbox commands](/cli/sandbox-commands#network-profiles) and [Sandbox configuration](/cli/configuration#network).

@@ -75,13 +75,17 @@ impl SandboxLogger {
         }
     }
 
-    /// Construct a logger for a sandbox of `local`, using its log directory and
-    /// host file policy.
+    /// Construct a logger for a sandbox of `local`, using its log directory
+    /// under the strict host-file policy rooted at the sandbox state directory.
+    ///
+    /// Log files are writer-owned runtime output, so host readers reject
+    /// symlinks even when general host-file reads follow the configured default
+    /// policy.
     pub(crate) fn for_local(local: &LocalContext, name: &str) -> Self {
         Self {
             name: name.to_string(),
             log_dir: super::log_dir_for_local(local, name),
-            host_file_policy: local.config().host_file_policy(),
+            host_file_policy: HostFilePolicy::strict_beneath(local.sandboxes_dir()),
         }
     }
 

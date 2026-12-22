@@ -550,8 +550,9 @@ pub struct AgentRelay {
 /// client request — currently the auto-publish loop's `core.port.event`. Each
 /// event is queued best-effort into every client's bounded mailbox: a client
 /// whose output budget is exhausted misses the event rather than blocking the
-/// publisher, and `try_lock` means a contended map is retried on the next
-/// event instead of blocking a non-async caller.
+/// publisher, and `try_lock` means a contended map drops that broadcast for
+/// this event without blocking a non-async caller; the event is not replayed
+/// and the next event is attempted fresh, so subscribers must tolerate gaps.
 #[derive(Clone)]
 pub struct RelayBroadcast {
     clients: Arc<Mutex<HashMap<u32, ClientState>>>,
@@ -12951,6 +12952,27 @@ mod tests {
         // The map is neither poisoned nor mutated by the failed send.
         assert_eq!(clients.try_lock().unwrap().len(), 2);
         broadcast.broadcast(&broadcast_test_event());
+    }
+
+    #[test]
+    fn relay_broadcast_drops_the_event_while_the_client_map_is_contended() {
+        let (healthy_tx, mut healthy_rx) = mpsc::unbounded_channel();
+        let clients = Arc::new(Mutex::new(HashMap::from([(
+            0,
+            broadcast_test_client(healthy_tx, CLIENT_OUTPUT_PER_CLIENT_BYTE_CAPACITY),
+        )])));
+        let broadcast = RelayBroadcast {
+            clients: Arc::clone(&clients),
+        };
+        let guard = clients.try_lock().expect("test acquires the map lock");
+        broadcast.broadcast(&broadcast_test_event());
+        drop(guard);
+        assert!(
+            healthy_rx.try_recv().is_err(),
+            "a contended broadcast is dropped rather than replayed"
+        );
+        broadcast.broadcast(&broadcast_test_event());
+        assert!(healthy_rx.try_recv().is_ok());
     }
 
     #[test]

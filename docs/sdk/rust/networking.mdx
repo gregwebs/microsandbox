@@ -848,6 +848,30 @@ let sb = Sandbox::builder("agent")
 
 </Accordion>
 
+#### <span className="msb-recv">network.</span><span className="msb-hn">auto_publish()</span>
+
+```rust
+fn auto_publish(self) -> Self
+```
+
+Enable host-side mirroring of guest TCP `LISTEN` sockets with default polling and host-bind settings. Local-only; requires a runtime that advertises the `auto_publish` launch capability. See [Auto-published guest listeners](/networking/overview#auto-published-guest-listeners).
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">auto_publish_with()</span>
+
+```rust
+fn auto_publish_with(self, cfg: AutoPublishConfig) -> Self
+```
+
+Enable auto-publish with explicit polling, host bind, and port-range settings. `poll_interval_ms` has a minimum of `100`.
+
+#### <span className="msb-recv">network.</span><span className="msb-hn">intercept()</span>
+
+```rust
+fn intercept(self, configure: impl FnOnce(InterceptBuilder) -> InterceptBuilder) -> Self
+```
+
+Configure a host-run request-interception hook and rules for TLS-intercepted traffic. Does not enable TLS interception by itself; set `tls` and `intercepted_ports` as needed. Local-only. See [Request interception](/sandboxes/intercept).
+
 #### <span className="msb-recv">network.</span><span className="msb-hn">strict()</span>
 
 ```rust

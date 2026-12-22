@@ -118,7 +118,7 @@ Retiring JSON operations requires a separate supported-version decision. Even af
 
 ### Generation 14 and retired fork assignments
 
-Generation 14 adds the fork port's port-publication broadcast (`core.port.event`), in-guest loopback forwarding (`core.loopback.forward`, `core.loopback.forward.cancel`, `core.loopback.forward.resp`), and the internal idle-exempt filesystem maintenance request (`core.fs.maintenance`). Generation 11 keeps its upstream v0.8.7 meaning (`core.observe.resources` / `core.observed.resources`); the fork's generation-11 network messages are retired and renumbered to 14, and the fork's older generation-10 and generation-8 assignments are historical and discarded. `ExecExited.signal` is an approved generation-14-gated additive field: agentd sends it only to peers negotiated at generation 14 or newer; older peers see the code-only shape.
+Generation 14 adds the fork port's port-publication broadcast (`core.port.event`), in-guest loopback forwarding (`core.loopback.forward`, `core.loopback.forward.cancel`, `core.loopback.forward.resp`), and the internal idle-exempt filesystem maintenance request (`core.fs.maintenance`). Generation 11 keeps its upstream v0.8.7 meaning (`core.resources.observe` / `core.resources.observed`); the fork's generation-11 network messages are retired and renumbered to 14, and the fork's older generation-10 and generation-8 assignments are historical and discarded. `ExecExited.signal` is an approved generation-14-gated additive field: agentd sends it only to peers negotiated at generation 14 or newer; older peers see the code-only shape.
 
 ## Evolution rules
 

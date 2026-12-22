@@ -175,7 +175,8 @@ pub struct ExecExited {
     /// back on — `#[serde(default)]` only affects decoding — so the migration is
     /// `signal: None` in each literal and the new field or `..` in each pattern.
     /// The wire format and the SDK's `ExecEvent` patterns are unaffected; see
-    /// `COMPATIBILITY.md` §1.    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `COMPATIBILITY.md` §1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<i32>,
 }
 

@@ -47,6 +47,7 @@
               "sandboxes/commands",
               "sandboxes/filesystem",
               "sandboxes/secrets",
+              "sandboxes/intercept",
               "images/overview",
               "sandboxes/volumes",
               "sandboxes/services",

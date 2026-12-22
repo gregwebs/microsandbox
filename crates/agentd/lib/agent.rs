@@ -1198,6 +1198,8 @@ pub async fn run(
                                 }
 
                                 let out_before = serial_out_buf.len();
+                                let maintenance_reply_id = (msg.t == MessageType::FsMaintenance)
+                                    .then_some(msg.id);
                                 handle_message_with_charge(
                                     msg,
                                     &mut state,
@@ -1209,9 +1211,10 @@ pub async fn run(
                                     &heartbeat_control,
                                     charge,
                                 ).await?;
-                                record_encoded_guest_messages(
+                                record_encoded_guest_messages_with_suppressed(
                                     &serial_out_buf,
                                     out_before,
+                                    maintenance_reply_id,
                                     &mut activity,
                                 );
                                 publish_heartbeat_snapshot(&heartbeat_tx, &state, &activity);
@@ -3354,11 +3357,16 @@ async fn handle_message_with_charge(
             }
         }
 
-        MessageType::FsRequest => {
+        MessageType::FsRequest | MessageType::FsMaintenance => {
             let Some(req) = decode_payload_or_core_error::<FsRequest>(&msg, out_buf)? else {
                 return Ok(());
             };
-            match fs::handle_fs_request(msg.id, msg.v, req, &mut state.fs, out_buf, &session_tx)
+            let producer_tx = if msg.t == MessageType::FsMaintenance {
+                session_tx.with_maintenance()
+            } else {
+                session_tx.clone()
+            };
+            match fs::handle_fs_request(msg.id, msg.v, req, &mut state.fs, out_buf, &producer_tx)
                 .await
             {
                 Ok(Some(FsStreamSession::Read(rs))) => {
@@ -3734,6 +3742,7 @@ fn message_refreshes_idle_timer(t: &MessageType) -> bool {
             | MessageType::Touch
             | MessageType::WorkloadFreeze
             | MessageType::WorkloadThaw
+            | MessageType::FsMaintenance
     )
 }
 
@@ -3959,6 +3968,15 @@ fn publish_heartbeat_snapshot(
 }
 
 fn record_encoded_guest_messages(out_buf: &[u8], start: usize, activity: &mut ActivityTracker) {
+    record_encoded_guest_messages_with_suppressed(out_buf, start, None, activity);
+}
+
+fn record_encoded_guest_messages_with_suppressed(
+    out_buf: &[u8],
+    start: usize,
+    suppressed_id: Option<u32>,
+    activity: &mut ActivityTracker,
+) {
     let mut offset = start;
     while offset + 4 <= out_buf.len() {
         let frame_len = u32::from_be_bytes([
@@ -3972,11 +3990,37 @@ fn record_encoded_guest_messages(out_buf: &[u8], start: usize, activity: &mut Ac
             break;
         }
 
-        if encoded_guest_message_refreshes_idle_timer(out_buf, offset, frame_len) {
+        if encoded_guest_message_refreshes_idle_timer(out_buf, offset, frame_len)
+            && !encoded_frame_has_id(out_buf, offset, frame_len, suppressed_id)
+        {
             activity.record_guest_message();
         }
         offset += total;
     }
+}
+
+fn encoded_frame_has_id(
+    out_buf: &[u8],
+    offset: usize,
+    frame_len: usize,
+    suppressed_id: Option<u32>,
+) -> bool {
+    let Some(suppressed_id) = suppressed_id else {
+        return false;
+    };
+    if frame_len < microsandbox_protocol::message::FRAME_HEADER_SIZE {
+        return false;
+    }
+    let id_start = offset + 4;
+    if id_start + 4 > out_buf.len() {
+        return false;
+    }
+    u32::from_be_bytes([
+        out_buf[id_start],
+        out_buf[id_start + 1],
+        out_buf[id_start + 2],
+        out_buf[id_start + 3],
+    ]) == suppressed_id
 }
 
 fn encoded_guest_message_refreshes_idle_timer(
@@ -6832,6 +6876,8 @@ mod tests {
             &MessageType::ObserveResources
         ));
         assert!(!message_refreshes_idle_timer(&MessageType::Touch));
+        assert!(!message_refreshes_idle_timer(&MessageType::FsMaintenance));
+        assert!(message_refreshes_idle_timer(&MessageType::FsRequest));
         assert!(message_refreshes_idle_timer(&MessageType::ExecRequest));
     }
 
@@ -7496,6 +7542,13 @@ mod tests {
     fn generation_13_peer_receives_exit_without_signal() {
         let mut encoded = Vec::new();
         encode_exited_frame(1, signalled_exit(), 13, &mut encoded).unwrap();
+        let mut bytes = BytesMut::from(encoded.as_slice());
+        let wire = decode_reply_skipping_credit(&mut bytes);
+        assert_eq!(
+            wire.p,
+            &[0xA1, 0x64, b'c', b'o', b'd', b'e', 0x20],
+            "generation 13 must receive the historical code-only body without a signal key"
+        );
         let (frame, single) = decoded_exited_frame(&encoded);
         assert_eq!(
             frame,

@@ -1005,62 +1005,51 @@ impl Sandbox {
     /// as guest LISTEN sockets appear and disappear. The receiver gets `None`
     /// when the relay connection drops (sandbox stopped).
     ///
-    /// **Local-only**: panics if called on a cloud sandbox (mirrors
-    /// [`client`](Self::client)). The cloud worker owns the in-VM bridge, so
-    /// there is no local [`AgentClient`] to subscribe on.
+    /// Available only in a build with the `local` feature. The cloud worker
+    /// owns the in-VM bridge, so there is no local [`AgentClient`] to subscribe
+    /// on.
     ///
     /// **One subscriber per [`AgentClient`] instance.** The runtime broadcasts
     /// on a single reserved correlation ID, so a second call panics rather than
     /// silently stealing the first subscriber's events; drop the previous
     /// receiver before subscribing again. For multi-consumer fan-out, wrap the
     /// returned stream in a `broadcast::channel` at the call site.
-    #[cfg(feature = "net")]
+    #[cfg(all(feature = "net", feature = "local"))]
     pub async fn port_events(
         &self,
     ) -> tokio::sync::mpsc::UnboundedReceiver<microsandbox_protocol::network::PortEvent> {
-        #[cfg(not(feature = "local"))]
-        {
-            panic!("port_events requires a local sandbox");
-        }
-
-        #[cfg(feature = "local")]
-        {
-            let session = self
-                .connect_running()
-                .await
-                .expect("port_events requires a running local sandbox");
-            let crate::context::SandboxInner::Local(local) = &session.inner else {
-                panic!("port_events is local-only");
-            };
-            let id = microsandbox_protocol::network::PORT_EVENT_BROADCAST_ID;
-            let mut raw = local
-                .client
-                .subscribe(id)
-                .await
-                .expect("only one port-event subscription per AgentClient is supported");
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            tokio::spawn(async move {
-                while let Some(msg) = raw.recv().await {
-                    if msg.t != MessageType::PortEvent {
-                        continue;
+        let session = self
+            .connect_running()
+            .await
+            .expect("port_events requires a running local sandbox");
+        let crate::context::SandboxInner::Local(local) = &session.inner else {
+            panic!("port_events is local-only");
+        };
+        let id = microsandbox_protocol::network::PORT_EVENT_BROADCAST_ID;
+        let mut raw = local
+            .client
+            .subscribe(id)
+            .await
+            .expect("only one port-event subscription per AgentClient is supported");
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(msg) = raw.recv().await {
+                if msg.t != MessageType::PortEvent {
+                    continue;
+                }
+                match msg.payload::<microsandbox_protocol::network::PortEvent>() {
+                    Ok(event) => {
+                        if tx.send(event).is_err() {
+                            break;
+                        }
                     }
-                    match msg.payload::<microsandbox_protocol::network::PortEvent>() {
-                        Ok(event) => {
-                            if tx.send(event).is_err() {
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            tracing::debug!(
-                                ?error,
-                                "port_events: failed to decode PortEvent payload"
-                            );
-                        }
+                    Err(error) => {
+                        tracing::debug!(?error, "port_events: failed to decode PortEvent payload");
                     }
                 }
-            });
-            rx
-        }
+            }
+        });
+        rx
     }
 
     /// Return an idle filesystem facade. Operations prepare this receiver on demand.

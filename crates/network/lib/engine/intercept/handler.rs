@@ -28,7 +28,7 @@
 
 use std::process::Stdio;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use super::config::{InterceptConfig, InterceptRule};
@@ -76,10 +76,6 @@ enum State {
         /// Position of the first byte of the body (= index just past the
         /// `\r\n\r\n` boundary). `None` until we've seen the headers in full.
         body_start: Option<usize>,
-        /// Total body size from `Content-Length`. `None` if we can't parse
-        /// one (treat as zero, i.e. no body expected — covers GET requests;
-        /// POST bodies these rules target are always Content-Length'd).
-        content_length: Option<usize>,
     },
     /// Policed SNI, request head not yet complete. We cannot latch to
     /// `Forwarding` here (that is the bypass described on
@@ -88,9 +84,55 @@ enum State {
     AwaitingHead {
         accumulated: Vec<u8>,
     },
-    /// Terminal: the hook already ran, or the request was refused, or the
-    /// buffer cap was hit. Stop trying.
-    Disabled,
+    /// The allowed request head was already sent upstream; only the exact
+    /// body bytes of that one message are still accepted. Anything after
+    /// the body is dropped, and the forwarded request carries
+    /// `Connection: close`.
+    StreamingBody {
+        body: StreamingBody,
+    },
+    /// Terminal for this request: the request was refused, the hook
+    /// synthesized a response, or a single-request message completed.
+    /// Further guest bytes are dropped instead of being forwarded.
+    Done,
+}
+
+/// Strict request body framing parsed from the request head.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyFraming {
+    /// No `Transfer-Encoding` and no `Content-Length`: zero-length body.
+    None,
+    /// Exact `Content-Length` body size.
+    ContentLength(usize),
+    /// `Transfer-Encoding: chunked`, decoded with a strict bounded parser.
+    Chunked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FramingError {
+    Malformed,
+    TooLarge,
+}
+
+enum DecodedChunked {
+    NeedMore,
+    Complete { decoded: Vec<u8> },
+}
+
+/// Incremental body framer for `dispatch_on_headers` rules. Bytes are
+/// forwarded only while they belong to the first request's body; once that
+/// body ends, any pipelined follow-up bytes are dropped.
+enum StreamingBody {
+    ContentLength { remaining: usize },
+    Chunked(ChunkedStream),
+}
+
+enum ChunkedStream {
+    SizeLine { line: Vec<u8> },
+    Data { remaining: usize },
+    DataCrlf { seen: u8 },
+    Trailers { line: Vec<u8> },
+    Done,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -124,11 +166,33 @@ impl Interceptor {
             // through. Guarded by
             // `tls::proxy::tests::intercept_extension_refuses_unmatched_request_and_writes_nothing_upstream`
             // in `tls/proxy.rs`.
-            State::Forwarding | State::Disabled => Ok(Verdict::Forward),
+            State::Forwarding => Ok(Verdict::Forward),
+            State::Done => Ok(Verdict::Hold),
+            State::StreamingBody { body } => {
+                let fed = body.feed(chunk);
+                match fed {
+                    Ok((bytes, done)) => {
+                        if done {
+                            self.state = State::Done;
+                        }
+                        if bytes.is_empty() {
+                            Ok(Verdict::Hold)
+                        } else if bytes.len() == chunk.len() && bytes == chunk {
+                            Ok(Verdict::Forward)
+                        } else {
+                            Ok(Verdict::ForwardBuffered(bytes))
+                        }
+                    }
+                    Err(error) => {
+                        self.state = State::Done;
+                        Err(framing_error_to_io(error))
+                    }
+                }
+            }
             State::Buffering { .. } => self.process_buffer_chunk(chunk).await,
             State::AwaitingHead { accumulated } => {
                 if accumulated.len() + chunk.len() > self.config.max_request_bytes {
-                    self.state = State::Disabled;
+                    self.state = State::Done;
                     return Ok(Verdict::Intercept(too_large_response(
                         self.config.max_request_bytes,
                     )));
@@ -202,7 +266,7 @@ impl Interceptor {
                 sni = %self.sni,
                 "interceptor: unparseable request line on a policed host; refusing",
             );
-            self.state = State::Disabled;
+            self.state = State::Done;
             return Ok(Verdict::Intercept(bad_request_response()));
         };
 
@@ -219,19 +283,11 @@ impl Interceptor {
                 path = %sanitize(path),
                 "interceptor: rule matched, buffering request",
             );
-            let (body_start, content_length) = match find_subsequence(&buf, b"\r\n\r\n") {
-                Some(p) => {
-                    let start = p + 4;
-                    let cl = parse_content_length(&buf[..start]);
-                    (Some(start), cl)
-                }
-                None => (None, None),
-            };
+            let body_start = find_subsequence(&buf, b"\r\n\r\n").map(|p| p + 4);
             self.state = State::Buffering {
                 rule,
                 accumulated: buf,
                 body_start,
-                content_length,
             };
             return self.maybe_dispatch().await;
         }
@@ -253,7 +309,7 @@ impl Interceptor {
             path = %sanitize(path),
             "interceptor: no rule matched on a policed host; refusing",
         );
-        self.state = State::Disabled;
+        self.state = State::Done;
         Ok(Verdict::Intercept(unpoliced_request_response(method, path)))
     }
 
@@ -267,22 +323,7 @@ impl Interceptor {
                     max = self.config.max_request_bytes,
                     "interceptor: request exceeded max_request_bytes; refusing",
                 );
-                // Fail CLOSED. A rule matched this request, so the hook owns
-                // the decision about it — and we can no longer get one,
-                // because we'd have to hand the hook a truncated body.
-                // Forwarding the held bytes instead means the request
-                // reaches upstream with the secret-substitution layer
-                // swapping the guest's placeholder for the real credential
-                // and no policy applied at all: a bypass anything in the
-                // guest can trigger deliberately by padding a request past
-                // the cap.
-                //
-                // Bodies this large are not the traffic these rules are for
-                // (OAuth refreshes and scoped API calls are ~KB); streaming
-                // uploads use `dispatch_on_headers` rules, which decide from
-                // the request line and never buffer a body. Raise
-                // `max_request_bytes` if a legitimate flow needs more room.
-                self.state = State::Disabled;
+                self.state = State::Done;
                 return Ok(Verdict::Intercept(too_large_response(
                     self.config.max_request_bytes,
                 )));
@@ -293,87 +334,149 @@ impl Interceptor {
     }
 
     async fn maybe_dispatch(&mut self) -> std::io::Result<Verdict> {
-        let (rule, accumulated, body_start, content_length) = match &mut self.state {
-            State::Buffering {
+        let (rule, framing) = {
+            let State::Buffering {
                 rule,
                 accumulated,
                 body_start,
-                content_length,
-            } => (rule, accumulated, body_start, content_length),
+            } = &mut self.state
+            else {
+                return Ok(Verdict::Hold);
+            };
+
+            // Lazy-parse headers once they arrive.
+            let header_end = match *body_start {
+                Some(value) => value,
+                None => match find_subsequence(accumulated, b"\r\n\r\n") {
+                    Some(position) => {
+                        let value = position + 4;
+                        *body_start = Some(value);
+                        value
+                    }
+                    None => return Ok(Verdict::Hold),
+                },
+            };
+
+            (rule.clone(), parse_body_framing(&accumulated[..header_end]))
+        };
+        let framing = match framing {
+            Ok(framing) => framing,
+            Err(error) => return Ok(self.refuse_framing(error)),
+        };
+        let body_start = match &self.state {
+            State::Buffering { body_start, .. } => body_start.expect("parsed header boundary"),
             _ => return Ok(Verdict::Hold),
         };
 
-        // Lazy-parse headers once they arrive.
-        if body_start.is_none() {
-            match find_subsequence(accumulated, b"\r\n\r\n") {
-                Some(p) => {
-                    *body_start = Some(p + 4);
-                    *content_length = parse_content_length(&accumulated[..p + 4]);
-                }
-                None => return Ok(Verdict::Hold),
+        if rule.dispatch_on_headers {
+            let (head, body_rest) = match &self.state {
+                State::Buffering { accumulated, .. } => (
+                    accumulated[..body_start].to_vec(),
+                    accumulated[body_start..].to_vec(),
+                ),
+                _ => return Ok(Verdict::Hold),
+            };
+
+            let mut stream = StreamingBody::from_framing(framing);
+            let (body_out, done) = match stream.feed(&body_rest) {
+                Ok(fed) => fed,
+                Err(error) => return Ok(self.refuse_framing(error)),
+            };
+
+            let response = run_hook(
+                self.config
+                    .hook
+                    .as_ref()
+                    .expect("is_active() guarantees hook is Some"),
+                &self.sni,
+                &rule,
+                &head,
+            )
+            .await?;
+
+            if response.starts_with(b"HTTP/") {
+                self.state = State::Done;
+                return Ok(Verdict::Intercept(response));
             }
+
+            let forwarded_head = if response.is_empty() {
+                force_connection_close(&head)
+            } else {
+                force_connection_close(&response)
+            };
+            let mut out = forwarded_head;
+            out.extend_from_slice(&body_out);
+            if done {
+                self.state = State::Done;
+            } else {
+                self.state = State::StreamingBody { body: stream };
+            }
+            return Ok(Verdict::ForwardBuffered(out));
         }
 
-        let bs = body_start.expect("body_start set above");
-        let expected = content_length.unwrap_or(0);
-        let body_have = accumulated.len().saturating_sub(bs);
+        let request = {
+            let State::Buffering { accumulated, .. } = &self.state else {
+                return Ok(Verdict::Hold);
+            };
+            match framing {
+                BodyFraming::None => accumulated[..body_start].to_vec(),
+                BodyFraming::ContentLength(expected) => {
+                    let have = accumulated.len().saturating_sub(body_start);
+                    if have < expected {
+                        return Ok(Verdict::Hold);
+                    }
+                    let mut request = accumulated[..body_start].to_vec();
+                    request.extend_from_slice(&accumulated[body_start..body_start + expected]);
+                    request
+                }
+                BodyFraming::Chunked => match decode_chunked_body(
+                    &accumulated[body_start..],
+                    self.config.max_request_bytes,
+                ) {
+                    Ok(DecodedChunked::NeedMore) => return Ok(Verdict::Hold),
+                    Ok(DecodedChunked::Complete { decoded }) => {
+                        let mut request = chunked_request_with_content_length(
+                            &accumulated[..body_start],
+                            decoded.len(),
+                        );
+                        request.extend_from_slice(&decoded);
+                        request
+                    }
+                    Err(error) => return Ok(self.refuse_framing(error)),
+                },
+            }
+        };
 
-        // `dispatch_on_headers` rules fire the hook the moment we've seen
-        // the headers — we don't need the body to make a path-based
-        // allow/deny decision and we can't always buffer it (large uploads
-        // exceed `max_request_bytes` by far). Other rules wait for the full
-        // body as before.
-        let dispatch_now = rule.dispatch_on_headers || body_have >= expected;
-        if !dispatch_now {
-            return Ok(Verdict::Hold);
-        }
-
-        // Hand the buffered prefix (headers + whatever body we have so far)
-        // to the hook. For dispatch_on_headers rules this is usually just
-        // the headers; for full-body rules it's the complete request.
-        let request = std::mem::take(accumulated);
-        let rule_clone = rule.clone();
         let response = run_hook(
             self.config
                 .hook
                 .as_ref()
                 .expect("is_active() guarantees hook is Some"),
             &self.sni,
-            &rule_clone,
+            &rule,
             &request,
         )
         .await?;
 
-        // Move out of Buffering: subsequent chunks (if any) take the
-        // Disabled path — see the load-bearing-invariant comment on
-        // `process_chunk`'s `Disabled` arm for why that never actually
-        // forwards a later request on this connection.
-        self.state = State::Disabled;
-
-        // Three hook stdout shapes are recognised:
-        //
-        // - **Empty bytes**: passthrough verbatim. Flush the prefix we held
-        //   to upstream and let subsequent chunks continue.
-        // - **Starts with `HTTP/`**: synthesized response (Intercept). The
-        //   bytes are an HTTP/1.x response sent to the guest; connection
-        //   closes.
-        // - **Anything else**: passthrough with *modified bytes*. The hook
-        //   returned a rewritten request (typically: headers altered, e.g.
-        //   Authorization stripped). Forward THESE bytes to upstream
-        //   instead of the original prefix; let subsequent chunks continue.
-        //   The check is "starts with `HTTP/`" because synthesized HTTP
-        //   responses always begin with the protocol version, while a
-        //   modified request always begins with the method (GET, POST,
-        //   etc.) — a request line never starts with `HTTP/` and a response
-        //   line always does.
+        self.state = State::Done;
         let verdict = if response.is_empty() {
-            Verdict::ForwardBuffered(request)
+            Verdict::ForwardBuffered(force_connection_close(&request))
         } else if response.starts_with(b"HTTP/") {
             Verdict::Intercept(response)
         } else {
-            Verdict::ForwardBuffered(response)
+            Verdict::ForwardBuffered(force_connection_close(&response))
         };
         Ok(verdict)
+    }
+
+    fn refuse_framing(&mut self, error: FramingError) -> Verdict {
+        self.state = State::Done;
+        match error {
+            FramingError::Malformed => Verdict::Intercept(bad_request_response()),
+            FramingError::TooLarge => {
+                Verdict::Intercept(too_large_response(self.config.max_request_bytes))
+            }
+        }
     }
 
     fn find_matching_rule(&self, method: &str, path: &str) -> Option<&InterceptRule> {
@@ -391,21 +494,32 @@ impl Interceptor {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Invoke the hook subprocess. Pass `request` bytes on stdin, return stdout
-/// bytes. Hook environment carries `MSB_INTERCEPT_SNI`,
-/// `MSB_INTERCEPT_HOST_RULE`, `MSB_INTERCEPT_METHOD`, and
-/// `MSB_INTERCEPT_PATH_PREFIX` so the hook doesn't have to re-parse the
-/// request line just to know which rule fired.
+/// Invoke the hook subprocess with the production timeout.
 async fn run_hook(
     hook: &[String],
     sni: &str,
     rule: &InterceptRule,
     request: &[u8],
 ) -> std::io::Result<Vec<u8>> {
+    run_hook_with_timeout(hook, sni, rule, request, HOOK_TIMEOUT).await
+}
+
+/// Invoke the hook subprocess under one deadline covering stdin write,
+/// output collection, and process exit. On timeout, error, or cancellation,
+/// the whole process group is killed and the direct child is reaped.
+async fn run_hook_with_timeout(
+    hook: &[String],
+    sni: &str,
+    rule: &InterceptRule,
+    request: &[u8],
+    timeout: std::time::Duration,
+) -> std::io::Result<Vec<u8>> {
     let (cmd, args) = hook.split_first().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "intercept hook is empty")
     })?;
-    let mut child = Command::new(cmd)
+
+    let mut command = Command::new(cmd);
+    command
         .args(args)
         .env("MSB_INTERCEPT_SNI", sni)
         .env("MSB_INTERCEPT_HOST_RULE", &rule.host)
@@ -414,32 +528,112 @@ async fn run_hook(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .spawn()?;
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(request).await?;
-        stdin.shutdown().await.ok();
-    }
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let mut guard = ProcessGroupGuard::new(pid);
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
 
-    // Bound the hook. It runs on the HOST, outside the guest's CPU and
-    // memory limits, so a request that makes the hook expensive is a
-    // host-side DoS the sandbox does not otherwise contain.
-    let output = match tokio::time::timeout(HOOK_TIMEOUT, child.wait_with_output()).await {
-        Ok(res) => res?,
-        Err(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("intercept hook exceeded {HOOK_TIMEOUT:?}"),
-            ));
-        }
+    let run = async {
+        let write = async move {
+            if let Some(mut stdin) = stdin {
+                match stdin.write_all(request).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+                    Err(error) => return Err(error),
+                }
+                if let Err(error) = stdin.shutdown().await
+                    && error.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(error);
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        };
+
+        let read_stdout = async move {
+            let mut output = Vec::new();
+            if let Some(mut stdout) = stdout {
+                stdout.read_to_end(&mut output).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(output)
+        };
+
+        let (write_result, stdout_result, status_result) =
+            tokio::join!(write, read_stdout, child.wait());
+        write_result?;
+        let output = stdout_result?;
+        let status = status_result?;
+        Ok::<(std::process::ExitStatus, Vec<u8>), std::io::Error>((status, output))
     };
-    if !output.status.success() {
-        return Err(std::io::Error::other(format!(
-            "intercept hook exited with {}",
-            output.status
-        )));
+
+    match tokio::time::timeout(timeout, run).await {
+        Ok(Ok((status, output))) => {
+            guard.disarm();
+            if !status.success() {
+                return Err(std::io::Error::other(format!(
+                    "intercept hook exited with {}",
+                    status
+                )));
+            }
+            Ok(output)
+        }
+        Ok(Err(error)) => {
+            guard.kill();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            guard.disarm();
+            Err(error)
+        }
+        Err(_) => {
+            guard.kill();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            guard.disarm();
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("intercept hook exceeded {timeout:?}"),
+            ))
+        }
     }
-    Ok(output.stdout)
+}
+
+struct ProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn kill(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pid {
+            // SAFETY: kill(2) has no memory-safety preconditions. The child
+            // was spawned as its own process-group leader, so a negative pid
+            // addresses exactly its group (descendants included).
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill();
+        // Direct child cleanup on cancellation/drop is handled by
+        // `kill_on_drop(true)` on the Tokio command.
+    }
 }
 
 /// Normalise a request target to origin-form for rule matching.
@@ -544,20 +738,365 @@ fn parse_request_line(line: &str) -> Option<(&str, &str)> {
     Some((method, path))
 }
 
-fn parse_content_length(headers: &[u8]) -> Option<usize> {
-    let s = std::str::from_utf8(headers).ok()?;
-    // Skip the request line, then walk header lines until we find one whose
-    // name matches case-insensitively. Lines without a `:` (the request
-    // line, or the trailing empty line) are ignored.
-    for line in s.split("\r\n").skip(1) {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
+fn parse_body_framing(headers: &[u8]) -> Result<BodyFraming, FramingError> {
+    let text = std::str::from_utf8(headers).map_err(|_| FramingError::Malformed)?;
+    let mut lines = text.split("\r\n");
+    lines.next().ok_or(FramingError::Malformed)?;
+    let mut content_length = None;
+    let mut transfer_encodings = Vec::new();
+    let mut saw_end = false;
+
+    for line in lines {
+        if line.is_empty() {
+            saw_end = true;
+            break;
+        }
+        let (name, value) = line.split_once(':').ok_or(FramingError::Malformed)?;
+        let name = name.trim();
+        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+            return Err(FramingError::Malformed);
+        }
+        let value = value.trim();
         if name.eq_ignore_ascii_case("content-length") {
-            return value.trim().parse().ok();
+            if content_length.is_some()
+                || value.is_empty()
+                || !value.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return Err(FramingError::Malformed);
+            }
+            let parsed = value
+                .parse::<usize>()
+                .map_err(|_| FramingError::Malformed)?;
+            content_length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            for coding in value.split(',').map(str::trim) {
+                if coding.is_empty() {
+                    return Err(FramingError::Malformed);
+                }
+                transfer_encodings.push(coding.to_ascii_lowercase());
+            }
         }
     }
-    None
+
+    if !saw_end {
+        return Err(FramingError::Malformed);
+    }
+
+    if !transfer_encodings.is_empty() {
+        if content_length.is_some() {
+            return Err(FramingError::Malformed);
+        }
+        if transfer_encodings.len() != 1 || transfer_encodings[0] != "chunked" {
+            return Err(FramingError::Malformed);
+        }
+        return Ok(BodyFraming::Chunked);
+    }
+
+    Ok(match content_length {
+        Some(length) => BodyFraming::ContentLength(length),
+        None => BodyFraming::None,
+    })
+}
+
+fn is_http_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn find_crlf(bytes: &[u8]) -> Option<usize> {
+    bytes.windows(2).position(|window| window == b"\r\n")
+}
+
+fn decode_chunked_body(raw: &[u8], max_decoded: usize) -> Result<DecodedChunked, FramingError> {
+    let mut position = 0usize;
+    let mut decoded = Vec::new();
+
+    loop {
+        let Some(line_len) = find_crlf(&raw[position..]) else {
+            if raw.len().saturating_sub(position) > 1024 {
+                return Err(FramingError::Malformed);
+            }
+            return Ok(DecodedChunked::NeedMore);
+        };
+        if line_len > 1024 {
+            return Err(FramingError::Malformed);
+        }
+        let line = std::str::from_utf8(&raw[position..position + line_len])
+            .map_err(|_| FramingError::Malformed)?;
+        let size_part = line.split(';').next().unwrap_or("").trim();
+        if size_part.is_empty() || !size_part.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(FramingError::Malformed);
+        }
+        let size = usize::from_str_radix(size_part, 16).map_err(|_| FramingError::Malformed)?;
+        position = position
+            .checked_add(line_len + 2)
+            .ok_or(FramingError::Malformed)?;
+
+        if size == 0 {
+            loop {
+                let Some(trailer_len) = find_crlf(&raw[position..]) else {
+                    if raw.len().saturating_sub(position) > 8192 {
+                        return Err(FramingError::Malformed);
+                    }
+                    return Ok(DecodedChunked::NeedMore);
+                };
+                if trailer_len > 8192 {
+                    return Err(FramingError::Malformed);
+                }
+                let trailer = &raw[position..position + trailer_len];
+                position = position
+                    .checked_add(trailer_len + 2)
+                    .ok_or(FramingError::Malformed)?;
+                if trailer.is_empty() {
+                    return Ok(DecodedChunked::Complete { decoded });
+                }
+                let trailer_text =
+                    std::str::from_utf8(trailer).map_err(|_| FramingError::Malformed)?;
+                let Some((name, _)) = trailer_text.split_once(':') else {
+                    return Err(FramingError::Malformed);
+                };
+                if name.trim().is_empty() || !name.trim().bytes().all(is_http_token_byte) {
+                    return Err(FramingError::Malformed);
+                }
+            }
+        }
+
+        let decoded_len = decoded
+            .len()
+            .checked_add(size)
+            .ok_or(FramingError::TooLarge)?;
+        if decoded_len > max_decoded {
+            return Err(FramingError::TooLarge);
+        }
+        let data_end = position.checked_add(size).ok_or(FramingError::Malformed)?;
+        let after_data = data_end.checked_add(2).ok_or(FramingError::Malformed)?;
+        if raw.len() < after_data {
+            return Ok(DecodedChunked::NeedMore);
+        }
+        if &raw[data_end..after_data] != b"\r\n" {
+            return Err(FramingError::Malformed);
+        }
+        decoded.extend_from_slice(&raw[position..data_end]);
+        position = after_data;
+    }
+}
+
+fn chunked_request_with_content_length(headers: &[u8], decoded_len: usize) -> Vec<u8> {
+    let Some(end) = find_subsequence(headers, b"\r\n\r\n") else {
+        return headers.to_vec();
+    };
+    let Ok(text) = std::str::from_utf8(&headers[..end]) else {
+        return headers.to_vec();
+    };
+    let mut out = Vec::new();
+    for (index, line) in text.split("\r\n").enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        if index > 0
+            && let Some((name, _)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(format!("Content-Length: {decoded_len}\r\n\r\n").as_bytes());
+    out
+}
+
+fn force_connection_close(request: &[u8]) -> Vec<u8> {
+    let Some(end) = find_subsequence(request, b"\r\n\r\n") else {
+        return request.to_vec();
+    };
+    let Ok(text) = std::str::from_utf8(&request[..end]) else {
+        return request.to_vec();
+    };
+    let mut out = Vec::with_capacity(request.len() + 19);
+    for (index, line) in text.split("\r\n").enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        if index > 0
+            && let Some((name, _)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("connection")
+        {
+            continue;
+        }
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    out.extend_from_slice(&request[end + 4..]);
+    out
+}
+
+impl StreamingBody {
+    fn from_framing(framing: BodyFraming) -> Self {
+        match framing {
+            BodyFraming::None => Self::ContentLength { remaining: 0 },
+            BodyFraming::ContentLength(remaining) => Self::ContentLength { remaining },
+            BodyFraming::Chunked => Self::Chunked(ChunkedStream::SizeLine { line: Vec::new() }),
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8]) -> Result<(Vec<u8>, bool), FramingError> {
+        match self {
+            Self::ContentLength { remaining } => {
+                let take = (*remaining).min(chunk.len());
+                let output = chunk[..take].to_vec();
+                *remaining -= take;
+                Ok((output, *remaining == 0))
+            }
+            Self::Chunked(stream) => stream.feed(chunk),
+        }
+    }
+}
+
+impl ChunkedStream {
+    fn feed(&mut self, chunk: &[u8]) -> Result<(Vec<u8>, bool), FramingError> {
+        let mut current = std::mem::replace(self, Self::Done);
+        let mut output = Vec::new();
+        let mut position = 0usize;
+
+        while position < chunk.len() {
+            match current {
+                Self::Done => break,
+                Self::SizeLine { mut line } => {
+                    // Consume bytes until the accumulated line ends in CRLF.
+                    let mut complete = None;
+                    while position < chunk.len() {
+                        let byte = chunk[position];
+                        position += 1;
+                        line.push(byte);
+                        if line.len() > 1024 {
+                            return Err(FramingError::Malformed);
+                        }
+                        if line.ends_with(b"\r\n") {
+                            complete = Some(std::mem::take(&mut line));
+                            break;
+                        }
+                    }
+                    let Some(raw_line) = complete else {
+                        current = Self::SizeLine { line };
+                        break;
+                    };
+                    let content = &raw_line[..raw_line.len() - 2];
+                    let text = std::str::from_utf8(content).map_err(|_| FramingError::Malformed)?;
+                    let size_part = text.split(';').next().unwrap_or("").trim();
+                    if size_part.is_empty()
+                        || !size_part.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    {
+                        return Err(FramingError::Malformed);
+                    }
+                    let size = usize::from_str_radix(size_part, 16)
+                        .map_err(|_| FramingError::Malformed)?;
+                    output.extend_from_slice(&raw_line);
+                    current = if size == 0 {
+                        Self::Trailers { line: Vec::new() }
+                    } else {
+                        Self::Data { remaining: size }
+                    };
+                }
+                Self::Trailers { mut line } => {
+                    let mut complete = None;
+                    while position < chunk.len() {
+                        let byte = chunk[position];
+                        position += 1;
+                        line.push(byte);
+                        if line.len() > 8192 {
+                            return Err(FramingError::Malformed);
+                        }
+                        if line.ends_with(b"\r\n") {
+                            complete = Some(std::mem::take(&mut line));
+                            break;
+                        }
+                    }
+                    let Some(raw_line) = complete else {
+                        current = Self::Trailers { line };
+                        break;
+                    };
+                    let content = &raw_line[..raw_line.len() - 2];
+                    if !content.is_empty() {
+                        let text =
+                            std::str::from_utf8(content).map_err(|_| FramingError::Malformed)?;
+                        let Some((name, _)) = text.split_once(':') else {
+                            return Err(FramingError::Malformed);
+                        };
+                        if name.trim().is_empty() || !name.trim().bytes().all(is_http_token_byte) {
+                            return Err(FramingError::Malformed);
+                        }
+                    }
+                    output.extend_from_slice(&raw_line);
+                    if content.is_empty() {
+                        current = Self::Done;
+                        break;
+                    }
+                    current = Self::Trailers { line: Vec::new() };
+                }
+                Self::Data { mut remaining } => {
+                    let take = remaining.min(chunk.len() - position);
+                    output.extend_from_slice(&chunk[position..position + take]);
+                    position += take;
+                    remaining -= take;
+                    current = if remaining == 0 {
+                        Self::DataCrlf { seen: 0 }
+                    } else {
+                        Self::Data { remaining }
+                    };
+                }
+                Self::DataCrlf { mut seen } => {
+                    let expected = if seen == 0 { b'\r' } else { b'\n' };
+                    let byte = chunk[position];
+                    if byte != expected {
+                        return Err(FramingError::Malformed);
+                    }
+                    output.push(byte);
+                    position += 1;
+                    seen += 1;
+                    current = if seen == 2 {
+                        Self::SizeLine { line: Vec::new() }
+                    } else {
+                        Self::DataCrlf { seen }
+                    };
+                }
+            }
+        }
+
+        let done = matches!(current, Self::Done);
+        *self = current;
+        Ok((output, done))
+    }
+}
+
+fn framing_error_to_io(error: FramingError) -> std::io::Error {
+    match error {
+        FramingError::Malformed => std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "malformed or unsupported HTTP request framing",
+        ),
+        FramingError::TooLarge => std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "intercepted request body exceeded max_request_bytes",
+        ),
+    }
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -708,7 +1247,10 @@ mod tests {
                 vec![
                     "/bin/sh".to_string(),
                     "-c".to_string(),
-                    "printf 'HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\n\\r\\n'"
+                    // Drain stdin first: the interceptor writes the request into the hook's
+                    // stdin, so a hook that exits before reading races that write into an
+                    // `EPIPE` and fails closed instead of answering.
+                    "cat >/dev/null; printf 'HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\n\\r\\n'"
                         .to_string(),
                 ],
             ),
@@ -1054,15 +1596,11 @@ mod tests {
         }
     }
 
-    /// Documents the `Disabled` → `Forward` behavior described on
-    /// `process_chunk`'s `Disabled` arm: once a refusal or hook dispatch has
-    /// happened, a *hypothetical* further chunk on the same `Interceptor`
-    /// would forward unchanged. This is only safe because the seam's relay
-    /// never actually feeds another chunk after `Verdict::Intercept` — see
-    /// `tls::proxy::tests::intercept_extension_refuses_unmatched_request_and_writes_nothing_upstream`
-    /// in `tls/proxy.rs` for the integration-level half of this guarantee.
+    /// Once a request has been handled, further bytes on the same
+    /// `Interceptor` must never be forwarded: the relay terminates the
+    /// connection after forcing `Connection: close` on the request.
     #[tokio::test]
-    async fn disabled_state_forwards_a_hypothetical_further_chunk() {
+    async fn completed_message_holds_further_chunks_instead_of_forwarding() {
         let mut i = Interceptor::new(
             cfg(vec![InterceptRule {
                 host: "api.github.com".into(),
@@ -1079,9 +1617,199 @@ mod tests {
         assert!(matches!(refusal, Verdict::Intercept(_)));
 
         let after = i.process_chunk(b"anything").await.unwrap();
-        assert!(
-            matches!(after, Verdict::Forward),
-            "Disabled forwards further chunks in-process; the relay must never supply one"
+        assert!(matches!(after, Verdict::Hold));
+    }
+
+    #[tokio::test]
+    async fn keep_alive_and_pipelined_followup_requests_are_not_forwarded() {
+        let mut i = Interceptor::new(
+            cfg(vec![InterceptRule {
+                host: "api.github.com".into(),
+                method: "GET".into(),
+                path_prefix: "/ok".into(),
+                dispatch_on_headers: false,
+            }]),
+            "api.github.com",
         );
+        let first = i
+            .process_chunk(
+                b"GET /ok HTTP/1.1\r\nHost: api.github.com\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let Verdict::ForwardBuffered(request) = first else {
+            panic!("first allowed request should be forwarded buffered");
+        };
+        assert!(
+            String::from_utf8_lossy(&request).contains("Connection: close\r\n"),
+            "forwarded request must force one request per upstream connection"
+        );
+        assert!(
+            !String::from_utf8_lossy(&request).contains("Connection: keep-alive"),
+            "keep-alive must be stripped"
+        );
+
+        // A pipelined or later keep-alive request must never take the fast path.
+        let second = i
+            .process_chunk(b"DELETE /other HTTP/1.1\r\nHost: api.github.com\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(matches!(second, Verdict::Hold));
+    }
+
+    #[tokio::test]
+    async fn chunked_full_body_is_decoded_and_checked_by_hook() {
+        let mut i = Interceptor::new(
+            cfg(vec![InterceptRule {
+                host: "api.github.com".into(),
+                method: "POST".into(),
+                path_prefix: "/".into(),
+                dispatch_on_headers: false,
+            }]),
+            "api.github.com",
+        );
+        let verdict = i
+            .process_chunk(
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let Verdict::ForwardBuffered(request) = verdict else {
+            panic!("valid chunked request should be decoded and forwarded buffered");
+        };
+        let text = String::from_utf8_lossy(&request);
+        assert!(text.contains("Content-Length: 11\r\n"));
+        assert!(!text.to_ascii_lowercase().contains("transfer-encoding"));
+        assert!(text.ends_with("hello world"));
+    }
+
+    #[tokio::test]
+    async fn malformed_or_ambiguous_framing_is_refused_not_forwarded() {
+        let cases: &[(&[u8], u16)] = &[
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na",
+                400,
+            ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\na",
+                400,
+            ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n",
+                400,
+            ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: nope\r\n\r\n",
+                400,
+            ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: gzip\r\n\r\n",
+                400,
+            ),
+            (
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+                400,
+            ),
+        ];
+        for (request, expected_status) in cases {
+            let mut i = Interceptor::new(
+                cfg(vec![InterceptRule {
+                    host: "api.github.com".into(),
+                    method: "POST".into(),
+                    path_prefix: "/".into(),
+                    dispatch_on_headers: false,
+                }]),
+                "api.github.com",
+            );
+            let verdict = i.process_chunk(request).await.unwrap();
+            match verdict {
+                Verdict::Intercept(response) => {
+                    let text = String::from_utf8_lossy(&response);
+                    assert!(
+                        text.starts_with(&format!("HTTP/1.1 {expected_status}")),
+                        "unexpected refusal: {text}"
+                    );
+                }
+                _ => panic!("malformed framing must be refused, not forwarded"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_decoded_chunked_body_is_refused() {
+        let mut i = Interceptor::new(
+            InterceptConfig {
+                rules: vec![InterceptRule {
+                    host: "api.github.com".into(),
+                    method: "POST".into(),
+                    path_prefix: "/".into(),
+                    dispatch_on_headers: false,
+                }],
+                hook: Some(vec!["/bin/cat".to_string()]),
+                max_request_bytes: 4,
+            },
+            "api.github.com",
+        );
+        let verdict = i
+            .process_chunk(
+                b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        match verdict {
+            Verdict::Intercept(response) => {
+                assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 413"));
+            }
+            _ => panic!("oversized decoded chunked body must be refused"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_timeout_bounds_stdin_write_and_kills_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("hook.pid");
+        let script = format!(
+            "echo $$ > '{}'; sleep 30",
+            pid_file.to_string_lossy().replace('\'', "'\\''")
+        );
+        let rule = InterceptRule {
+            host: "api.github.com".into(),
+            method: "POST".into(),
+            path_prefix: "/".into(),
+            dispatch_on_headers: false,
+        };
+        let request = vec![b'x'; 1024 * 1024];
+        let started = std::time::Instant::now();
+        let error = run_hook_with_timeout(
+            &["/bin/sh".to_string(), "-c".to_string(), script],
+            "api.github.com",
+            &rule,
+            &request,
+            std::time::Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "timeout must bound stdin write, not just wait"
+        );
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("hook should have recorded its pid")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let mut alive = true;
+        for _ in 0..50 {
+            // SAFETY: signal 0 only probes process existence.
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!alive, "hook process group must be killed after timeout");
     }
 }

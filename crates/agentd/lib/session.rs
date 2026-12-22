@@ -331,6 +331,7 @@ pub struct SessionOutputSender {
     control_budget: Arc<Semaphore>,
     bulk_budget: Arc<Semaphore>,
     incarnation: Option<ClientIncarnation>,
+    maintenance: bool,
 }
 
 /// Pre-encoded session output plus the accounting metadata known by its producer.
@@ -672,6 +673,7 @@ impl SessionOutputSender {
                 control_budget: Arc::clone(&budget),
                 bulk_budget: budget,
                 incarnation: None,
+                maintenance: false,
             },
             rx,
         )
@@ -698,6 +700,7 @@ impl SessionOutputSender {
                 control_budget: Arc::new(Semaphore::new(SESSION_OUTPUT_BYTE_CAPACITY)),
                 bulk_budget: Arc::new(Semaphore::new(SESSION_OUTPUT_BYTE_CAPACITY)),
                 incarnation: None,
+                maintenance: false,
             },
             control_rx,
             bulk_rx,
@@ -716,7 +719,15 @@ impl SessionOutputSender {
             control_budget: Arc::clone(&self.control_budget),
             bulk_budget: Arc::clone(&self.bulk_budget),
             incarnation,
+            maintenance: self.maintenance,
         }
+    }
+
+    /// Scope future producer events as internal maintenance traffic that does not count as idle activity.
+    pub fn with_maintenance(&self) -> Self {
+        let mut scoped = self.clone();
+        scoped.maintenance = true;
+        scoped
     }
 
     /// Current local attachment generation, independent of the wire protocol version.
@@ -869,6 +880,14 @@ impl SessionOutputSender {
         output: SessionOutput,
         permit: SessionOutputPermit,
     ) -> bool {
+        let mut output = output;
+        if self.maintenance {
+            match &mut output {
+                SessionOutput::Raw(raw) => raw.activity = RawActivity::default(),
+                SessionOutput::Bulk(bulk) => bulk.activity = RawActivity::default(),
+                _ => {}
+            }
+        }
         let charged = output.budget_bytes();
         if charged > permit.0.num_permits() {
             eprintln!(

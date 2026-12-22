@@ -3023,10 +3023,7 @@ fn build_vm(
                 refusals: network_log
                     .map(|log| log as Arc<dyn microsandbox_network::refusal::RefusalSink>),
                 ..Default::default()
-            }
-            // Explicit `outbound_proxy` (SOCKS) wins over an ambient
-            // `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` host HTTP proxy.
-            .with_ambient_host_proxy(vm.network.config().outbound_proxy.is_some()),
+            },
         )
         .map_err(|err| RuntimeError::Custom(format!("initialize network: {err}")))?;
 

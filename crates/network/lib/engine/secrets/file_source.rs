@@ -9,11 +9,12 @@
 //! partial file contents into a log or error message — only the path and a
 //! failure kind.
 //!
-//! **Limitation:** rejecting symlinks (`O_NOFOLLOW` on Unix, a reparse-point
-//! check on Windows) only guards the *final* path component; a symlink in an
-//! *intermediate* directory is still followed. File secrets must point at an
-//! operator-controlled directory tree (e.g. `/run/creds`), not one an
-//! untrusted process can write into.
+//! Every path component is opened without following a symlink: Unix walks the
+//! path with `openat(..., O_NOFOLLOW)` relative to the previously opened
+//! directory; Windows opens each component relative to the preceding directory
+//! handle with reparse-point refusal. The final descriptor is then checked and
+//! read, so replacing a checked path component or the file itself cannot
+//! redirect the read.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -23,8 +24,6 @@ use zeroize::Zeroizing;
 
 use crate::secrets::config::MAX_SECRET_FILE_BYTES;
 
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 
@@ -32,11 +31,15 @@ use std::os::windows::fs::MetadataExt;
 // Constants
 //--------------------------------------------------------------------------------------------------
 
-/// `FILE_ATTRIBUTE_REPARSE_POINT` from the Win32 API. Duplicated here (rather
-/// than pulling in `windows-sys` for one flag) to detect a symlink/junction
-/// via `symlink_metadata` before opening the file.
+/// `FILE_ATTRIBUTE_REPARSE_POINT` from the Win32 API. Used for a defense-in-depth
+/// check on the descriptor opened through `cap-primitives`.
 #[cfg(windows)]
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+/// `ERROR_STOPPED_ON_SYMLINK` from `Win32_Foundation`, returned by
+/// `cap-primitives` when a component is a reparse point under no-follow.
+#[cfg(windows)]
+const ERROR_STOPPED_ON_SYMLINK: i32 = 0x8000_0026u32 as i32;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -180,63 +183,229 @@ pub(crate) fn read_file_secret(path: &Path) -> Result<Zeroizing<String>, FileSec
     Ok(Zeroizing::new(trimmed.to_string()))
 }
 
-/// Open `path` for reading without following a symlink at the final
-/// component.
+/// Open `path` for reading while refusing symlinks in every path component.
 ///
-/// Unix: `O_NOFOLLOW` makes the `open` syscall itself fail with `ELOOP` on a
-/// symlink; `O_NONBLOCK` keeps a stray FIFO from blocking this call
-/// indefinitely (the subsequent regular-file check rejects it). Windows has
-/// no equivalent open flag, so a `symlink_metadata` reparse-point check runs
-/// first; this leaves a narrow TOCTOU window on Windows only, documented in
-/// the module docs.
+/// Each component is resolved relative to the directory handle opened for the
+/// previous component, so a concurrent replacement of an ancestor cannot
+/// redirect the lookup to a path outside the approved chain.
 fn open_no_follow(path: &Path) -> Result<File, FileSecretError> {
+    #[cfg(unix)]
+    {
+        open_no_follow_unix(path)
+    }
     #[cfg(windows)]
     {
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink()
-                    || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-                {
-                    return Err(FileSecretError::Symlink {
+        open_no_follow_windows(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Err(FileSecretError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::Unsupported,
+                "symlink-safe secret file reads are unsupported on this platform",
+            ),
+        })
+    }
+}
+
+#[cfg(unix)]
+fn open_no_follow_unix(path: &Path) -> Result<File, FileSecretError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    fn map_error(path: &Path, source: io::Error) -> FileSecretError {
+        if source.raw_os_error() == Some(libc::ELOOP) {
+            FileSecretError::Symlink {
+                path: path.to_path_buf(),
+            }
+        } else if source.kind() == io::ErrorKind::NotFound {
+            FileSecretError::NotFound {
+                path: path.to_path_buf(),
+            }
+        } else if source.raw_os_error() == Some(libc::ENOTDIR) {
+            FileSecretError::NotRegular {
+                path: path.to_path_buf(),
+            }
+        } else {
+            FileSecretError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        }
+    }
+
+    fn openat(
+        parent: RawFd,
+        name: &std::ffi::CStr,
+        flags: libc::c_int,
+        path: &Path,
+    ) -> Result<OwnedFd, FileSecretError> {
+        let fd = unsafe { libc::openat(parent, name.as_ptr(), flags, 0) };
+        if fd < 0 {
+            return Err(map_error(path, io::Error::last_os_error()));
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    const OPEN_FLAGS: libc::c_int =
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+
+    let mut components = path.components().peekable();
+    let mut current: Option<OwnedFd> = None;
+
+    if matches!(components.peek(), Some(Component::RootDir)) {
+        let root = CString::new("/").unwrap();
+        current = Some(openat(libc::AT_FDCWD, &root, OPEN_FLAGS, path)?);
+        components.next();
+    }
+
+    if components.peek().is_none() {
+        return match current {
+            Some(fd) => Ok(File::from(fd)),
+            None => Err(FileSecretError::NotFound {
+                path: path.to_path_buf(),
+            }),
+        };
+    }
+
+    while let Some(component) = components.next() {
+        let is_last = components.peek().is_none();
+        let name = match component {
+            Component::RootDir => continue,
+            Component::CurDir => {
+                if !is_last {
+                    continue;
+                }
+                CString::new(".").unwrap()
+            }
+            Component::ParentDir => CString::new("..").unwrap(),
+            Component::Normal(part) => {
+                CString::new(part.as_bytes()).map_err(|_| FileSecretError::Io {
+                    path: path.to_path_buf(),
+                    source: io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"),
+                })?
+            }
+            Component::Prefix(_) => unreachable!("prefix components are Windows-only"),
+        };
+        let parent = current.as_ref().map_or(libc::AT_FDCWD, |fd| fd.as_raw_fd());
+        let fd = openat(parent, &name, OPEN_FLAGS, path)?;
+        if is_last {
+            return Ok(File::from(fd));
+        }
+        let file = File::from(fd);
+        let metadata = file.metadata().map_err(|source| FileSecretError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !metadata.is_dir() {
+            return Err(FileSecretError::NotRegular {
+                path: path.to_path_buf(),
+            });
+        }
+        current = Some(file.into());
+    }
+
+    Err(FileSecretError::NotFound {
+        path: path.to_path_buf(),
+    })
+}
+
+#[cfg(windows)]
+fn open_no_follow_windows(path: &Path) -> Result<File, FileSecretError> {
+    use std::ffi::OsString;
+    use std::path::{Component, PathBuf};
+
+    use cap_primitives::ambient_authority;
+    use cap_primitives::fs::{
+        FollowSymlinks, OpenOptions, open, open_ambient_dir, open_dir_nofollow,
+    };
+
+    fn map_error(path: &Path, source: io::Error) -> FileSecretError {
+        if source.raw_os_error() == Some(ERROR_STOPPED_ON_SYMLINK) {
+            FileSecretError::Symlink {
+                path: path.to_path_buf(),
+            }
+        } else if source.kind() == io::ErrorKind::NotFound {
+            FileSecretError::NotFound {
+                path: path.to_path_buf(),
+            }
+        } else {
+            FileSecretError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        }
+    }
+
+    // Windows resolves `..` lexically. Because every component is opened
+    // without following reparse points, lexical collapse cannot skip a link.
+    let mut root = PathBuf::new();
+    let mut components: Vec<OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => root.push(prefix.as_os_str()),
+            Component::RootDir => root.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if components.pop().is_none() && root.as_os_str().is_empty() {
+                    return Err(FileSecretError::Io {
                         path: path.to_path_buf(),
+                        source: io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "relative path escapes the working directory",
+                        ),
                     });
                 }
             }
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                return Err(FileSecretError::NotFound {
-                    path: path.to_path_buf(),
-                });
-            }
-            Err(source) => {
-                return Err(FileSecretError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+            Component::Normal(part) => components.push(part.to_os_string()),
         }
     }
 
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
-
-    match options.open(path) {
-        Ok(file) => Ok(file),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Err(FileSecretError::NotFound {
-            path: path.to_path_buf(),
-        }),
-        #[cfg(unix)]
-        Err(source) if source.raw_os_error() == Some(libc::ELOOP) => {
-            Err(FileSecretError::Symlink {
+    if components.is_empty() {
+        if root.as_os_str().is_empty() {
+            return Err(FileSecretError::NotFound {
                 path: path.to_path_buf(),
-            })
+            });
         }
-        Err(source) => Err(FileSecretError::Io {
-            path: path.to_path_buf(),
-            source,
-        }),
+        let file = open_ambient_dir(&root, ambient_authority())
+            .map_err(|source| map_error(path, source))?;
+        return Ok(file);
     }
+
+    let start_path = if root.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        root
+    };
+    let mut dir = open_ambient_dir(&start_path, ambient_authority())
+        .map_err(|source| map_error(path, source))?;
+    let last_index = components.len() - 1;
+    for component in &components[..last_index] {
+        dir = open_dir_nofollow(&dir, Path::new(component))
+            .map_err(|source| map_error(path, source))?;
+    }
+
+    let mut options = OpenOptions::new();
+    options.read(true);
+    options._cap_fs_ext_follow(FollowSymlinks::No);
+    let file = open(&dir, Path::new(&components[last_index]), &options)
+        .map_err(|source| map_error(path, source))?;
+    let metadata = file.metadata().map_err(|source| FileSecretError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if metadata.file_type().is_symlink()
+        || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(FileSecretError::Symlink {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(file)
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -249,8 +418,15 @@ mod tests {
 
     use super::*;
 
+    fn test_root(dir: &tempfile::TempDir) -> PathBuf {
+        // On macOS, `tempdir()` returns `/var/...`, which traverses the
+        // system `/var` symlink. Resolve the test root once so only test-created
+        // components are traversed.
+        dir.path().canonicalize().unwrap()
+    }
+
     fn write_file(dir: &tempfile::TempDir, name: &str, contents: &[u8]) -> PathBuf {
-        let path = dir.path().join(name);
+        let path = test_root(dir).join(name);
         let mut file = File::create(&path).unwrap();
         file.write_all(contents).unwrap();
         path
@@ -269,7 +445,7 @@ mod tests {
     #[test]
     fn missing_file_fails_not_found() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("does-not-exist");
+        let path = test_root(&dir).join("does-not-exist");
 
         let error = read_file_secret(&path).unwrap_err();
 
@@ -303,7 +479,7 @@ mod tests {
     fn symlink_to_valid_file_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let target = write_file(&dir, "token", b"tok-AAA\n");
-        let link = dir.path().join("token-link");
+        let link = test_root(&dir).join("token-link");
         std::os::unix::fs::symlink(&target, &link).unwrap();
 
         let error = read_file_secret(&link).unwrap_err();
@@ -357,7 +533,7 @@ mod tests {
     fn directory_fails_not_regular() {
         let dir = tempfile::tempdir().unwrap();
 
-        let error = read_file_secret(dir.path()).unwrap_err();
+        let error = read_file_secret(&test_root(&dir)).unwrap_err();
 
         assert_eq!(error.kind_str(), "not_regular");
     }
@@ -368,7 +544,7 @@ mod tests {
         use std::ffi::CString;
 
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fifo");
+        let path = test_root(&dir).join("fifo");
         let c_path = CString::new(path.to_str().unwrap()).unwrap();
         let result = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
         assert_eq!(result, 0, "mkfifo failed: {}", io::Error::last_os_error());
@@ -399,5 +575,82 @@ mod tests {
         write_file(&dir, "token", b"tok-BBB\n");
         let second = read_file_secret(&path).unwrap();
         assert_eq!(second.as_str(), "tok-BBB");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_parent_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = test_root(&dir).join("real");
+        std::fs::create_dir(&real).unwrap();
+        let token = real.join("token");
+        std::fs::write(&token, b"tok-AAA\n").unwrap();
+        let link = test_root(&dir).join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let error = read_file_secret(&link.join("token")).unwrap_err();
+
+        assert_eq!(error.kind_str(), "symlink");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn symlinked_parent_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = test_root(&dir).join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("token"), b"tok-AAA\n").unwrap();
+        let link = test_root(&dir).join("link");
+        if std::os::windows::fs::symlink_dir(&real, &link).is_err() {
+            return;
+        }
+
+        let error = read_file_secret(&link.join("token")).unwrap_err();
+
+        assert_eq!(error.kind_str(), "symlink");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_parent_replacement_never_follows_symlink() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let switch = test_root(&dir).join("switch");
+        let outside = test_root(&dir).join("outside");
+        std::fs::create_dir(&switch).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(switch.join("token"), b"safe").unwrap();
+        std::fs::write(outside.join("token"), b"outside").unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let switch_thread = switch.clone();
+        let outside_thread = outside.clone();
+        let toggler = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&switch_thread);
+                let _ = std::fs::remove_dir(&switch_thread);
+                let _ = std::os::unix::fs::symlink(&outside_thread, &switch_thread);
+                let _ = std::fs::remove_file(&switch_thread);
+                let _ = std::fs::create_dir(&switch_thread);
+                let _ = std::fs::write(switch_thread.join("token"), b"safe");
+            }
+        });
+
+        let path = switch.join("token");
+        for _ in 0..200 {
+            match read_file_secret(&path) {
+                Ok(value) => assert_eq!(value.as_str(), "safe"),
+                Err(error) => assert!(
+                    matches!(error.kind_str(), "symlink" | "not_found" | "empty" | "io"),
+                    "unexpected kind: {}",
+                    error.kind_str()
+                ),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        toggler.join().unwrap();
     }
 }

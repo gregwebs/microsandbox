@@ -299,13 +299,17 @@ enum HeaderDecodeError {
 /// existing secret layer already relies on: on direct TLS the credential host
 /// must be bound to the original guest destination IP by the DNS cache, so a
 /// guest cannot point an intercepted connection at another IP while supplying
-/// the authorized SNI. CONNECT-derived authorities are the deliberate
-/// exception: the proxy verified the SNI against the CONNECT authority.
+/// the authorized SNI. A CONNECT-derived authority is recorded for the
+/// connection, but is never sufficient by itself for header-credential
+/// injection because the proxy resolved the destination after the guest supplied
+/// the authority; the DNS pin must still bind the credential host to the guest
+/// destination now that connections retain that destination authority.
 #[derive(Debug, Clone)]
 enum CredentialIdentity {
     /// No verified destination identity: no header credential is injected.
     Unverified,
-    /// The proxy verified the SNI against the HTTP CONNECT authority.
+    /// The proxy verified the SNI against the HTTP CONNECT authority, but no
+    /// DNS pin established the credential host for the guest destination.
     ConnectAuthority,
     /// Direct TLS: the credential host must appear among the hostnames that
     /// the original guest destination IP resolved from at connection setup.
@@ -698,8 +702,9 @@ impl SecretsHandler {
 
     /// TLS-intercepted handler for connections tunnelled via HTTP CONNECT.
     ///
-    /// The SNI is authoritative: the proxy already verified it against the
-    /// CONNECT authority, so no DNS-cache pin is required.
+    /// Legacy secret substitution can use the CONNECT-verified SNI, but
+    /// origin-scoped header credentials still require a DNS pin for the guest
+    /// destination and are not injected on this path.
     pub(crate) fn new_tls_intercepted_via_connect(config: &SecretsConfig, sni: &str) -> Self {
         Self::new_inner(
             config,
@@ -2070,8 +2075,7 @@ impl SecretsHandler {
     /// credential host to the original guest destination.
     fn credential_identity_allows(&self, host: &str) -> bool {
         match &self.credential_identity {
-            CredentialIdentity::Unverified => false,
-            CredentialIdentity::ConnectAuthority => true,
+            CredentialIdentity::Unverified | CredentialIdentity::ConnectAuthority => false,
             CredentialIdentity::DnsPinned {
                 hostnames,
                 gateway_bound,
@@ -4840,12 +4844,18 @@ mod tests {
     /// separate from [`make_secret`] rather than adding a source parameter
     /// there, since that helper has many existing non-File callers.
     fn make_file_secret(placeholder: &str, path: &std::path::Path, host: &str) -> SecretEntry {
+        // Resolve the test root once: on macOS `tempdir()` is under `/var`,
+        // which is a system symlink, and the reader rejects intermediate links.
+        let path = path
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .zip(path.file_name())
+            .map(|(parent, name)| parent.join(name))
+            .unwrap_or_else(|| path.to_path_buf());
         SecretEntry {
             env_var: "TEST_FILE_KEY".into(),
             value: zeroize::Zeroizing::new(String::new()),
-            source: Some(SecretSource::File {
-                path: path.to_path_buf(),
-            }),
+            source: Some(SecretSource::File { path }),
             placeholder: placeholder.into(),
             allowed_hosts: vec![HostPattern::Exact(host.into())],
             substitution: SecretSubstitution::default(),
@@ -7135,11 +7145,10 @@ mod tests {
         assert_eq!(output.as_ref(), input);
     }
 
-    /// The verified CONNECT authority is the deliberate exception: the proxy
-    /// already proved the SNI matches the CONNECT authority, so no DNS-cache
-    /// binding is required.
+    /// A CONNECT authority without a DNS pin must not receive an origin-scoped
+    /// header credential, even when the TLS identity carries that authority.
     #[test]
-    fn header_credential_connect_authority_injects_without_a_dns_pin() {
+    fn header_credential_connect_authority_requires_a_dns_pin() {
         let config = creds_only_config();
         let mut handler =
             SecretsHandler::new_tls_intercepted_via_connect(&config, "api.example.com")
@@ -7147,10 +7156,7 @@ mod tests {
                 .with_guest_dst(SocketAddr::from(([203, 0, 113, 9], 443)));
         let input = b"GET /v1 HTTP/1.1\r\nHost: api.example.com\r\n\r\n";
         let output = handler.substitute(input).unwrap();
-        assert_eq!(
-            String::from_utf8(output.into_owned()).unwrap(),
-            "GET /v1 HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: sk-secret\r\n\r\n"
-        );
+        assert_eq!(output.as_ref(), input);
     }
 
     #[test]

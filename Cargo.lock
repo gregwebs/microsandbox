@@ -4399,6 +4399,7 @@ version = "0.8.7"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "cap-primitives",
  "core-foundation 0.9.4",
  "crossbeam-queue",
  "futures",

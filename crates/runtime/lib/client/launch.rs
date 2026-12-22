@@ -161,6 +161,19 @@ pub struct LaunchCapabilities {
     /// runtime without this feature, omits the field and decodes `false`.
     #[serde(default)]
     pub header_credentials: bool,
+
+    /// Request interception (`network.intercept`) is enforced. Older runtimes
+    /// ignore the field and would proxy requests without running the hook.
+    #[serde(default)]
+    pub network_intercept: bool,
+
+    /// Automatic publishing of guest-listening ports (`network.auto_publish`).
+    #[serde(default)]
+    pub auto_publish: bool,
+
+    /// File-backed secret sources (`SecretSource::File`) are read per connection.
+    #[serde(default)]
+    pub file_secret_sources: bool,
 }
 
 /// Hidden CLI handoff describing the metrics slot the host reserved for this sandbox.

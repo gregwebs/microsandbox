@@ -1100,6 +1100,21 @@ mod tests {
             "old-format CBOR fixture must not change"
         );
 
+        let none_body = Message::with_payload(
+            MessageType::ExecExited,
+            31,
+            &ExecExited {
+                code: -1,
+                signal: None,
+            },
+        )
+        .unwrap()
+        .p;
+        assert_eq!(
+            none_body, OLD_BODY,
+            "absent signal must serialize the historical code-only body"
+        );
+
         // Old sender -> new receiver, through every decode path.
         let old_frame = Message::new(MessageType::ExecExited, 31, OLD_BODY.to_vec());
 

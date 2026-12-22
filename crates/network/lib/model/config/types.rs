@@ -185,6 +185,12 @@ fn default_auto_publish_host_bind() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
+impl AutoPublishConfig {
+    /// Smallest accepted poll interval to avoid a hostile guest or a
+    /// misconfigured saved value turning the supervisor into a busy loop.
+    pub const MIN_POLL_INTERVAL_MS: u64 = 100;
+}
+
 impl Default for AutoPublishConfig {
     fn default() -> Self {
         Self {
