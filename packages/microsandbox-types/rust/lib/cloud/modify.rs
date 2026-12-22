@@ -1571,7 +1571,7 @@ mod tests {
         let applied = apply(&restated).expect("restatement projects");
         applied.validate().expect("restatement validates");
 
-        let created = serde_json::to_value(CloudSecretEntry::from(entry)).unwrap();
+        let created = serde_json::to_value(CloudSecretEntry::try_from(entry).unwrap()).unwrap();
         let plan_entry = serde_json::to_value(&planned.secrets[0]).unwrap();
         for field in ["placeholder", "allowed_hosts", "passthrough_hosts"] {
             assert_eq!(

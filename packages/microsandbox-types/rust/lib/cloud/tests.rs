@@ -306,24 +306,12 @@ fn cloud_secret_twins_use_internal_tagging() {
 }
 
 #[test]
-fn cloud_secret_source_file_wire_form_and_round_trip() {
-    assert_eq!(
-        serde_json::to_value(CloudSecretSource::File {
-            path: "/run/creds/token".into(),
-        })
-        .unwrap(),
-        serde_json::json!({"type": "file", "path": "/run/creds/token"})
-    );
-
+fn cloud_secret_source_file_is_refused() {
     let domain = SecretSource::File {
         path: "/run/creds/token".into(),
     };
-    let cloud: CloudSecretSource = domain.clone().into();
-    assert!(
-        matches!(cloud, CloudSecretSource::File { ref path } if path == std::path::Path::new("/run/creds/token"))
-    );
-    let back: SecretSource = cloud.into();
-    assert_eq!(back, domain);
+    let error = CloudSecretSource::try_from(domain).unwrap_err();
+    assert!(error.to_string().contains("local-only"));
 }
 
 #[test]
@@ -353,7 +341,7 @@ fn cloud_secrets_config_round_trips_through_domain() {
     let wire = serde_json::to_value(&cloud).unwrap();
     let decoded: CloudSecretsConfig = serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
-    let back: CloudSecretsConfig = SecretsConfig::from(cloud.clone()).into();
+    let back = CloudSecretsConfig::try_from(SecretsConfig::from(cloud.clone())).unwrap();
     assert_eq!(back.entries.len(), 1);
     assert_eq!(back.entries[0].value, "sk-x");
     assert_eq!(back.entries[0].allowed_hosts.len(), 1);
@@ -425,7 +413,7 @@ fn cloud_resources_do_not_carry_host_runtime_policy() {
     domain.resources.placement_profile = Some("locality".into());
     domain.resources.thp = TransparentHugePagePolicy::Always;
 
-    let cloud = CloudCreateSandboxRequest::from(domain);
+    let cloud = CloudCreateSandboxRequest::try_from(domain).unwrap();
     let wire = serde_json::to_value(&cloud).unwrap();
     let resources = &wire["resources"];
     assert!(resources.get("cpu_placement").is_none());
@@ -465,7 +453,7 @@ fn domain_spec_converts_oci_size_to_cloud_resources() {
         ..Default::default()
     };
 
-    let req = CloudCreateSandboxRequest::from(domain);
+    let req = CloudCreateSandboxRequest::try_from(domain).unwrap();
 
     // The hosting platform, not a tenant create request, selects the
     // effective deployment profile.
@@ -730,10 +718,11 @@ fn unresolved_snapshot_reference_conversion_errors() {
 
 #[test]
 fn domain_spec_converts_to_oci_without_snapshot() {
-    let cloud = CloudCreateSandboxRequest::from(SandboxSpec {
+    let cloud = CloudCreateSandboxRequest::try_from(SandboxSpec {
         name: "agent-1".into(),
         ..Default::default()
-    });
+    })
+    .unwrap();
 
     assert!(matches!(cloud, CloudCreateSandboxRequest::Oci { .. }));
     let json = serde_json::to_value(&cloud).unwrap();
@@ -1156,7 +1145,7 @@ fn cloud_global_passthrough_preserves_absent_and_empty_defaults() {
         serde_json::json!({"passthrough_hosts":[]}),
     ] {
         let cloud: CloudSecretsConfig = serde_json::from_value(value.clone()).unwrap();
-        let back: CloudSecretsConfig = SecretsConfig::from(cloud).into();
+        let back = CloudSecretsConfig::try_from(SecretsConfig::from(cloud)).unwrap();
         let wire = serde_json::to_value(back).unwrap();
         assert_eq!(
             wire.get("passthrough_hosts"),

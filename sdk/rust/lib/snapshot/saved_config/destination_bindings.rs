@@ -55,7 +55,7 @@ impl ConfigurationBindingInput {
         };
         match self {
             Self::Text(input) => add(input.text.len()),
-            Self::TextSource(source) => add(source_bytes(source)),
+            Self::TextSource(source) => add(source_bytes(source)?),
             Self::Listener(_) => Ok(()),
             Self::Storage(input) => match input {
                 StorageBindingInput::FilesystemFile(path)
@@ -86,7 +86,7 @@ impl ConfigurationBindingInput {
                 }
                 GatewayBindingInput::Socks5Credentials(credentials) => {
                     add(credentials.username.len())?;
-                    add(source_bytes(&credentials.password))
+                    add(source_bytes(&credentials.password)?)
                 }
             },
         }
@@ -109,11 +109,13 @@ impl fmt::Debug for ConfigurationBindingInput {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-fn source_bytes(source: &SecretSource) -> usize {
+fn source_bytes(source: &SecretSource) -> MicrosandboxResult<usize> {
     match source {
-        SecretSource::Env { var } => var.len(),
-        SecretSource::Store { reference } => reference.len(),
-        SecretSource::File { path } => path.as_os_str().len(),
+        SecretSource::Env { var } => Ok(var.len()),
+        SecretSource::Store { reference } => Ok(reference.len()),
+        SecretSource::File { .. } => Err(MicrosandboxError::InvalidConfig(
+            "SCFG_VALUE: host file secret sources are local-only and cannot be captured".into(),
+        )),
     }
 }
 

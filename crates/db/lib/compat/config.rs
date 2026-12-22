@@ -15,7 +15,9 @@ use crate::compat;
 /// function does not start or commit a transaction. Targets requiring only
 /// representability checks can use a read-only connection.
 pub async fn prepare<C: ConnectionTrait>(db: &C, version: &Version) -> Result<(), DbErr> {
-    if !requires_downgrade(version) {
+    let historical_projection = requires_downgrade(version);
+    let network_feature_gate = requires_network_feature_gate(version);
+    if !historical_projection && !network_feature_gate {
         return Ok(());
     }
     let columns = db
@@ -40,11 +42,20 @@ pub async fn prepare<C: ConnectionTrait>(db: &C, version: &Version) -> Result<()
         for row in rows {
             let id: i64 = row.try_get("", "id")?;
             let raw: String = row.try_get("", "payload")?;
-            let encoded = to_previous_version(&raw, version).map_err(|reason| {
-                DbErr::Custom(format!(
-                    "secret_config_downgrade_unrepresentable: sandbox {id} {column}: {reason}"
-                ))
-            })?;
+            let encoded = if historical_projection {
+                to_previous_version(&raw, version).map_err(|reason| {
+                    DbErr::Custom(format!(
+                        "secret_config_downgrade_unrepresentable: sandbox {id} {column}: {reason}"
+                    ))
+                })?
+            } else {
+                reject_network_features(&raw, false).map_err(|reason| {
+                    DbErr::Custom(format!(
+                        "secret_config_downgrade_unrepresentable: sandbox {id} {column}: {reason}"
+                    ))
+                })?;
+                None
+            };
             if let Some(encoded) = encoded {
                 if !requires_rewrite(version) {
                     return Err(DbErr::Custom(
@@ -73,11 +84,20 @@ pub async fn prepare<C: ConnectionTrait>(db: &C, version: &Version) -> Result<()
         for row in rows {
             let id: i64 = row.try_get("", "id")?;
             let raw: String = row.try_get("", "payload")?;
-            reject_store_secret_sources_in_caller_overrides(&raw).map_err(|reason| {
-                DbErr::Custom(format!(
-                    "secret_config_downgrade_unrepresentable: sandbox {id} caller_config_overrides: {reason}"
-                ))
-            })?;
+            if historical_projection {
+                reject_store_secret_sources_in_caller_overrides(&raw).map_err(|reason| {
+                    DbErr::Custom(format!(
+                        "secret_config_downgrade_unrepresentable: sandbox {id} caller_config_overrides: {reason}"
+                    ))
+                })?;
+            }
+            if network_feature_gate {
+                reject_network_features(&raw, true).map_err(|reason| {
+                    DbErr::Custom(format!(
+                        "secret_config_downgrade_unrepresentable: sandbox {id} caller_config_overrides: {reason}"
+                    ))
+                })?;
+            }
         }
     }
     Ok(())
@@ -104,6 +124,9 @@ pub fn to_previous_version(raw: &str, version: &Version) -> Result<Option<String
     if requires_downgrade(version) {
         reject_store_secret_sources(raw)?;
     }
+    if requires_network_feature_gate(version) {
+        reject_network_features(raw, false)?;
+    }
     match (version.major, version.minor, version.patch) {
         (0, 6, patch) => to_v0_6(raw, patch),
         (0, 7, 0..=2) => compat::v0_7_0::secrets::to_previous_version(raw),
@@ -124,6 +147,75 @@ pub fn requires_downgrade(version: &Version) -> bool {
 /// Whether compatibility preparation for this destination can rewrite saved records.
 pub fn requires_rewrite(version: &Version) -> bool {
     matches!((version.major, version.minor), (0, 6))
+}
+
+fn requires_network_feature_gate(version: &Version) -> bool {
+    (version.major, version.minor, version.patch) < (0, 8, 7)
+}
+
+fn reject_network_features(raw: &str, caller_overrides: bool) -> Result<(), &'static str> {
+    let value: Value = serde_json::from_str(raw).map_err(|_| "invalid configuration JSON")?;
+    let root = if caller_overrides {
+        value.get("caller_config_overrides").unwrap_or(&value)
+    } else {
+        &value
+    };
+    let Some(network) = root.get("network") else {
+        return Ok(());
+    };
+
+    if field_has_content(network.get("intercept")) {
+        return Err("network request interception requires v0.8.7 or later");
+    }
+    if field_has_content(network.get("auto_publish")) {
+        return Err("automatic port publishing requires v0.8.7 or later");
+    }
+    if field_has_content(network.get("proxy_from_env")) {
+        return Err("network proxy_from_env requires v0.8.7 or later");
+    }
+
+    if let Some(secrets) = network.get("secrets") {
+        if field_has_content(secrets.get("header_credentials")) {
+            return Err("origin-scoped header credentials require v0.8.7 or later");
+        }
+        if contains_file_secret_source(secrets) {
+            return Err("file-backed secret sources require v0.8.7 or later");
+        }
+    }
+    if network
+        .get("outbound_proxy")
+        .is_some_and(contains_file_secret_source)
+    {
+        return Err("file-backed secret sources require v0.8.7 or later");
+    }
+
+    Ok(())
+}
+
+fn field_has_content(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(value)) => !value.is_empty(),
+        Some(Value::Array(values)) => !values.is_empty(),
+        Some(Value::Object(map)) if map.len() == 1 && map.contains_key("replace") => {
+            field_has_content(map.get("replace"))
+        }
+        Some(Value::Object(_)) => true,
+        Some(Value::Number(_)) => true,
+    }
+}
+
+fn contains_file_secret_source(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            let is_file_source = map.get("kind").and_then(Value::as_str) == Some("file")
+                && map.get("path").is_some_and(Value::is_string);
+            is_file_source || map.values().any(contains_file_secret_source)
+        }
+        Value::Array(values) => values.iter().any(contains_file_secret_source),
+        _ => false,
+    }
 }
 
 fn reject_isolated_image_cache_dir(raw: &str) -> Result<(), &'static str> {
@@ -428,6 +520,165 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn downgrade_rejects_fork_network_features_before_0_8_7() {
+        let cases = [
+            (
+                serde_json::json!({"network":{"intercept":{"rules":[{
+                    "host":"api.example.com","method":"POST","path_prefix":"/v1"
+                }]}}}),
+                "request interception",
+            ),
+            (
+                serde_json::json!({"network":{"auto_publish":{"poll_interval_ms":2000,"host_bind":"127.0.0.1"}}}),
+                "automatic port publishing",
+            ),
+            (
+                serde_json::json!({"network":{"proxy_from_env":true}}),
+                "proxy_from_env",
+            ),
+            (
+                serde_json::json!({"network":{"secrets":{"header_credentials":[{
+                    "id":"one","reference":"msb-managed/cat/owner/one"
+                }]}}}),
+                "header credentials",
+            ),
+            (
+                serde_json::json!({"network":{"secrets":{"secrets":[{
+                    "env_var":"TOKEN",
+                    "source":{"kind":"file","path":"/host/token"}
+                }]}}}),
+                "file-backed secret sources",
+            ),
+            (
+                serde_json::json!({"network":{"secrets":{"entries":[{
+                    "env_var":"TOKEN",
+                    "source":{"kind":"file","path":"/host/token"}
+                }]}}}),
+                "file-backed secret sources",
+            ),
+        ];
+
+        for target in ["0.6.0", "0.7.13", "0.8.0", "0.8.4", "0.8.5", "0.8.6"] {
+            let version = Version::parse(target).unwrap();
+            for (value, expected) in &cases {
+                let error = to_previous_version(&value.to_string(), &version)
+                    .expect_err("fork-only network feature must block downgrade");
+                assert!(error.contains("v0.8.7"), "{target}: {error}");
+                assert!(error.contains(expected), "{target}: {error}");
+            }
+        }
+        for target in ["0.8.7", "1.6.0"] {
+            let version = Version::parse(target).unwrap();
+            for (value, _) in &cases {
+                assert!(to_previous_version(&value.to_string(), &version).is_ok());
+            }
+        }
+        let empty = serde_json::json!({"network":{
+            "intercept":null,
+            "auto_publish":null,
+            "proxy_from_env":false,
+            "secrets":{
+                "header_credentials":[],
+                "secrets":[{"env_var":"TOKEN","source":{"kind":"env","var":"TOKEN"}}]
+            }
+        }})
+        .to_string();
+        assert!(
+            to_previous_version(&empty, &Version::new(0, 8, 5))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn caller_config_overrides_reject_fork_network_features() {
+        let digest = [0u8; 32];
+        for network in [
+            serde_json::json!({"intercept":{"replace":{"rules":[]}}}),
+            serde_json::json!({"auto_publish":{"replace":{}}}),
+            serde_json::json!({"proxy_from_env":true}),
+            serde_json::json!({"secrets":{"header_credentials":{"replace":[{
+                "id":"one","reference":"msb-managed/cat/owner/one"
+            }]}}}),
+            serde_json::json!({"secrets":{"secrets":{"replace":[{
+                "env_var":"TOKEN",
+                "source":{"kind":"file","path":"/host/token"}
+            }]}}}),
+        ] {
+            let raw = serde_json::json!({
+                "config_digest": digest,
+                "caller_config_overrides": {"network": network}
+            })
+            .to_string();
+            let error = reject_network_features(&raw, true).expect_err("override must be refused");
+            assert!(error.contains("v0.8.7"), "{error}");
+        }
+
+        let benign = serde_json::json!({
+            "config_digest": digest,
+            "caller_config_overrides": {
+                "network": {
+                    "secrets": {"secrets": {"replace": [{
+                        "env_var":"TOKEN",
+                        "source":{"kind":"env","var":"TOKEN"}
+                    }]}}
+                }
+            }
+        })
+        .to_string();
+        assert!(reject_network_features(&benign, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn persisted_file_secret_config_blocks_old_runtime_open_before_rewrite() {
+        use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        db.execute_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "CREATE TABLE sandbox (id INTEGER PRIMARY KEY, config TEXT, active_config TEXT, caller_config_overrides TEXT)".to_string(),
+        ))
+        .await
+        .unwrap();
+        let saved = serde_json::json!({
+            "name": "file-sandbox",
+            "network": {"secrets": {"secrets": [{
+                "env_var": "TOKEN",
+                "source": {"kind": "file", "path": "/host/TOKEN_SENTINEL"}
+            }]}}
+        })
+        .to_string();
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Sqlite,
+            "INSERT INTO sandbox (id, config, active_config, caller_config_overrides) VALUES (1, ?, ?, ?)".to_string(),
+            [saved.clone().into(), saved.clone().into(), saved.clone().into()],
+        ))
+        .await
+        .unwrap();
+
+        let error = prepare(&db, &Version::new(0, 8, 6)).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("file-backed secret sources require v0.8.7 or later"),
+            "{error}"
+        );
+        let stored: String = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Sqlite,
+                "SELECT config FROM sandbox WHERE id = 1".to_string(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "config")
+            .unwrap();
+        assert_eq!(stored, saved);
+
+        prepare(&db, &Version::new(0, 8, 7)).await.unwrap();
     }
 
     #[test]

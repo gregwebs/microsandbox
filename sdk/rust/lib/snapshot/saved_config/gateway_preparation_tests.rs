@@ -336,6 +336,29 @@ fn oversized_or_nul_binding_values_fail_without_echoing_values() {
 }
 
 #[test]
+fn host_file_proxy_password_sources_are_refused_without_echoing_the_path() {
+    let mut input = inputs();
+    input.insert(
+        "auth".into(),
+        GatewayBindingInput::Socks5Credentials(Socks5Credentials {
+            username: "user".into(),
+            password: SecretSource::File {
+                path: "/host/PASSWORD_SENTINEL".into(),
+            },
+        }),
+    );
+    let error = prepare_gateway_configuration(&source(), &NetworkSpecPatch::new(), &input, false)
+        .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("SCFG_VALUE")
+            && message.contains("local-only")
+            && !message.contains("PASSWORD_SENTINEL"),
+        "{message}"
+    );
+}
+
+#[test]
 fn shared_certificate_expansion_is_bounded_per_consumer_not_just_per_binding() {
     let mut saved = source();
     if let Some(SavedValue::Value { value, .. }) = &mut saved.tls {

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use microsandbox_types::{
     HostPermissions, MountOptions, NetworkSpecPatch, SandboxPolicyPatch, SandboxResources,
-    SandboxResourcesPatch, SandboxRuntimeOptionsPatch, SandboxSpec, SandboxSpecPatch,
-    SecurityProfile, StatVirtualization, VolumeMount,
+    SandboxResourcesPatch, SandboxRuntimeOptionsPatch, SandboxSpec, SandboxSpecPatch, SecretSource,
+    SecurityProfile, Socks5Credentials, StatVirtualization, VolumeMount,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -118,6 +118,33 @@ fn restore_dns_override_preserves_saved_firewall_policy() {
     let network = &inputs.spec_inputs().network;
     assert_eq!(serde_json::to_value(&network.policy).unwrap(), deny_all);
     assert!(!network.dns.as_ref().unwrap().rebind_protection);
+}
+
+#[test]
+fn destination_bindings_refuse_host_file_secret_sources() {
+    let file = SecretSource::File {
+        path: "/host/credentials/token".into(),
+    };
+    let text = ConfigurationBindingInput::TextSource(file.clone());
+    let mut total = 0;
+    let error = text.account_bytes(&mut total).unwrap_err().to_string();
+    assert!(
+        error.contains("SCFG_VALUE") && error.contains("local-only"),
+        "{error}"
+    );
+
+    let gateway = ConfigurationBindingInput::Gateway(GatewayBindingInput::Socks5Credentials(
+        Socks5Credentials {
+            username: "user".into(),
+            password: file,
+        },
+    ));
+    let mut total = 0;
+    let error = gateway.account_bytes(&mut total).unwrap_err().to_string();
+    assert!(
+        error.contains("SCFG_VALUE") && error.contains("local-only"),
+        "{error}"
+    );
 }
 
 #[test]

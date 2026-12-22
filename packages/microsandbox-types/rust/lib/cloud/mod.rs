@@ -619,8 +619,10 @@ impl CloudSandboxSpec {
     }
 }
 
-impl From<SandboxSpec> for CloudCreateSandboxRequest {
-    fn from(spec: SandboxSpec) -> Self {
+impl TryFrom<SandboxSpec> for CloudCreateSandboxRequest {
+    type Error = TypesError;
+
+    fn try_from(spec: SandboxSpec) -> TypesResult<Self> {
         let resources = CloudSandboxComputeResources {
             vcpus: spec.resources.cpus,
             memory_mib: spec.resources.memory_mib,
@@ -645,7 +647,7 @@ impl From<SandboxSpec> for CloudCreateSandboxRequest {
             network: CloudNetworkSpec {
                 enabled: spec.network.enabled,
                 policy: spec.network.policy,
-                secrets: spec.network.secrets.map(Into::into),
+                secrets: spec.network.secrets.map(TryInto::try_into).transpose()?,
                 strict: spec.network.strict,
                 max_tcp_connections: spec.network.max_tcp_connections,
                 max_udp_connections: spec.network.max_udp_connections,
@@ -655,7 +657,7 @@ impl From<SandboxSpec> for CloudCreateSandboxRequest {
             lifecycle: spec.lifecycle,
         };
 
-        match spec.image {
+        Ok(match spec.image {
             RootfsSource::Oci(oci) => Self::Oci {
                 sandbox,
                 reference: oci.reference,
@@ -688,7 +690,7 @@ impl From<SandboxSpec> for CloudCreateSandboxRequest {
                 resources,
                 patches,
             },
-        }
+        })
     }
 }
 

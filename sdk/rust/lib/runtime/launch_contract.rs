@@ -202,6 +202,15 @@ impl LaunchContract {
                 AMBIENT_PROXY_FEATURE,
             )));
         }
+        if network.intercept.is_active() {
+            return unsupported("network request interception");
+        }
+        if network.auto_publish.is_some() {
+            return unsupported("automatic port publishing");
+        }
+        if network_has_file_secret_source(network) {
+            return unsupported("file-backed secret sources");
+        }
 
         if matches!(
             network.outbound_proxy,
@@ -708,6 +717,32 @@ impl FileIdentity {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+/// Older launches cannot read host files for secret material. File-backed
+/// credentials are read by the runtime handler at connection time, never by
+/// the host secret store, so a previous launcher would silently lose them.
+#[cfg(feature = "net")]
+fn network_has_file_secret_source(network: &microsandbox_network::config::NetworkConfig) -> bool {
+    use microsandbox_types::SecretSource;
+
+    let credentials_are_file =
+        |source: &Option<SecretSource>| matches!(source, Some(SecretSource::File { .. }));
+    if network
+        .secrets
+        .secrets
+        .iter()
+        .any(|secret| credentials_are_file(&secret.source))
+    {
+        return true;
+    }
+    if network.outbound_proxy.is_none() {
+        return false;
+    }
+    serde_json::to_value(&network.outbound_proxy)
+        .ok()
+        .and_then(|value| value.pointer("/credentials/password/kind").cloned())
+        == Some(Value::String("file".into()))
+}
 
 /// Register the running executable's launch advertisement. A launch check of
 /// a runtime that is this same file (same canonical path and identity as now)
@@ -3230,6 +3265,57 @@ mod tests {
             error.contains("origin-scoped header credentials"),
             "{error}"
         );
+    }
+
+    #[cfg(all(unix, feature = "net"))]
+    #[test]
+    fn previous_contract_refuses_fork_network_features() {
+        use microsandbox_network::config::NetworkBuilder;
+
+        let cases = [
+            (
+                NetworkBuilder::new()
+                    .secret(|s| s.env("TOKEN").file("/host/token").allow("api.example.com"))
+                    .build()
+                    .unwrap(),
+                "file-backed secret sources",
+            ),
+            (
+                NetworkBuilder::new()
+                    .intercept(|i| {
+                        i.hook(vec!["agent-vm".into()])
+                            .rule("api.example.com", "GET", "/v1/")
+                    })
+                    .build()
+                    .unwrap(),
+                "network request interception",
+            ),
+            (
+                NetworkBuilder::new().auto_publish().build().unwrap(),
+                "automatic port publishing",
+            ),
+        ];
+
+        for (network, expected) in cases {
+            let mut config = crate::test_support::fixtures::decode(include_str!(
+                "../db/fixtures/config-0.6.18.json"
+            ))
+            .unwrap();
+            config.set_local_network_config(network).unwrap();
+            let error = LaunchContract {
+                patch: 18,
+                machine: false,
+                header_fields: false,
+            }
+            .validate_launch_intent(&config)
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(
+                error.contains("newer runtime") || error.contains("upgrade"),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]

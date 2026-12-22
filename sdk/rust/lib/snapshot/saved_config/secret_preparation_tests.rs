@@ -237,6 +237,26 @@ fn invalid_or_ambiguous_credential_sources_have_redacted_errors() {
 }
 
 #[test]
+fn host_file_credential_sources_are_refused_without_echoing_the_path() {
+    let saved = source(1);
+    let inputs = BTreeMap::from([(
+        "shared".into(),
+        SecretBindingInput::Source(SecretSource::File {
+            path: "/host/CREDENTIAL_SENTINEL".into(),
+        }),
+    )]);
+    let message = prepare_secret_configuration(Some(&saved), None, &inputs, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("SCFG_VALUE")
+            && message.contains("local-only")
+            && !message.contains("CREDENTIAL_SENTINEL"),
+        "{message}"
+    );
+}
+
+#[test]
 fn repeated_shared_material_is_bounded_after_expansion() {
     let count = MAX_SAVED_CONFIG_BYTES / MAX_SAVED_TEXT_BYTES + 1;
     let saved = source(count);

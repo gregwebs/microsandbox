@@ -760,7 +760,7 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
         let spec = match config.snapshot_reference {
             None => {
                 validate_fresh_cloud_rootfs(&config.spec.image)?;
-                CloudCreateSandboxRequest::from(config.spec)
+                CloudCreateSandboxRequest::try_from(config.spec)?
             }
             Some(reference) => {
                 let CloudCreateSandboxRequest::Oci {
@@ -768,7 +768,7 @@ impl TryFrom<SandboxConfig> for CloudCreateBody {
                     mut resources,
                     pull_policy,
                     ..
-                } = CloudCreateSandboxRequest::from(config.spec)
+                } = CloudCreateSandboxRequest::try_from(config.spec)?
                 else {
                     return Err(MicrosandboxError::unsupported(
                         Operation::SandboxCreate,
@@ -877,12 +877,6 @@ fn resolve_secret_sources(
             CloudSecretSource::Store { .. } => {
                 return Err(MicrosandboxError::Custom(format!(
                     "invalid secret configuration: secret {}: store-backed secret sources are not supported yet",
-                    entry.env_var
-                )));
-            }
-            CloudSecretSource::File { .. } => {
-                return Err(MicrosandboxError::Custom(format!(
-                    "invalid secret configuration: secret {}: host file secret sources are local-only",
                     entry.env_var
                 )));
             }
@@ -2971,6 +2965,26 @@ mod tests {
 
     #[cfg(feature = "net")]
     #[tokio::test]
+    async fn cloud_create_rejects_host_file_secret_source() {
+        let config = cloud_config_with_secret_source(SecretSource::File {
+            path: "/host/credentials/token".into(),
+        })
+        .await;
+
+        let error = cloud_create_body_and_config(config, |_| {
+            panic!("file source must not call the environment resolver")
+        })
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("host file secret sources are local-only")
+        );
+    }
+
+    #[cfg(feature = "net")]
+    #[tokio::test]
     async fn cloud_create_rejects_store_secret_source() {
         let config = cloud_config_with_secret_source(SecretSource::Store {
             reference: "vault-key".into(),
@@ -3098,7 +3112,9 @@ mod tests {
             slug: "brave-otter".into(),
             status: CloudSandboxStatus::Running,
             status_reason: None,
-            spec: Some(serde_json::to_value(CloudCreateSandboxRequest::from(spec)).unwrap()),
+            spec: Some(
+                serde_json::to_value(CloudCreateSandboxRequest::try_from(spec).unwrap()).unwrap(),
+            ),
             ephemeral: true,
             created_at: chrono::Utc::now(),
             started_at: None,
