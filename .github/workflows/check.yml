@@ -1325,7 +1325,7 @@ jobs:
           if ! git diff --exit-code -- package-lock.json >/dev/null; then
             echo "::error::sdk/node-ts/package-lock.json is out of sync with package.json"
             git --no-pager diff -- package-lock.json
-            echo "Regenerate it with: (cd sdk/node-ts && npm install --package-lock-only --ignore-scripts)"
+            echo "Regenerate it with Node 22 / npm 10: (cd sdk/node-ts && npx --yes npm@10.9.4 install --package-lock-only --ignore-scripts)"
             exit 1
           fi
 
