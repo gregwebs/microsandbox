@@ -8,11 +8,12 @@
 //! safely: it caps the size and never lets a failure leak partial file
 //! contents into a log or error message — only the path and a failure kind.
 //!
-//! The operator-owned parent directory is resolved once when the secrets handle
-//! is created ([`resolve_file_secret_path`]), so symlinks above that anchor
-//! (for example macOS `/var`, `/tmp`, or a symlinked `$HOME`) are allowed. The
-//! resolved path is what handlers read on each connection. From that anchor
-//! down, every path component is opened without following a symlink: Unix walks
+//! The operator-owned parent directory is resolved once when the network
+//! configuration is admitted or resolved at launch
+//! ([`crate::config::host_file::resolve_file_secret_path`]), so symlinks above
+//! that anchor (for example macOS `/var`, `/tmp`, or a symlinked `$HOME`) are
+//! allowed. The resolved path is what handlers read on each connection. From
+//! that anchor down, every path component is opened without following a symlink: Unix walks
 //! the path with `openat(..., O_NOFOLLOW)` relative to the previously opened
 //! directory, using search-only descriptors for parent directories where the
 //! platform supports them; Windows opens each component relative to the
@@ -135,28 +136,6 @@ impl FileSecretError {
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
-
-/// Resolve the operator-owned parent of a file-backed secret once at admission.
-///
-/// Canonicalizing the parent resolves symlinks above the anchor, such as macOS
-/// `/var`, `/tmp`, or a symlinked `$HOME`. The final component is left untouched
-/// so [`read_file_secret`] still refuses a symlinked file or a symlink introduced
-/// beneath the resolved parent. If the parent cannot be resolved yet (for
-/// example because it is missing), the original path is retained and the
-/// no-follow reader fails closed at connection time.
-pub(crate) fn resolve_file_secret_path(path: &Path) -> PathBuf {
-    let Some(file_name) = path.file_name() else {
-        return path.to_path_buf();
-    };
-    let Some(parent) = path.parent() else {
-        return path.to_path_buf();
-    };
-
-    match parent.canonicalize() {
-        Ok(parent) => parent.join(file_name),
-        Err(_) => path.to_path_buf(),
-    }
-}
 
 /// Read a file-backed secret's current value.
 ///
@@ -491,6 +470,7 @@ fn open_no_follow_windows(path: &Path) -> Result<File, FileSecretError> {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::host_file::resolve_file_secret_path;
     use std::io::Write;
 
     use super::*;

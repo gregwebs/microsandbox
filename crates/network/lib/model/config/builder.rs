@@ -732,6 +732,11 @@ impl NetworkBuilder {
             }
         }
         self.config.secrets.validate()?;
+        for entry in &mut self.config.secrets.secrets {
+            if let Some(SecretSource::File { path }) = &mut entry.source {
+                *path = super::host_file::resolve_file_secret_path(path);
+            }
+        }
         Ok(self.config)
     }
 }

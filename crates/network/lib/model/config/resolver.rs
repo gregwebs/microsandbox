@@ -124,11 +124,12 @@ impl NetworkConfig {
         }
 
         for secret in &mut self.secrets.secrets {
-            // File-backed secrets are resolved per connection by the network
-            // engine (`SecretsHandler::new_inner`) so a rotated file is picked
-            // up without restarting the sandbox; leave `source`/empty `value`
-            // so only the path persists and the read happens there.
-            if matches!(secret.source, Some(SecretSource::File { .. })) {
+            // File-backed secret contents are read per connection by the
+            // network engine so a rotated file is picked up without restarting
+            // the sandbox. Pin the operator-owned parent once at launch
+            // admission; later reads enforce no-follow beneath that anchor.
+            if let Some(SecretSource::File { path }) = &mut secret.source {
+                *path = super::host_file::resolve_file_secret_path(path);
                 continue;
             }
             if let Some(source) = &secret.source {
@@ -220,7 +221,9 @@ mod tests {
 
     use super::EnvNetworkSecretResolver;
     use crate::config::NetworkConfig;
+    use crate::config::builder::NetworkBuilder;
     use crate::proxy::{OutboundProxyBuilder, OutboundProxyConfig};
+    use microsandbox_types::{SecretEntry, SecretsConfig};
 
     #[test]
     fn network_resolution_reads_authenticated_proxy_credentials() {
@@ -278,5 +281,100 @@ mod tests {
             !rendered.contains("hunter2-http-connect-sentinel"),
             "password appeared in debug output"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builder_admission_pins_symlinked_parent_and_keeps_final_component_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let token = real.join("token");
+        std::fs::write(&token, b"tok-AAA\n").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let config = NetworkBuilder::new()
+            .secret(|s| {
+                s.env("API_KEY")
+                    .source(SecretSource::File {
+                        path: link.join("token"),
+                    })
+                    .allow("api.example.com")
+            })
+            .build()
+            .unwrap();
+        let resolved = match config.secrets.secrets[0].source.as_ref().unwrap() {
+            SecretSource::File { path } => path,
+            other => panic!("expected file source, got {other:?}"),
+        };
+        assert_eq!(resolved, &real.canonicalize().unwrap().join("token"));
+        assert_eq!(std::fs::read_to_string(resolved).unwrap(), "tok-AAA\n");
+
+        let final_link = real.join("token-link");
+        std::os::unix::fs::symlink(&token, &final_link).unwrap();
+        let config = NetworkBuilder::new()
+            .secret(|s| {
+                s.env("API_KEY")
+                    .source(SecretSource::File {
+                        path: final_link.clone(),
+                    })
+                    .allow("api.example.com")
+            })
+            .build()
+            .unwrap();
+        let resolved = match config.secrets.secrets[0].source.as_ref().unwrap() {
+            SecretSource::File { path } => path,
+            other => panic!("expected file source, got {other:?}"),
+        };
+        assert_eq!(resolved, &real.canonicalize().unwrap().join("token-link"));
+        assert!(
+            std::fs::symlink_metadata(resolved)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolution_pins_symlinked_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let config = NetworkConfig {
+            secrets: SecretsConfig {
+                secrets: vec![SecretEntry {
+                    env_var: "API_KEY".into(),
+                    value: zeroize::Zeroizing::new(String::new()),
+                    source: Some(SecretSource::File {
+                        path: link.join("token"),
+                    }),
+                    placeholder: "$MSB_API_KEY".into(),
+                    allowed_hosts: vec![microsandbox_types::HostPattern::Exact(
+                        "api.example.com".into(),
+                    )],
+                    substitution: Default::default(),
+                    passthrough_hosts: Vec::new(),
+                    violation_action: None,
+                    require_tls_identity: true,
+                }],
+                ..SecretsConfig::default()
+            },
+            ..Default::default()
+        };
+
+        let resolved = config.resolve(&EnvNetworkSecretResolver).unwrap();
+        let path = match resolved.config().secrets.secrets[0]
+            .source
+            .as_ref()
+            .unwrap()
+        {
+            SecretSource::File { path } => path,
+            other => panic!("expected file source, got {other:?}"),
+        };
+        assert_eq!(path, &real.canonicalize().unwrap().join("token"));
     }
 }

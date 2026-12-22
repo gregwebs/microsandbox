@@ -1,6 +1,7 @@
 //! Network configuration types and fluent builders.
 
 pub mod builder;
+pub(crate) mod host_file;
 mod ip_families;
 mod resolver;
 mod types;
