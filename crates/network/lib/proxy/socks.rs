@@ -346,6 +346,9 @@ impl Socks5Credentials {
                 })
             }
             SecretSource::Store { .. } => Ok(()),
+            SecretSource::File { .. } => Err(OutboundProxyBuildError::InvalidSocks5Credentials {
+                reason: "file-backed password sources are not supported yet",
+            }),
         }
     }
 }

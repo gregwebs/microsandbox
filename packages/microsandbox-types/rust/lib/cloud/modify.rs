@@ -248,6 +248,16 @@ pub enum CloudModificationRejection {
         field: &'static str,
     },
 
+    /// The source is a host-file reference. A modification request carries a
+    /// resolved value, and a file source must be re-read per connection on the
+    /// runtime host, so projecting one onto this request would silently pin a
+    /// snapshot of the file.
+    #[error("{field}: a host-file source cannot be sent as a cloud modification")]
+    FileSource {
+        /// Offending field.
+        field: &'static str,
+    },
+
     /// The placeholder breaks the rules create applies to it. An empty
     /// placeholder is refused here, so a placeholder cannot be removed.
     #[error("{field}: {reason}")]
@@ -601,6 +611,11 @@ fn project_secret(
         }
         Some(SecretSource::Store { .. }) => {
             return Err(CloudModificationRejection::StoreSource {
+                field: "secrets.source",
+            });
+        }
+        Some(SecretSource::File { .. }) => {
+            return Err(CloudModificationRejection::FileSource {
                 field: "secrets.source",
             });
         }
@@ -1450,6 +1465,23 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_host_file_source() {
+        // A modification carries a resolved value, so a file source cannot ride
+        // along without pinning a snapshot of a rotating file.
+        let spec = SecretModificationPatch {
+            source: Some(SecretSource::File {
+                path: "/run/creds/token".into(),
+            }),
+            ..secret("API_KEY")
+        };
+        assert_eq!(
+            rejection(&patch(spec)),
+            CloudModificationRejection::FileSource {
+                field: "secrets.source"
+            }
+        );
+    }
+
     fn rejects_a_placeholder_create_would_refuse() {
         let too_long = "x".repeat(MAX_SECRET_PLACEHOLDER_BYTES + 1);
         for (placeholder, reason) in [

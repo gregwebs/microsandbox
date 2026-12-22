@@ -112,6 +112,7 @@ impl HttpConnectCredentials {
                     "password store reference must not be empty"
                 }
                 SecretSource::Store { .. } => return Ok(()),
+                SecretSource::File { .. } => "password file source is not supported yet",
             }
         };
         Err(OutboundProxyBuildError::InvalidHttpConnectCredentials { reason })
