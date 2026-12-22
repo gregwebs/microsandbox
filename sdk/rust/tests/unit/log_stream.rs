@@ -16,6 +16,7 @@
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use futures::TryStreamExt;
 use microsandbox::logs;
@@ -715,4 +716,76 @@ async fn log_stream_invalid_cursor_returns_error_upfront() {
         "expected InvalidCursor, got: {:?}",
         result.as_ref().err(),
     );
+}
+
+/// Appends to an existing log file must wake a followed stream through the
+/// filesystem watcher rather than waiting for the fallback poll.
+#[tokio::test]
+async fn log_stream_follow_wakes_on_an_append_to_an_existing_log_file() {
+    const APPENDS: u16 = 8;
+    const WAKE_BOUND: Duration = Duration::from_millis(800);
+
+    let name = "log-stream-follow-wake";
+    let log_dir = make_log_dir(name);
+    let path = log_dir.join("exec.log");
+    write_lines(
+        &path,
+        &[jsonl("2026-05-01T10:00:00.000Z", "stdout", "first", 1)],
+    );
+
+    let stream = logs::log_stream(
+        name,
+        &LogStreamOptions {
+            follow: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("open follow stream");
+    let mut stream = Box::pin(stream);
+    use futures::StreamExt;
+
+    tokio::time::timeout(WAKE_BOUND, stream.next())
+        .await
+        .expect("historical entry within the wake bound")
+        .expect("stream not ended")
+        .expect("not an error");
+
+    for index in 0..APPENDS {
+        let line = jsonl(
+            "2026-05-01T10:00:01.000Z",
+            "stdout",
+            &format!("line {index}"),
+            1,
+        );
+        let writer_path = path.clone();
+        let (wrote_tx, wrote_rx) = tokio::sync::oneshot::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&writer_path)
+                .expect("open log for append");
+            let wrote_at = std::time::Instant::now();
+            use std::io::Write;
+            writeln!(file, "{line}").expect("append record");
+            let _ = wrote_tx.send(wrote_at);
+        });
+
+        let entry = tokio::time::timeout(Duration::from_secs(5), stream.next())
+            .await
+            .unwrap_or_else(|_| panic!("append {index} never surfaced"))
+            .expect("stream not ended")
+            .expect("not an error");
+        let wrote_at = wrote_rx.await.expect("writer reported its append");
+        let latency = wrote_at.elapsed();
+
+        writer.await.expect("writer finished");
+        assert_eq!(entry.source, LogSource::Stdout);
+        assert!(
+            latency < WAKE_BOUND,
+            "append {index} took {latency:?} to surface; the stream waited for its fallback poll \
+             instead of the filesystem watcher"
+        );
+    }
 }
