@@ -1282,13 +1282,13 @@ async fn capabilities(path: &Path) -> MicrosandboxResult<Arc<LaunchCapabilities>
 /// honoured. An absent capability, an unparsable reply, a non-zero exit, and a
 /// timeout are all refusals.
 pub(crate) async fn require_header_credentials(path: &Path) -> MicrosandboxResult<()> {
-    let output = bounded_probe(path, "__launch-protocol").await?;
+    let output = bounded_probe(path, "__launch-protocol")
+        .await
+        .map_err(|_| crate::HeaderCredentialError::RuntimeProbeFailed)?;
     let supported = serde_json::from_slice::<LaunchCapabilities>(&output)
         .is_ok_and(|capabilities| capabilities.header_credentials);
     if !supported {
-        return Err(MicrosandboxError::Runtime(upgrade_required(
-            "origin-scoped header credentials",
-        )));
+        return Err(crate::HeaderCredentialError::RuntimeCapabilityMissing.into());
     }
     Ok(())
 }
@@ -3157,12 +3157,13 @@ mod tests {
             "old-capabilities",
             "printf '%s' '{\"protocols\":[2,1],\"required_restore_backing\":true}'",
         );
-        let error = require_header_credentials(&old)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("upgrade msb"));
-        assert!(error.contains("origin-scoped header credentials"));
+        let error = require_header_credentials(&old).await.unwrap_err();
+        assert!(matches!(
+            error,
+            MicrosandboxError::HeaderCredential(
+                crate::HeaderCredentialError::RuntimeCapabilityMissing
+            )
+        ));
 
         let new = script(
             dir.path(),
@@ -3176,10 +3177,18 @@ mod tests {
             "malformed-capabilities",
             "printf '%s' 'not-json'",
         );
-        assert!(require_header_credentials(&malformed).await.is_err());
+        assert!(matches!(
+            require_header_credentials(&malformed).await.unwrap_err(),
+            MicrosandboxError::HeaderCredential(
+                crate::HeaderCredentialError::RuntimeCapabilityMissing
+            )
+        ));
 
         let failing = script(dir.path(), "failing-capabilities", "exit 3");
-        assert!(require_header_credentials(&failing).await.is_err());
+        assert!(matches!(
+            require_header_credentials(&failing).await.unwrap_err(),
+            MicrosandboxError::HeaderCredential(crate::HeaderCredentialError::RuntimeProbeFailed)
+        ));
     }
 
     #[test]

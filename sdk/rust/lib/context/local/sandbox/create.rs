@@ -148,10 +148,11 @@ impl LocalContext {
         input: impl Into<SandboxBuilder>,
         mode: SpawnMode,
         progress: Option<PullProgressSender>,
+        resolver: Option<Arc<dyn crate::CredentialResolver>>,
     ) -> Pin<Box<impl Future<Output = MicrosandboxResult<Sandbox>>>> {
         // Build the future in a separate stack frame so the temporary used to
         // move it onto the heap is gone before the caller starts polling it.
-        Box::pin(self.create_sandbox_traced(backend, input, mode, progress))
+        Box::pin(self.create_sandbox_traced(backend, input, mode, progress, resolver))
     }
 
     #[tracing::instrument(target = TARGET, level = "trace", name = "sandbox_local_create", skip_all, fields(sandbox_name))]
@@ -161,15 +162,17 @@ impl LocalContext {
         input: impl Into<SandboxBuilder>,
         mode: SpawnMode,
         progress: Option<PullProgressSender>,
+        resolver: Option<Arc<dyn crate::CredentialResolver>>,
     ) -> MicrosandboxResult<Sandbox> {
         // Complete SDK configuration and the initial image lookup before polling
         // the larger restore and launch future on the caller's thread.
-        let prepared =
-            box_create_future(|| self.prepare_create(&backend, input.into(), progress.clone()))
-                .await?;
+        let prepared = box_create_future(|| {
+            self.prepare_create(&backend, input.into(), progress.clone(), resolver.clone())
+        })
+        .await?;
         let mut attempt = None;
         let result = box_create_future(|| {
-            self.create_with_replacement(backend, prepared, mode, progress, &mut attempt)
+            self.create_with_replacement(backend, prepared, mode, progress, resolver, &mut attempt)
         })
         .await;
         let Some(attempt) = attempt else {
@@ -203,6 +206,7 @@ impl LocalContext {
         backend: &Arc<dyn Context>,
         mut builder: SandboxBuilder,
         progress: Option<PullProgressSender>,
+        resolver: Option<Arc<dyn crate::CredentialResolver>>,
     ) -> MicrosandboxResult<Box<PreparedCreate>> {
         let options = builder.prepare(backend.clone()).await?;
         tracing::Span::current().record(
@@ -214,6 +218,32 @@ impl LocalContext {
             options.slug.as_ref().and_then(Option::as_deref),
         );
         validate_sandbox_name(options.spec.name.as_deref().unwrap_or_default())?;
+        // Origin-scoped header credentials are local-only, non-Windows, and
+        // require a per-launch resolver. Refuse before any image pull or
+        // database mutation so a refused launch leaves no state.
+        #[cfg(feature = "net")]
+        if request_has_header_credentials(&options) {
+            #[cfg(windows)]
+            {
+                return Err(MicrosandboxError::HeaderCredential(
+                    crate::HeaderCredentialError::UnsupportedPlatform,
+                ));
+            }
+            #[cfg(not(windows))]
+            {
+                if resolver.is_none() {
+                    return Err(MicrosandboxError::HeaderCredential(
+                        crate::HeaderCredentialError::MissingResolver {
+                            credential_index: 0,
+                        },
+                    ));
+                }
+                let msb_path = self.config().resolve_msb_path()?;
+                crate::runtime::launch_contract::require_header_credentials(&msb_path).await?;
+            }
+        }
+        #[cfg(not(feature = "net"))]
+        let _ = &resolver;
 
         let image = options.resolve_image(&self.inner.config);
         if matches!(&image, RootfsSource::Oci(oci) if !oci.reference.is_empty()) {
@@ -321,6 +351,7 @@ impl LocalContext {
         prepared: Box<PreparedCreate>,
         mode: SpawnMode,
         progress: Option<PullProgressSender>,
+        resolver: Option<Arc<dyn crate::CredentialResolver>>,
         attempt: &mut Option<replacement::Attempt>,
     ) -> MicrosandboxResult<Sandbox> {
         let PreparedCreate {
@@ -1303,6 +1334,7 @@ impl LocalContext {
                 mode,
                 Some(lifecycle_guard),
                 DiskReservations::default(),
+                resolver,
             )
         })
         .await;
@@ -1594,6 +1626,7 @@ impl LocalContext {
         mode: SpawnMode,
         lifecycle_guard: Option<microsandbox_runtime::ipc::SandboxLifecycleGuard>,
         disk_reservations: DiskReservations,
+        resolver: Option<Arc<dyn crate::CredentialResolver>>,
     ) -> MicrosandboxResult<(crate::context::SandboxLocalState, SandboxConfig)> {
         let (handle, agent_sock_path) = timing::measure(
             &config.spec.name,
@@ -1604,6 +1637,7 @@ impl LocalContext {
                 mode,
                 lifecycle_guard,
                 disk_reservations,
+                resolver.as_deref(),
             ),
         )
         .await?;
@@ -3026,6 +3060,20 @@ fn box_create_future<F: Future>(make_future: impl FnOnce() -> F) -> Pin<Box<F>> 
     Box::pin(make_future())
 }
 
+/// Whether a prepared create request authorizes any origin-scoped header credential.
+///
+/// Read from the patch rather than the finished config so the gate sits before image reflection
+/// and pull, which are the first irreversible create steps.
+#[cfg(feature = "net")]
+fn request_has_header_credentials(patch: &crate::sandbox::SandboxConfigPatch) -> bool {
+    patch.spec.network.secrets.as_ref().is_some_and(|secrets| {
+        secrets
+            .header_credentials
+            .as_ref()
+            .is_some_and(|credentials| !credentials.is_empty())
+    })
+}
+
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
@@ -3344,7 +3392,7 @@ mod tests {
                 .image("registry.invalid/review-never-pulled:missing")
                 .pull_policy(crate::sandbox::PullPolicy::Never);
             let error = backend
-                .create_sandbox(backend.clone(), input, SpawnMode::Attached, None)
+                .create_sandbox(backend.clone(), input, SpawnMode::Attached, None, None)
                 .await
                 .err()
                 .unwrap();
@@ -3402,7 +3450,7 @@ mod tests {
                 .image("registry.invalid/review-never-pulled:missing")
                 .pull_policy(crate::sandbox::PullPolicy::Never);
             let error = backend
-                .create_sandbox(backend.clone(), input, SpawnMode::Attached, None)
+                .create_sandbox(backend.clone(), input, SpawnMode::Attached, None, None)
                 .await
                 .err()
                 .unwrap();
@@ -3495,7 +3543,7 @@ mod tests {
             .cpus(8)
             .max_cpus(3);
         let error = backend
-            .create_sandbox(backend.clone(), builder, SpawnMode::Attached, None)
+            .create_sandbox(backend.clone(), builder, SpawnMode::Attached, None, None)
             .await
             .err()
             .expect("missing rootfs must fail without starting a VM");
@@ -3538,7 +3586,7 @@ mod tests {
             .cpus(2)
             .replace();
         let error = backend
-            .create_sandbox(backend.clone(), builder, SpawnMode::Attached, None)
+            .create_sandbox(backend.clone(), builder, SpawnMode::Attached, None, None)
             .await
             .err()
             .expect("invalid managed CPU count must fail");
@@ -3611,7 +3659,7 @@ esac
             .replace();
 
         let error = backend
-            .create_sandbox(backend.clone(), builder, SpawnMode::Attached, None)
+            .create_sandbox(backend.clone(), builder, SpawnMode::Attached, None, None)
             .await
             .err()
             .expect("unsupported nesting must reject before replacement");
@@ -4234,7 +4282,7 @@ esac
         config.snapshot_root_growth_mib = Some(1024);
         config.replace_existing = true;
         let error = match backend
-            .create_sandbox(backend.clone(), config, SpawnMode::Attached, None)
+            .create_sandbox(backend.clone(), config, SpawnMode::Attached, None, None)
             .await
         {
             Ok(_) => panic!("managed disk policy must reject conflicting growth"),
@@ -4309,7 +4357,7 @@ esac
         config.replace_existing = true;
 
         let error = match backend
-            .create_sandbox(backend.clone(), config, SpawnMode::Attached, None)
+            .create_sandbox(backend.clone(), config, SpawnMode::Attached, None, None)
             .await
         {
             Ok(_) => panic!("snapshot descriptor must be validated before replacement"),
@@ -4346,7 +4394,7 @@ esac
         ));
 
         let error = match backend
-            .create_sandbox(backend.clone(), config, SpawnMode::Attached, None)
+            .create_sandbox(backend.clone(), config, SpawnMode::Attached, None, None)
             .await
         {
             Ok(_) => panic!("stored snapshot references must be resolved before ordinary creation"),
@@ -4393,7 +4441,7 @@ esac
         config.snapshot_upper_source = Some(temp.path().join("upper.ext4"));
 
         let error = match backend
-            .create_sandbox(backend.clone(), config, SpawnMode::Attached, None)
+            .create_sandbox(backend.clone(), config, SpawnMode::Attached, None, None)
             .await
         {
             Ok(_) => panic!("patches must be rejected when combined with from_snapshot"),
@@ -4441,7 +4489,7 @@ esac
         ];
 
         let err = match backend
-            .create_sandbox(backend_trait, config, SpawnMode::Attached, None)
+            .create_sandbox(backend_trait, config, SpawnMode::Attached, None, None)
             .await
         {
             Ok(_) => panic!("expected invalid direct-config mounts to be rejected"),
@@ -4469,7 +4517,7 @@ esac
         config.spec.runtime.hostname = Some("y".repeat(MAX_HOSTNAME_BYTES + 1));
 
         let err = match backend
-            .create_sandbox(backend.clone(), config, SpawnMode::Attached, None)
+            .create_sandbox(backend.clone(), config, SpawnMode::Attached, None, None)
             .await
         {
             Ok(_) => panic!("invalid hostname should fail before sandbox creation"),

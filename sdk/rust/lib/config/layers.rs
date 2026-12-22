@@ -186,6 +186,11 @@ impl BackendConfig {
         Ok(self)
     }
 
+    /// Whether this backend already captured the ordinary environment defaults.
+    pub(crate) fn is_environment_captured(&self) -> bool {
+        self.environment_captured
+    }
+
     /// Read the user config (honoring `MSB_CONFIG_PATH`) and system managed config.
     pub(crate) fn load() -> MicrosandboxResult<Self> {
         Self::load_from(&super::config_path(), None)

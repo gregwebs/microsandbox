@@ -92,6 +92,7 @@ pub use sandbox::{
     SandboxModificationPlan, SecretChangeKind, SecretModificationPatch, SecretPatchBuilder,
     SecretPlannedChange, SecretSource,
 };
+pub use sandbox::{CredentialResolveError, CredentialResolver};
 #[cfg(feature = "net")]
 pub use sandbox::{
     DnsConfigPatch, HostPattern, HttpConnectCredentials, InterceptConfigPatch,

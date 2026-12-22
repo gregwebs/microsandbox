@@ -14,6 +14,7 @@ mod branch_batch;
 mod builder;
 mod config_inspection;
 mod context;
+mod credential;
 mod execution;
 mod inspection;
 mod lifetime;
@@ -95,6 +96,8 @@ pub(crate) mod validation;
 mod workdir;
 
 use std::{collections::BTreeMap, process::ExitStatus, sync::Arc};
+
+pub use credential::{CredentialResolveError, CredentialResolver};
 
 #[cfg(feature = "local")]
 use std::path::Path;
@@ -447,7 +450,27 @@ impl Sandbox {
         PullProgressHandle,
         tokio::task::JoinHandle<MicrosandboxResult<Self>>,
     ) {
-        Self::create_with_pull_progress_and_mode(config, SpawnMode::Attached)
+        Self::create_with_pull_progress_and_mode(config, SpawnMode::Attached, None)
+    }
+
+    /// Create a sandbox with a per-launch [`CredentialResolver`] and pull
+    /// progress reporting.
+    ///
+    /// The resolver is called in this process, before `fork`, for every
+    /// origin-scoped header credential the config references. The resolved
+    /// values travel only on the private launch-config fd; they never enter the
+    /// durable config, the database, argv, or a log line. **Local backend
+    /// only** — a credential-bearing config is rejected on a cloud backend
+    /// rather than silently dropped.
+    #[cfg(feature = "local")]
+    pub fn create_with_pull_progress_and_resolver(
+        config: SandboxConfig,
+        resolver: Arc<dyn CredentialResolver>,
+    ) -> (
+        PullProgressHandle,
+        tokio::task::JoinHandle<MicrosandboxResult<Self>>,
+    ) {
+        Self::create_with_pull_progress_and_mode(config, SpawnMode::Attached, Some(resolver))
     }
 
     /// Create a detached sandbox with pull progress reporting.
@@ -461,13 +484,30 @@ impl Sandbox {
         PullProgressHandle,
         tokio::task::JoinHandle<MicrosandboxResult<Self>>,
     ) {
-        Self::create_with_pull_progress_and_mode(config, SpawnMode::Detached)
+        Self::create_with_pull_progress_and_mode(config, SpawnMode::Detached, None)
+    }
+
+    /// Create a detached sandbox with a per-launch [`CredentialResolver`] and
+    /// pull progress reporting.
+    ///
+    /// Like [`Self::create_with_pull_progress_and_resolver`] but spawns the
+    /// sandbox process in detached mode.
+    #[cfg(feature = "local")]
+    pub fn create_detached_with_pull_progress_and_resolver(
+        config: SandboxConfig,
+        resolver: Arc<dyn CredentialResolver>,
+    ) -> (
+        PullProgressHandle,
+        tokio::task::JoinHandle<MicrosandboxResult<Self>>,
+    ) {
+        Self::create_with_pull_progress_and_mode(config, SpawnMode::Detached, Some(resolver))
     }
 
     #[cfg(feature = "local")]
     fn create_with_pull_progress_and_mode(
         mut config: SandboxConfig,
         requested_mode: SpawnMode,
+        resolver: Option<Arc<dyn CredentialResolver>>,
     ) -> (
         PullProgressHandle,
         tokio::task::JoinHandle<MicrosandboxResult<Self>>,
@@ -491,11 +531,18 @@ impl Sandbox {
                         crate::MicrosandboxError::local_only(Operation::SandboxCreate)
                     })?;
                     local
-                        .create_sandbox(backend.clone(), config, mode, Some(sender))
+                        .create_sandbox(backend.clone(), config, mode, Some(sender), resolver)
                         .await
                 }
                 crate::context::ContextKind::Remote => {
                     drop(sender); // close the channel — no per-layer events for cloud.
+                    #[cfg(feature = "net")]
+                    if resolver.is_some() || crate::sandbox::config::has_header_credentials(&config)
+                    {
+                        return Err(crate::MicrosandboxError::HeaderCredential(
+                            crate::HeaderCredentialError::UnsupportedBackend,
+                        ));
+                    }
                     backend
                         .sandbox_ops()
                         .create(backend.clone(), config, true)
@@ -949,6 +996,71 @@ impl Sandbox {
             ));
         };
         touch_agent(&self.name, &local.client).await
+    }
+
+    /// Subscribe to the runtime's published-port event stream.
+    ///
+    /// Yields each [`microsandbox_protocol::network::PortEvent`] emitted by the
+    /// runtime — today the auto-publish task pushes `Added` / `Removed` events
+    /// as guest LISTEN sockets appear and disappear. The receiver gets `None`
+    /// when the relay connection drops (sandbox stopped).
+    ///
+    /// **Local-only**: panics if called on a cloud sandbox (mirrors
+    /// [`client`](Self::client)). The cloud worker owns the in-VM bridge, so
+    /// there is no local [`AgentClient`] to subscribe on.
+    ///
+    /// **One subscriber per [`AgentClient`] instance.** The runtime broadcasts
+    /// on a single reserved correlation ID, so a second call panics rather than
+    /// silently stealing the first subscriber's events; drop the previous
+    /// receiver before subscribing again. For multi-consumer fan-out, wrap the
+    /// returned stream in a `broadcast::channel` at the call site.
+    #[cfg(feature = "net")]
+    pub async fn port_events(
+        &self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<microsandbox_protocol::network::PortEvent> {
+        #[cfg(not(feature = "local"))]
+        {
+            panic!("port_events requires a local sandbox");
+        }
+
+        #[cfg(feature = "local")]
+        {
+            let session = self
+                .connect_running()
+                .await
+                .expect("port_events requires a running local sandbox");
+            let crate::context::SandboxInner::Local(local) = &session.inner else {
+                panic!("port_events is local-only");
+            };
+            let id = microsandbox_protocol::network::PORT_EVENT_BROADCAST_ID;
+            let mut raw = local
+                .client
+                .subscribe(id)
+                .await
+                .expect("only one port-event subscription per AgentClient is supported");
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                while let Some(msg) = raw.recv().await {
+                    if msg.t != MessageType::PortEvent {
+                        continue;
+                    }
+                    match msg.payload::<microsandbox_protocol::network::PortEvent>() {
+                        Ok(event) => {
+                            if tx.send(event).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                ?error,
+                                "port_events: failed to decode PortEvent payload"
+                            );
+                        }
+                    }
+                }
+            });
+            rx
+        }
     }
 
     /// Return an idle filesystem facade. Operations prepare this receiver on demand.

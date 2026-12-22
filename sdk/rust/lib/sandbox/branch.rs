@@ -359,7 +359,7 @@ async fn branch(
 /// Ambient discovery reads the source host's proxy environment, so it carries the
 /// same authorization requirement as an explicit proxy, TLS interception, secret
 /// sources, or host CA trust.
-#[cfg(feature = "local")]
+#[cfg(all(test, feature = "local"))]
 fn uses_host_backed_resources(config: &SandboxConfig) -> bool {
     config.spec.network.outbound_proxy.is_some()
         || config.spec.network.secrets.is_some()

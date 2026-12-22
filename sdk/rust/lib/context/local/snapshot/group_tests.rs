@@ -1536,6 +1536,7 @@ async fn live_snapshot_root_growth_preserves_managed_policy_and_running_destinat
             request(512_u32),
             crate::runtime::SpawnMode::Attached,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1546,7 +1547,7 @@ async fn live_snapshot_root_growth_preserves_managed_policy_and_running_destinat
         if !seeded.status().success {
             return Err(crate::MicrosandboxError::Custom("grown guest contents/capacity failed validation".into()));
         }
-        match backend.create_sandbox(backend.clone(), request(1024_u32), crate::runtime::SpawnMode::Attached, None).await {
+        match backend.create_sandbox(backend.clone(), request(1024_u32), crate::runtime::SpawnMode::Attached, None, None).await {
             Err(error) if error.to_string().contains("1024 MiB conflicts with managed root capacity 512 MiB") => {},
             Err(error) => return Err(error),
             Ok(unexpected) => {

@@ -507,7 +507,7 @@ mod tests {
         std::fs::write(child.join("sentinel"), b"keep my disk").unwrap();
 
         let error = match backend
-            .create_sandbox(backend.clone(), request, SpawnMode::Attached, None)
+            .create_sandbox(backend.clone(), request, SpawnMode::Attached, None, None)
             .await
         {
             Ok(_) => panic!("unsupported archive must not launch"),
@@ -893,7 +893,7 @@ esac
         #[cfg(feature = "net")]
         let builder = builder.network(|network| network.http(|http| http.deny_response(false)));
         let error = match backend
-            .create_sandbox(backend.clone(), builder, SpawnMode::Attached, None)
+            .create_sandbox(backend.clone(), builder, SpawnMode::Attached, None, None)
             .await
         {
             Ok(_) => panic!("the stub runtime must not launch"),

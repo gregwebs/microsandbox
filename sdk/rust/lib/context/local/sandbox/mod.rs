@@ -281,6 +281,12 @@ impl LocalContext {
         // Saved ambient intent must be refused by a build without networking before
         // any lifecycle mutation, and never reinterpreted through today's toggle.
         crate::runtime::launch_contract::validate_build_network_intent(&config)?;
+        #[cfg(feature = "net")]
+        if crate::sandbox::config::has_header_credentials(&config) {
+            return Err(crate::MicrosandboxError::HeaderCredential(
+                crate::HeaderCredentialError::RestartRequiresResolver,
+            ));
+        }
         // Also cover starts after crashes or a stop performed by an older SDK. Lifecycle
         // ownership alone can become available during Linux's deferred disk/KVM teardown.
         // Observe only this sandbox's owned markers; actual shared-disk conflicts still fail
@@ -348,8 +354,15 @@ impl LocalContext {
             let storage = CreationStorage::acquire(self, name)?;
             self.prepare_sandbox_launch(&config, &storage, StoragePreparation::Existing)
                 .await?;
-            self.create_sandbox_inner(config, model.id, mode, lifecycle_guard, disk_reservations)
-                .await
+            self.create_sandbox_inner(
+                config,
+                model.id,
+                mode,
+                lifecycle_guard,
+                disk_reservations,
+                None,
+            )
+            .await
         }
         .await;
 
@@ -1560,7 +1573,7 @@ impl SandboxOps for LocalContext {
         Box::pin(async move {
             // Local backend always boots immediately — `start` only differs
             // for cloud where create-without-start is a distinct state.
-            self.create_sandbox(backend, config, SpawnMode::Attached, None)
+            self.create_sandbox(backend, config, SpawnMode::Attached, None, None)
                 .await
         })
     }
@@ -1571,7 +1584,7 @@ impl SandboxOps for LocalContext {
         config: SandboxConfig,
     ) -> BoxFuture<'a, MicrosandboxResult<Sandbox>> {
         Box::pin(async move {
-            self.create_sandbox(backend, config, SpawnMode::Detached, None)
+            self.create_sandbox(backend, config, SpawnMode::Detached, None, None)
                 .await
         })
     }

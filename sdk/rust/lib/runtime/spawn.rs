@@ -7,6 +7,8 @@
 
 #[cfg(windows)]
 use std::fmt::Write as _;
+#[cfg(any(target_os = "linux", windows))]
+use std::io::{Seek, SeekFrom, Write as IoWrite};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
@@ -19,10 +21,13 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::{OsStr, OsString},
     fs::File,
-    io::{Seek, SeekFrom, Write as IoWrite},
     path::{Path, PathBuf},
     process::Stdio,
 };
+#[cfg(unix)]
+use tokio::io::unix::AsyncFd;
+#[cfg(all(unix, not(target_os = "linux")))]
+use zeroize::Zeroizing;
 
 #[cfg(windows)]
 use rand::Rng;
@@ -140,6 +145,64 @@ struct MetricsReservation {
     slot: u32,
     generation: u64,
     registry: Option<MetricsRegistry>,
+}
+
+/// Owns a metrics reservation until startup handoff installs cleanup in `StartupProcess`.
+///
+/// Cancelling the launch future or returning early must release the slot even if an
+/// explicit error path is skipped. Once `StartupProcess` owns the cleanup, call
+/// [`Self::disarm`] so this guard does not release it a second time.
+struct MetricsReservationGuard {
+    sandbox_name: String,
+    reservation: Option<MetricsReservation>,
+}
+
+impl MetricsReservationGuard {
+    fn new(sandbox_name: &str, reservation: Option<MetricsReservation>) -> Self {
+        Self {
+            sandbox_name: sandbox_name.to_owned(),
+            reservation,
+        }
+    }
+
+    fn reservation(&self) -> Option<&MetricsReservation> {
+        self.reservation.as_ref()
+    }
+
+    fn disarm(&mut self) {
+        self.reservation = None;
+    }
+}
+
+impl Drop for MetricsReservationGuard {
+    fn drop(&mut self) {
+        let Some(reservation) = self.reservation.take() else {
+            return;
+        };
+        let Some(registry) = &reservation.registry else {
+            return;
+        };
+        if let Err(err) = registry.release_reserved(reservation.slot, reservation.generation) {
+            tracing::debug!(error = %err, sandbox = %self.sandbox_name, "release: metrics slot release failed");
+        }
+    }
+}
+
+#[cfg(unix)]
+struct ConfigHandoff {
+    read_fd: OwnedFd,
+    after_spawn: ConfigAfterSpawn,
+}
+
+#[cfg(unix)]
+enum ConfigAfterSpawn {
+    #[cfg(target_os = "linux")]
+    Written,
+    #[cfg(not(target_os = "linux"))]
+    Pipe {
+        write_fd: OwnedFd,
+        bytes: Zeroizing<Vec<u8>>,
+    },
 }
 
 #[cfg(unix)]
@@ -315,6 +378,7 @@ impl LocalContext {
             mode,
             lifecycle_guard,
             DiskReservations::default(),
+            None,
         )
         .await
     }
@@ -329,6 +393,8 @@ impl LocalContext {
         mode: SpawnMode,
         lifecycle_guard: Option<SandboxLifecycleGuard>,
         disk_reservations: DiskReservations,
+        #[cfg(feature = "net")] resolver: Option<&dyn crate::CredentialResolver>,
+        #[cfg(not(feature = "net"))] _resolver: Option<&dyn crate::CredentialResolver>,
     ) -> MicrosandboxResult<(ProcessHandle, PathBuf)> {
         // Refuse intent this build cannot honor before any runtime or directory work.
         crate::runtime::launch_contract::validate_build_network_intent(config)?;
@@ -362,9 +428,13 @@ impl LocalContext {
         // named capability: an unknown additive field would be dropped or rejected
         // rather than honoured. Probing is skipped entirely for ordinary configs.
         #[cfg(feature = "net")]
-        if crate::sandbox::config::has_header_credentials(config) {
+        let resolved_header_credentials = if crate::sandbox::config::has_header_credentials(config)
+        {
             launch_contract::require_header_credentials(&resolved_runtime.msb_path).await?;
-        }
+            crate::sandbox::config::resolve_header_credentials(config, resolver)?
+        } else {
+            Vec::new()
+        };
         // Durable configuration stores only host-side source references. Resolve
         // them into the private runtime configuration before the sandbox process
         // is spawned.
@@ -502,17 +572,19 @@ impl LocalContext {
             disk_reservations,
             &self.config().host_file_policy(),
         )?;
-        let metrics_reservation = if config.effective_metrics_interval().is_some() {
-            reserve_metrics_slot(self, config, sandbox_id)
-        } else {
-            None
-        };
+        let mut metrics_guard = MetricsReservationGuard::new(
+            &config.spec.name,
+            if config.effective_metrics_interval().is_some() {
+                reserve_metrics_slot(self, config, sandbox_id)
+            } else {
+                None
+            },
+        );
         #[cfg(unix)]
         let parent_watchdog = match mode {
             SpawnMode::Attached => match create_parent_watchdog_pipe() {
                 Ok(pipe) => Some(pipe),
                 Err(err) => {
-                    release_metrics_reservation(config, metrics_reservation.as_ref());
                     return Err(err);
                 }
             },
@@ -528,7 +600,6 @@ impl LocalContext {
             SpawnMode::Detached => match create_startup_pipe() {
                 Ok(pipe) => Some(pipe),
                 Err(err) => {
-                    release_metrics_reservation(config, metrics_reservation.as_ref());
                     return Err(err);
                 }
             },
@@ -540,7 +611,6 @@ impl LocalContext {
             SpawnMode::Detached => match create_startup_pipe(&config.spec.name, sandbox_id) {
                 Ok(pipe) => Some(pipe),
                 Err(err) => {
-                    release_metrics_reservation(config, metrics_reservation.as_ref());
                     return Err(err);
                 }
             },
@@ -551,7 +621,6 @@ impl LocalContext {
             SpawnMode::Attached => match WindowsJob::new_kill_on_close() {
                 Ok(job) => Some(job),
                 Err(err) => {
-                    release_metrics_reservation(config, metrics_reservation.as_ref());
                     return Err(crate::MicrosandboxError::Runtime(format!(
                         "failed to create Windows sandbox job: {err}"
                     )));
@@ -567,7 +636,6 @@ impl LocalContext {
             match block_writeback_policy(&global.runtime) {
                 Ok(policy) => policy,
                 Err(err) => {
-                    release_metrics_reservation(config, metrics_reservation.as_ref());
                     return Err(err);
                 }
             };
@@ -584,7 +652,6 @@ impl LocalContext {
         let network_slot = match lease {
             Ok(slot) => slot,
             Err(err) => {
-                release_metrics_reservation(config, metrics_reservation.as_ref());
                 return Err(err);
             }
         };
@@ -608,7 +675,7 @@ impl LocalContext {
             &libkrunfw_path,
             &file_mounts,
             &named_volumes,
-            metrics_reservation.as_ref(),
+            metrics_guard.reservation(),
             parent_watchdog
                 .as_ref()
                 .map(|_| microsandbox_runtime::vm::PARENT_WATCH_FD),
@@ -638,6 +705,10 @@ impl LocalContext {
         } else {
             None
         };
+        #[cfg(feature = "net")]
+        {
+            launch.resolved_header_credentials = resolved_header_credentials;
+        }
         #[cfg(target_os = "linux")]
         let branch_memory_fd = config
             .branch_memory
@@ -650,7 +721,6 @@ impl LocalContext {
             .is_some_and(|r| r.memory_descriptor)
             != branch_memory_fd.is_some()
         {
-            release_metrics_reservation(config, metrics_reservation.as_ref());
             return Err(MicrosandboxError::Runtime(
                 "branch restore is missing its owned memory descriptor".into(),
             ));
@@ -667,21 +737,14 @@ impl LocalContext {
         let launch_value = match launch_contract.encode_for_runtime(&msb_path, &launch).await {
             Ok(launch) => launch,
             Err(error) => {
-                release_metrics_reservation(config, metrics_reservation.as_ref());
                 return Err(error);
             }
         };
         let launch_bytes = serde_json::to_vec(&launch_value)?;
         #[cfg(unix)]
-        let config_file = match write_launch_config_fd(&launch_bytes) {
-            Ok(file) => file,
-            Err(err) => {
-                release_metrics_reservation(config, metrics_reservation.as_ref());
-                return Err(err);
-            }
-        };
+        let config_handoff = ConfigHandoff::create(&launch_bytes)?;
         #[cfg(unix)]
-        let config_raw_fd = config_file.as_raw_fd();
+        let config_raw_fd = config_handoff.read_fd.as_raw_fd();
         #[cfg(unix)]
         {
             visible.push(OsString::from("--config-fd"));
@@ -706,7 +769,6 @@ impl LocalContext {
                 file
             }
             Err(err) => {
-                release_metrics_reservation(config, metrics_reservation.as_ref());
                 return Err(err);
             }
         };
@@ -865,16 +927,16 @@ impl LocalContext {
             ) {
                 Ok(child) => child,
                 Err(err) => {
-                    release_metrics_reservation(config, metrics_reservation.as_ref());
                     return Err(err.into());
                 }
             }
         };
 
+        #[cfg(unix)]
+        let config_after_spawn = config_handoff.after_spawn;
         let _pid = match child.id() {
             Some(pid) => pid,
             None => {
-                release_metrics_reservation(config, metrics_reservation.as_ref());
                 return Err(crate::MicrosandboxError::Runtime(
                     "sandbox process exited immediately".into(),
                 ));
@@ -899,7 +961,7 @@ impl LocalContext {
             parent_watchdog.map(|pipe| pipe.write_fd),
             #[cfg(windows)]
             child_job,
-            metrics_reservation.as_ref().and_then(|reservation| {
+            metrics_guard.reservation().and_then(|reservation| {
                 reservation.registry.as_ref().map(|registry| {
                     MetricsReservationCleanup::new(
                         reservation.shm_name.clone(),
@@ -910,6 +972,7 @@ impl LocalContext {
                 })
             }),
         ));
+        metrics_guard.disarm();
 
         #[cfg(windows)]
         {
@@ -957,15 +1020,17 @@ impl LocalContext {
             }
         }
 
-        let startup_result = match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            read_startup_line(startup_process.child_mut(), startup_pipe),
-        )
+        let startup_result = match tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            #[cfg(unix)]
+            finish_config_after_spawn(config_after_spawn).await?;
+            let (line, reader) =
+                read_startup_line(startup_process.child_mut(), startup_pipe).await?;
+            let info = parse_startup_info(&line, _pid)?;
+            Ok((info, reader))
+        })
         .await
         {
-            Ok(reply) => reply.and_then(|(line, reader)| {
-                parse_startup_info(&line, _pid).map(|info| (info, reader))
-            }),
+            Ok(reply) => reply,
             Err(_) => Err(crate::MicrosandboxError::Runtime(
                 "sandbox startup timeout: no JSON received within 30 seconds".into(),
             )),
@@ -1558,17 +1623,96 @@ fn create_pipe() -> MicrosandboxResult<Pipe> {
     Ok(Pipe { read_fd, write_fd })
 }
 
-/// Write the negotiated launch JSON into an anonymous temp file, rewound
-/// to offset 0. The file is unlinked on creation, so there is no path to clean
-/// up or race on; it is `dup2`'d onto
-/// [`CONFIG_FD`](microsandbox_runtime::vm::CONFIG_FD) for the child to read.
 #[cfg(unix)]
-fn write_launch_config_fd(json: &[u8]) -> MicrosandboxResult<std::fs::File> {
-    let mut file = tempfile::tempfile()?;
-    file.write_all(json)?;
-    file.flush()?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
+impl ConfigHandoff {
+    /// Build a private config source that is written before spawn on Linux and
+    /// drained after spawn on other Unix hosts.
+    fn create(json: &[u8]) -> MicrosandboxResult<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let name = c"msb-launch-config";
+            let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            file.write_all(json)?;
+            file.flush()?;
+            file.seek(SeekFrom::Start(0))?;
+            Ok(Self {
+                read_fd: OwnedFd::from(file),
+                after_spawn: ConfigAfterSpawn::Written,
+            })
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let pipe = create_pipe()?;
+            let flags = unsafe { libc::fcntl(pipe.write_fd.as_raw_fd(), libc::F_GETFL) };
+            if flags < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            if unsafe {
+                libc::fcntl(
+                    pipe.write_fd.as_raw_fd(),
+                    libc::F_SETFL,
+                    flags | libc::O_NONBLOCK,
+                )
+            } < 0
+            {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            Ok(Self {
+                read_fd: pipe.read_fd,
+                after_spawn: ConfigAfterSpawn::Pipe {
+                    write_fd: pipe.write_fd,
+                    bytes: Zeroizing::new(json.to_vec()),
+                },
+            })
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn finish_config_after_spawn(after_spawn: ConfigAfterSpawn) -> MicrosandboxResult<()> {
+    match after_spawn {
+        #[cfg(target_os = "linux")]
+        ConfigAfterSpawn::Written => Ok(()),
+        #[cfg(not(target_os = "linux"))]
+        ConfigAfterSpawn::Pipe { write_fd, bytes } => {
+            // SAFETY: `write_fd` is an owned pipe descriptor that remains open
+            // until the async fd is dropped at the end of this function.
+            let fd = unsafe { AsyncFd::register(write_fd) }.map_err(std::io::Error::from)?;
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let mut guard = fd.writable().await?;
+                match guard.try_io(|inner| {
+                    let remaining = &bytes[offset..];
+                    let written = unsafe {
+                        libc::write(
+                            inner.get_ref().as_raw_fd(),
+                            remaining.as_ptr().cast(),
+                            remaining.len(),
+                        )
+                    };
+                    if written < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if written == 0 {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "config pipe write returned zero bytes",
+                        ));
+                    }
+                    Ok(written as usize)
+                }) {
+                    Ok(result) => offset += result?,
+                    Err(_would_block) => continue,
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Write the negotiated launch JSON to a short-lived named file for Windows.
@@ -1771,18 +1915,6 @@ fn set_cloexec(fd: &OwnedFd, enabled: bool) -> MicrosandboxResult<()> {
     }
 
     Ok(())
-}
-
-fn release_metrics_reservation(config: &SandboxConfig, reservation: Option<&MetricsReservation>) {
-    let Some(reservation) = reservation else {
-        return;
-    };
-    let Some(registry) = &reservation.registry else {
-        return;
-    };
-    if let Err(err) = registry.release_reserved(reservation.slot, reservation.generation) {
-        tracing::debug!(error = %err, sandbox = %config.spec.name, "release: metrics slot release failed");
-    }
 }
 
 /// Check disk attachment identities and open modes without taking locks.

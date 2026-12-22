@@ -319,10 +319,14 @@ impl RemoteContextBuilder {
     pub fn build(self) -> MicrosandboxResult<RemoteContext> {
         // Capture the ordinary environment defaults once for either supplied or loaded sources.
         let config = match self.config {
-            Some(config) => Arc::try_unwrap(config).unwrap_or_else(|arc| (*arc).clone()),
-            None => BackendConfig::load()?,
+            Some(config) if config.is_environment_captured() => config,
+            Some(config) => Arc::new(
+                Arc::try_unwrap(config)
+                    .unwrap_or_else(|arc| (*arc).clone())
+                    .capture_environment_defaults()?,
+            ),
+            None => Arc::new(BackendConfig::load()?.capture_environment_defaults()?),
         };
-        let config = Arc::new(config.capture_environment_defaults()?);
 
         config.require_backend(super::ContextKind::Remote, None)?;
         let url = self.url.unwrap_or_else(Self::environment_url);

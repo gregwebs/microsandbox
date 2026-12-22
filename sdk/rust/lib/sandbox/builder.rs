@@ -2486,7 +2486,7 @@ impl SandboxBuilder {
                     SpawnMode::Attached
                 };
                 return local
-                    .create_sandbox(backend.clone(), self, mode, progress)
+                    .create_sandbox(backend.clone(), self, mode, progress, None)
                     .await;
             }
 
