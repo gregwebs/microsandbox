@@ -365,7 +365,7 @@ fn rejects_semantic_errors_beyond_yaml_materialization() {
         #[cfg(feature = "net")]
         (
             "secrets: {TOKEN: {value: {env: TOKEN, store: team/key}, allow: [example.com]}}",
-            "value must contain exactly one of `store`, `env`, `literal`, or `template`",
+            "value must contain exactly one of `store`, `env`, `literal`, `template`, or `file`",
         ),
         #[cfg(feature = "net")]
         (
