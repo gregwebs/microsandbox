@@ -549,26 +549,25 @@ impl DnsForwarder {
                             RData::AAAA(aaaa) => Some(IpAddr::V6((*aaaa).into())),
                             _ => None,
                         })
-                {
-                    if let Some(layer) = rebind_refusal(
+                    && let Some(layer) = rebind_refusal(
                         &network_policy,
                         self.platform_policy.as_deref(),
                         &self.shared,
                         addr,
-                    ) {
-                        refusal::record(
-                            &self.shared,
-                            Denial {
-                                site: RefusalSite::DnsRebind,
-                                layer,
-                                protocol: transport.policy_protocol(),
-                                dst_ip: Some(addr),
-                                dst_port: None,
-                                name: NameEvidence::DnsQuery(&domain),
-                                revision: network_policy.revision(),
-                            },
-                        );
-                    }
+                    )
+                {
+                    refusal::record(
+                        &self.shared,
+                        Denial {
+                            site: RefusalSite::DnsRebind,
+                            layer,
+                            protocol: transport.policy_protocol(),
+                            dst_ip: Some(addr),
+                            dst_port: None,
+                            name: NameEvidence::DnsQuery(&domain),
+                            revision: network_policy.revision(),
+                        },
+                    );
                 }
                 tracing::debug!(domain = %domain, "DNS response refused by network policy");
                 return build_status_response(&query_msg, ResponseCode::NXDomain);

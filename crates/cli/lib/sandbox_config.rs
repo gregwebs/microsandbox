@@ -2493,6 +2493,7 @@ mod tests {
         }
     }
 
+    #[test]
     fn network_config_proxy_from_env_keeps_explicit_false() {
         let mut network = NetworkSpec::default();
         materialize_network_patch(None, None, None)

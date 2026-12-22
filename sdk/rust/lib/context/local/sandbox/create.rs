@@ -222,7 +222,7 @@ impl LocalContext {
         // require a per-launch resolver. Refuse before any image pull or
         // database mutation so a refused launch leaves no state.
         #[cfg(feature = "net")]
-        if request_has_header_credentials(&options) {
+        if request_has_header_credentials(options) {
             #[cfg(windows)]
             {
                 return Err(MicrosandboxError::HeaderCredential(
