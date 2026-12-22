@@ -29,8 +29,16 @@ impl SavedSecretsConfig {
         let SecretsConfig {
             passthrough_hosts,
             secrets,
+            header_credentials,
             violation_action,
         } = source;
+        if !header_credentials.is_empty() {
+            return invalid(
+                "SCFG_VALUE",
+                "active.network.secrets.header_credentials",
+                "header credentials are local-only and cannot be captured",
+            );
+        }
         count(secrets.len(), "active.network.secrets.entries")?;
         if bindings.len() != secrets.len() {
             return invalid(

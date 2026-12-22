@@ -310,6 +310,7 @@ pub(super) fn network() -> Value {
 fn source_secrets() -> SecretsConfig {
     SecretsConfig {
         passthrough_hosts: Some(vec![]),
+        header_credentials: Vec::new(),
         violation_action: SecretViolationAction::BlockAndLog,
         secrets: vec![SecretEntry {
             env_var: "TOKEN".into(),

@@ -355,6 +355,13 @@ impl LocalContext {
         // the selected executable may have changed since creation. Validate its
         // effective configuration here for both initial launch and later starts.
         launch_contract.validate_launch_intent(config)?;
+        // A credential-bearing config requires the target runtime to advertise the
+        // named capability: an unknown additive field would be dropped or rejected
+        // rather than honoured. Probing is skipped entirely for ordinary configs.
+        #[cfg(feature = "net")]
+        if crate::sandbox::config::has_header_credentials(config) {
+            launch_contract::require_header_credentials(&resolved_runtime.msb_path).await?;
+        }
         // Durable configuration stores only host-side source references. Resolve
         // them into the private runtime configuration before the sandbox process
         // is spawned.

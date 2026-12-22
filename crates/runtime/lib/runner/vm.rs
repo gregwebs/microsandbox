@@ -428,6 +428,12 @@ pub struct VmConfig {
     #[cfg(feature = "net")]
     pub sandbox_slot: u16,
 
+    /// Launch-only resolved header-credential values, threaded into the network
+    /// backend's host integrations. Never persisted.
+    #[cfg(feature = "net")]
+    pub resolved_header_credentials:
+        Vec<microsandbox_network::secrets::credential::ResolvedHeaderCredential>,
+
     /// Construction-only checkpoint restore source for clone/rollback activation.
     pub checkpoint_restore: Option<crate::launch::CheckpointRestoreConfig>,
 }
@@ -2903,10 +2909,13 @@ fn build_vm(
             vm.sandbox_slot,
             vm.deployment_profile,
             &vm.multi_tenant,
-            microsandbox_network::network::HostIntegrations::default()
-                // Explicit `outbound_proxy` (SOCKS) wins over an ambient
-                // `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` host HTTP proxy.
-                .with_ambient_host_proxy(vm.network.config().outbound_proxy.is_some()),
+            microsandbox_network::network::HostIntegrations {
+                resolved_header_credentials: vm.resolved_header_credentials.clone(),
+                ..Default::default()
+            }
+            // Explicit `outbound_proxy` (SOCKS) wins over an ambient
+            // `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` host HTTP proxy.
+            .with_ambient_host_proxy(vm.network.config().outbound_proxy.is_some()),
         )
         .map_err(|err| RuntimeError::Custom(format!("initialize network: {err}")))?;
 
@@ -4811,6 +4820,8 @@ mod tests {
             multi_tenant: Default::default(),
             #[cfg(feature = "net")]
             sandbox_slot: 1,
+            #[cfg(feature = "net")]
+            resolved_header_credentials: Vec::new(),
             checkpoint_restore: None,
         };
         shape_rootfs(&mut vm);

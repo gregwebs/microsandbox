@@ -377,6 +377,8 @@ pub fn run(args: MachineArgs) -> ! {
         multi_tenant: launch.multi_tenant,
         #[cfg(feature = "net")]
         sandbox_slot: launch.sandbox_slot,
+        #[cfg(feature = "net")]
+        resolved_header_credentials: launch.resolved_header_credentials,
         checkpoint_restore: launch.checkpoint_restore,
     };
 

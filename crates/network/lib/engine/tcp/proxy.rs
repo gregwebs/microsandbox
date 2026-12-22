@@ -959,7 +959,7 @@ async fn handle_connect_tunnel(
         None,
         dns_forwarder,
     )
-    .with_expected_sni(expected_sni)
+    .with_connect_authority(expected_sni)
     .with_initial_buf(tls_seed)
     .try_run()
     .await
@@ -2292,6 +2292,7 @@ mod tests {
         };
         let config = SecretsConfig {
             secrets: vec![secret.clone()],
+            header_credentials: Vec::new(),
             passthrough_hosts: None,
             violation_action: SecretViolationAction::Block,
         };
@@ -2315,6 +2316,7 @@ mod tests {
         secret.allowed_hosts = vec![HostPattern::Exact("192.168.1.10".into())];
         let ipv4_config = SecretsConfig {
             secrets: vec![secret],
+            header_credentials: Vec::new(),
             passthrough_hosts: None,
             violation_action: SecretViolationAction::Block,
         };

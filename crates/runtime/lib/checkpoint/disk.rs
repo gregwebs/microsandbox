@@ -2020,6 +2020,8 @@ mod tests {
             multi_tenant: Default::default(),
             #[cfg(feature = "net")]
             sandbox_slot: 1,
+            #[cfg(feature = "net")]
+            resolved_header_credentials: Vec::new(),
             checkpoint_restore: None,
         };
         match layout {
