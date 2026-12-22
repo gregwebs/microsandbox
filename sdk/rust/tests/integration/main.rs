@@ -1,6 +1,8 @@
 //! Consolidated live local microVM integration tests for `microsandbox`.
 
 #[cfg(unix)]
+mod attach_burst;
+#[cfg(unix)]
 mod attach_output;
 mod bulk_limits;
 mod child_reaping;
