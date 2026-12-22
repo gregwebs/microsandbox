@@ -1224,9 +1224,11 @@ mod tests {
             budget.charge(vec![0; 2048]),
             Err(MicrosandboxError::Terminal(message)) if message.contains("backlog exceeded 64 MiB")
         ));
-        assert!(budget.charge(vec![0; 1024]).is_ok());
+        let extra = budget.charge(vec![0; 1024]).unwrap();
         drop(held);
         assert_eq!(budget.bytes.load(Ordering::Acquire), 1024);
+        drop(extra);
+        assert_eq!(budget.bytes.load(Ordering::Acquire), 0);
     }
 
     #[test]
