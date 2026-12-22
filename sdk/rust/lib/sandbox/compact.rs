@@ -314,6 +314,7 @@ mod tests {
             let runtime_dir = local.sandboxes_dir().join("complete/runtime");
             std::fs::create_dir_all(&runtime_dir).unwrap();
             microsandbox_runtime::checkpoint::layout::initialize_new(&runtime_dir).unwrap();
+            assert!(microsandbox_runtime::checkpoint::layout::require_ready(&runtime_dir).is_ok());
             let compaction = DiskCompactionBuilder::new(local.clone(), "complete".into());
 
             let resizing = CreationStorage::acquire(&local, "complete").unwrap();
@@ -325,9 +326,16 @@ mod tests {
             // Finish async transition/lineage directory setup before occupying the only
             // blocking thread. Hold lifecycle ownership so disk work cannot race ahead.
             let run_dir = local.config().run_dir();
-            let lifecycle = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
-                &run_dir, "complete",
-            ).unwrap().unwrap();
+            let lifecycle = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(guard) = microsandbox_runtime::ipc::try_acquire_lifecycle_guard(
+                        &run_dir, "complete",
+                    ).unwrap() {
+                        break guard;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.expect("the first failed compaction must release lifecycle ownership");
             let pending = tokio::spawn(compaction.clone().apply());
             tokio::time::timeout(Duration::from_secs(5), async {
                 while let Some(lineage) = microsandbox_runtime::ipc::try_acquire_snapshot_lineage_guard(
@@ -361,8 +369,11 @@ mod tests {
                 }
             }).await.expect("compaction must reserve storage before queueing disk work");
 
-            // Ready admission completes without yielding, so observed storage ownership
-            // means this task has queued its worker and is awaiting its completion.
+            // Ready admission completes without yielding. Give the pending task a chance to
+            // queue its worker before cancelling the caller, even when the full suite delays
+            // another process-induced scheduling edge.
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert!(!pending.is_finished(), "compaction finished while the blocking pool was occupied");
             pending.abort();
             assert!(pending.await.unwrap_err().is_cancelled());
             assert!(CreationStorage::acquire(&local, "complete").is_err(),
