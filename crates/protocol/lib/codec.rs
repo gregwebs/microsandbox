@@ -583,8 +583,15 @@ mod tests {
     async fn test_codec_roundtrip_with_payload() {
         use crate::exec::ExecExited;
 
-        let msg =
-            Message::with_payload(MessageType::ExecExited, 7, &ExecExited { code: 42, signal: None }).unwrap();
+        let msg = Message::with_payload(
+            MessageType::ExecExited,
+            7,
+            &ExecExited {
+                code: 42,
+                signal: None,
+            },
+        )
+        .unwrap();
 
         let mut buf = Vec::new();
         write_message(&mut buf, &msg).await.unwrap();
@@ -634,8 +641,15 @@ mod tests {
     fn test_sync_encode_decode_roundtrip() {
         use crate::exec::ExecExited;
 
-        let msg =
-            Message::with_payload(MessageType::ExecExited, 5, &ExecExited { code: 0, signal: None }).unwrap();
+        let msg = Message::with_payload(
+            MessageType::ExecExited,
+            5,
+            &ExecExited {
+                code: 0,
+                signal: None,
+            },
+        )
+        .unwrap();
 
         let mut buf = Vec::new();
         encode_to_buf(&msg, &mut buf).unwrap();
@@ -654,8 +668,15 @@ mod tests {
     fn test_borrowed_decode_message_frame_roundtrip() {
         use crate::exec::ExecExited;
 
-        let msg =
-            Message::with_payload(MessageType::ExecExited, 5, &ExecExited { code: 0, signal: None }).unwrap();
+        let msg = Message::with_payload(
+            MessageType::ExecExited,
+            5,
+            &ExecExited {
+                code: 0,
+                signal: None,
+            },
+        )
+        .unwrap();
 
         let mut buf = Vec::new();
         encode_to_buf(&msg, &mut buf).unwrap();
@@ -974,8 +995,15 @@ mod tests {
     fn test_raw_frame_to_message() {
         use crate::exec::ExecExited;
 
-        let msg =
-            Message::with_payload(MessageType::ExecExited, 13, &ExecExited { code: 7, signal: None }).unwrap();
+        let msg = Message::with_payload(
+            MessageType::ExecExited,
+            13,
+            &ExecExited {
+                code: 7,
+                signal: None,
+            },
+        )
+        .unwrap();
 
         let mut buf = Vec::new();
         encode_to_buf(&msg, &mut buf).unwrap();

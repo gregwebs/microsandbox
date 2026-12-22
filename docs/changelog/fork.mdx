@@ -1,0 +1,178 @@
+---
+title: "Changes in this fork"
+sidebarTitle: "This fork"
+description: "Fork-only features: rotating file secrets, header credentials, request interception, opt-in ambient proxy discovery, auto-published listeners, and live network policy replacement."
+icon: "code-fork"
+---
+
+This fork tracks upstream microsandbox and adds the features below. They are not in the dated
+weekly pages, which upstream owns; this page is the fork's own changelog and is the place new
+fork-only entries belong.
+
+## File-backed (rotating) secrets
+
+Secrets can be bound to a host file instead of an environment variable. The network engine
+re-reads the file for every eligible connection, so rotating the credential on disk
+(`echo -n new-token > /run/creds/token`) takes effect on the next connection with no `msb modify`
+call and no sandbox restart. Only the file path is stored in the durable sandbox config; the bytes
+are never persisted, logged, or sent to the guest. A missing, unreadable, symlinked, oversized
+(over 64 KiB), empty, or non-UTF-8 file fails closed: the placeholder is blocked for that
+connection, even under a `Passthrough` violation policy for the host.
+
+```yaml
+TOKEN:
+  value:
+    $msb_file: /run/creds/token
+  allow: ["api.example.com"]
+```
+
+See [Secrets](/sandboxes/secrets#file-backed-rotating-secrets).
+
+## Origin-scoped header credentials
+
+A header credential **sets** one named request header on requests to exactly one HTTPS origin,
+where a placeholder substitutes a value the guest already sent. The durable config carries only a
+non-secret authorization rule plus a reference; an embedding application passes a
+`CredentialResolver` per launch, and the resolved value travels only on the private memory-backed
+launch-config fd — never to the durable config, the database, argv, or a log line.
+
+```yaml
+network:
+  secrets:
+    header_credentials:
+      - id: anthropic
+        reference: anthropic-api-key
+        origin: { host: "api.anthropic.com", port: 443 }
+        header: "x-api-key"
+        format: "%s"
+```
+
+The origin's port must be TLS-intercepted (port `443` by default); a credential on a port that is
+not intercepted is refused at configuration time rather than silently never injected. The
+installed `msb` must advertise the `header_credentials` capability in `msb __launch-protocol`
+before a credential-bearing create, so an older runtime cannot silently ignore the field.
+
+See [Header credentials](/security/secrets#origin-scoped-header-credentials).
+
+## Fail-closed request interception
+
+TLS-intercepted traffic can be checked against a host-run hook before it reaches upstream. A rule
+matches a request by SNI host, HTTP method, and path prefix; the hook decides whether to forward,
+rewrite, or refuse it, and a request on a policed host that matches no rule is refused rather than
+forwarded — never sent upstream with a substituted credential and no policy applied.
+
+```yaml
+network:
+  intercept:
+    hook: ["/usr/local/bin/intercept-hook"]
+    rules:
+      - { host: "api.github.com", method: "GET", path_prefix: "/repos/" }
+```
+
+When interception is active, both the guest-facing certificate and the upstream connector pin
+ALPN to `http/1.1`, so HTTP/2-capable clients and servers downgrade cleanly instead of sending
+framing the interceptor's HTTP/1.1 parser can't read. Note that an `intercept` config with
+`tls.enabled = false` is inert: interception runs inside the TLS-intercepting proxy.
+
+See [Request interception](/sandboxes/intercept).
+
+### TLS without SNI
+
+Interception requires a `ClientHello`, not a server name. A guest that connects to a literal IP
+address (or otherwise sends no SNI) is still accepted, with its identity taken from the destination
+IP: no DNS-origin material exists, so header credentials — which are origin-scoped by host name —
+are never applied on that route, while placeholder substitution may still be applied by a wildcard
+(`HostPattern::Any`) or IP-based secret policy. For the same reason a hostname intercept rule does
+not match an IP route; an exact-IP rule does.
+
+## Opt-in ambient host proxy discovery
+
+A local sandbox can opt into discovering an HTTP `CONNECT` proxy from the host proxy environment
+(`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, and their lowercase spellings) at each network
+start, so a machine behind a corporate proxy reaches the network without pinning an endpoint per
+sandbox. It is **off by default** and does not enable networking on its own.
+
+```bash
+msb run python --proxy-from-env          # or --proxy-from-env=false, proxy_from_env: true, MSB_PROXY_FROM_ENV=1
+```
+
+Only the enablement boolean is stored. The selected endpoint, its URL credentials, and the bypass
+rules stay in host memory and are never serialized into sandbox configuration or the guest
+environment. An explicit upstream [`outbound_proxy`](/networking/outbound-proxy) (HTTP `CONNECT`,
+SOCKS4, or SOCKS5) wins and is used without reading any host proxy variable. `NO_PROXY` bypasses a
+destination; once a proxy is selected, a proxy failure does not retry the origin directly. Non-DNS
+UDP cannot travel over `CONNECT` and is dropped while ambient routing is selected.
+
+See [Proxies](/networking/outbound-proxy#discover-a-proxy-from-the-host-environment) and
+[Ambient host HTTP proxy](/networking/overview#ambient-host-http-proxy).
+
+## Auto-published guest listeners
+
+A sandbox can mirror its guest TCP `LISTEN` sockets onto host listeners, Lima-style.
+
+```yaml
+network:
+  auto_publish: true   # or: { poll_interval_ms: 2000, host_bind: "127.0.0.1" }
+```
+
+Host listeners appear as the guest binds and disappear when it closes them, and the SDK can
+observe the same events through `Sandbox::port_events`.
+
+Auto-publish needs this build's generation-11 guest agent. A restored pre-sync memory snapshot keeps
+the older guest agent it captured, so its listeners are never published; restore it as a
+disk-only sandbox, or recreate it.
+
+See [Auto-published listeners](/networking/overview).
+
+## Interactive attach input filter (Rust SDK)
+
+`AttachOptionsBuilder::stdin_filter` installs a `StdinFilter` that sees each chunk of terminal
+input after the detach-key scan and returns the bytes to forward. It can pass them through,
+rewrite them, or drop them. The filter runs on its own task, one chunk at a time and in input
+order, so the attach loop can keep draining guest output while it waits on the guest (for example,
+writing a file with `fs().write()` before letting a key through). This is the API guarantee of the
+task boundary, **not** a claim that end-to-end liveness has been verified on every backend: local
+combined-port relay behavior is the only traced coupling; dual-port and cloud are unverified, and
+Windows interactive filtering is not yet exercised by an automated test.
+Ordinary failures and timeouts inside `filter` are entirely caller-owned: the trait returns
+`Vec<u8>`, not `Result`, and the SDK applies no timeout. A filter that can fail should bound
+its own work and return the original bytes as its fallback. An unwinding filter panic ends
+the attach session with `Runtime("stdin filter task ended")`; the guest may keep running as
+after detach. With `panic = "abort"`, no policy can intercept the process exit. With no
+filter set, attach behaves exactly as before.
+
+See [`AttachOptionsBuilder::stdin_filter()`](/sdk/rust/execution#attach_options-stdin_filter).
+
+## Live network policy replacement
+
+A running local sandbox's policy can be replaced over the live control endpoint, with no restart
+and no lost work. `Sandbox::update_network_policy` returns the new policy revision; the launch
+policy is revision `1`. Decisions made after the call returns — DNS queries, new flows, and new
+connections — see the new revision, while a TCP connection that was already admitted keeps the
+policy it was admitted under, including its per-request plain-HTTP secret authority checks. A
+`CONNECT` tunnel through such a connection keeps working too: the strict `CONNECT` check only
+applies the opaque-hostname restriction and never re-authorizes the tunnel's target, so a
+replacement does not close a tunnel. UDP
+datagrams and ICMP echoes are evaluated per packet, so a revoke reaches the next datagram and does
+not cut an established UDP session. The `multi-tenant` platform floor is a separate fixed policy
+and cannot be relaxed this way, and the replacement is not persisted: restart, restore, and fork
+start again from the launch policy at revision `1`.
+
+```rust
+use microsandbox::NetworkPolicy;
+
+let policy = NetworkPolicy::builder()
+    .default_deny()
+    .egress(|e| e.tcp().port(443).allow_domains(["api.example.com"]))
+    .egress(|e| e.udp().tcp().port(53).allow_host())
+    .build()?;
+
+let revision = sb.update_network_policy(policy).await?;
+```
+
+The runtime advertises `network_policy_update` in capability discovery, and the SDK refuses
+before sending when it is absent, returning `Unsupported` instead of reporting a fault so a
+launcher can offer a next-launch grant. This is the Rust SDK only: there is no `msb` command and
+no Python, Node, Go, or Ruby method.
+
+See [Replacing a running sandbox's policy](/networking/overview#live-policy-replacement).

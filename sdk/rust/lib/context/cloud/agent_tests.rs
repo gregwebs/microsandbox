@@ -313,7 +313,7 @@ async fn play_guest<S>(
                 let started =
                     Message::with_payload(MessageType::ExecStarted, id, &ExecStarted { pid: 7 });
                 let exited =
-                    Message::with_payload(MessageType::ExecExited, id, &ExecExited { code: 0 });
+                    Message::with_payload(MessageType::ExecExited, id, &ExecExited { code: 0, signal: None });
 
                 match request.cmd.as_str() {
                     "sleep" => vec![started],
@@ -335,7 +335,7 @@ async fn play_guest<S>(
                 vec![Message::with_payload(
                     MessageType::ExecExited,
                     id,
-                    &ExecExited { code: 137 },
+                    &ExecExited { code: 137, signal: None },
                 )]
             }
             MessageType::FsRequest => {

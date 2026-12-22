@@ -1279,7 +1279,7 @@ pub async fn run(
                     SessionOutput::Exited(code) => {
                         let code = state.sessions.get_mut(&id).and_then(|session| session.finish(code));
                         let Some(code) = code else { continue; };
-                        let msg = Message::with_payload(MessageType::ExecExited, id, &ExecExited { code })
+                        let msg = Message::with_payload(MessageType::ExecExited, id, &ExecExited { code, signal: None })
                             .map_err(|e| AgentdError::ExecSession(format!("encode exited: {e}")))?;
                         codec::encode_to_buf(&msg, &mut serial_out_buf)
                             .map_err(|e| AgentdError::ExecSession(format!("encode exited frame: {e}")))?;
@@ -3262,7 +3262,7 @@ async fn handle_message_with_charge(
                 .and_then(ExecSession::take_completed_exit)
             {
                 let reply =
-                    Message::with_payload(MessageType::ExecExited, msg.id, &ExecExited { code })?;
+                    Message::with_payload(MessageType::ExecExited, msg.id, &ExecExited { code, signal: None })?;
                 codec::encode_to_buf(&reply, out_buf)?;
                 state.sessions.remove(&msg.id);
             }

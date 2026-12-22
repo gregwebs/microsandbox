@@ -20,7 +20,10 @@ use super::state::TlsState;
 use crate::engine::dns::forwarder::DnsForwarderHandle;
 use crate::engine::http_deny::classify_http_request;
 use crate::netstack::shared::SharedState;
-use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy};
+#[cfg(test)]
+use crate::policy::NetworkPolicy;
+use crate::policy::handle::NetworkPolicyHandle;
+use crate::policy::{EgressEvaluation, HostnameSource};
 use crate::proxy::ResolvedOutboundProxy;
 use crate::secrets::config::SecretViolationAction;
 use crate::secrets::handler::SecretsHandler;
@@ -48,7 +51,8 @@ pub(crate) struct TlsProxy {
     to_smoltcp: mpsc::Sender<Bytes>,
     shared: Arc<SharedState>,
     tls_state: Arc<TlsState>,
-    network_policy: Arc<NetworkPolicy>,
+    /// Live tenant policy, loaded once at the SNI decision.
+    network_policy: NetworkPolicyHandle,
     strict: bool,
     proxy_connect: Arc<ProxyConnectState>,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
@@ -81,7 +85,7 @@ impl TlsProxy {
         to_smoltcp: mpsc::Sender<Bytes>,
         shared: Arc<SharedState>,
         tls_state: Arc<TlsState>,
-        network_policy: Arc<NetworkPolicy>,
+        network_policy: NetworkPolicyHandle,
         strict: bool,
         proxy_connect: Arc<ProxyConnectState>,
         outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
@@ -167,6 +171,10 @@ impl TlsProxy {
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ClientHello timed out"))?;
         let (sni_name, initial_buf) = sni_name?;
+
+        // The SNI decision is this flow's admission, so it reads the policy that is current now,
+        // not one captured when the task was spawned. Everything below uses this snapshot.
+        let network_policy = network_policy.load();
 
         // Without SNI, authenticate the original destination IP, never a cached
         // DNS name or the host-side address used for gateway forwarding.
@@ -1132,7 +1140,9 @@ mod tests {
                 to_tx,
                 shared,
                 state,
-                Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap()),
+                NetworkPolicyHandle::new(
+                    NetworkPolicy::none().allow_domain("example.com").unwrap(),
+                ),
                 true,
                 Arc::new(ProxyConnectState::new()),
                 None,
@@ -1341,7 +1351,7 @@ mod tests {
             to_tx,
             shared,
             state,
-            Arc::new(policy),
+            NetworkPolicyHandle::new(policy),
             strict,
             Arc::new(ProxyConnectState::new()),
             None,
@@ -1455,7 +1465,7 @@ mod tests {
                     to_tx,
                     shared,
                     state,
-                    Arc::new(policy),
+                    NetworkPolicyHandle::new(policy),
                     strict,
                     Arc::new(ProxyConnectState::new()),
                     None,
@@ -1531,7 +1541,9 @@ mod tests {
                     to_tx,
                     shared,
                     tls,
-                    Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap()),
+                    NetworkPolicyHandle::new(
+                        NetworkPolicy::none().allow_domain("example.com").unwrap(),
+                    ),
                     true,
                     Arc::new(ProxyConnectState::new()),
                     None,
@@ -1883,7 +1895,9 @@ mod tests {
                     to_tx,
                     shared,
                     state,
-                    Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap()),
+                    NetworkPolicyHandle::new(
+                        NetworkPolicy::none().allow_domain("example.com").unwrap(),
+                    ),
                     true,
                     Arc::new(ProxyConnectState::new()),
                     None,
@@ -1970,7 +1984,9 @@ mod tests {
                 to_tx,
                 shared,
                 state,
-                Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap()),
+                NetworkPolicyHandle::new(
+                    NetworkPolicy::none().allow_domain("example.com").unwrap(),
+                ),
                 true,
                 Arc::new(ProxyConnectState::new()),
                 None,
@@ -2038,7 +2054,7 @@ mod tests {
                     to_tx,
                     shared,
                     state,
-                    Arc::new(policy),
+                    NetworkPolicyHandle::new(policy),
                     strict,
                     Arc::new(ProxyConnectState::new()),
                     None,
@@ -2099,7 +2115,9 @@ mod tests {
                 to_tx,
                 shared,
                 state,
-                Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap()),
+                NetworkPolicyHandle::new(
+                    NetworkPolicy::none().allow_domain("example.com").unwrap(),
+                ),
                 true,
                 Arc::new(ProxyConnectState::new()),
                 None,
@@ -2150,7 +2168,9 @@ mod tests {
                 to_tx,
                 shared,
                 state,
-                Arc::new(NetworkPolicy::none().allow_domain("example.com").unwrap()),
+                NetworkPolicyHandle::new(
+                    NetworkPolicy::none().allow_domain("example.com").unwrap(),
+                ),
                 true,
                 Arc::new(ProxyConnectState::new()),
                 None,

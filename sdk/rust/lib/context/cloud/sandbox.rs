@@ -862,6 +862,12 @@ fn resolve_secret_sources(
                     entry.env_var
                 )));
             }
+            CloudSecretSource::File { .. } => {
+                return Err(MicrosandboxError::Custom(format!(
+                    "invalid secret configuration: secret {}: host file secret sources are local-only",
+                    entry.env_var
+                )));
+            }
         }
     }
 
@@ -3377,7 +3383,7 @@ mod tests {
                         let exited = Message::with_payload(
                             MessageType::ExecExited,
                             message.id,
-                            &ExecExited { code: 0 },
+                            &ExecExited { code: 0, signal: None },
                         )
                         .unwrap();
                         if codec::write_message(&mut io, &exited).await.is_err() {

@@ -168,7 +168,7 @@ async fn generation_one_welcome(peer: &mut DuplexStream) {
     let raw = codec::read_raw_frame(peer).await.unwrap();
     let envelope = Envelope::decode(&raw.body).unwrap();
     let hello: ControlHello = envelope.payload().unwrap();
-    assert_eq!((hello.min_generation, hello.max_generation), (1, 2));
+    assert_eq!((hello.min_generation, hello.max_generation), (1, 3));
     let selected = ControlWelcome {
         protocol: CONTROL_PROTOCOL.into(),
         generation: 1,
@@ -1438,4 +1438,99 @@ async fn exec_limit_capture_refuses_old_json_receipts_before_dispatch() {
         peer.await.unwrap();
         connection.close().await;
     }
+}
+
+/// The tenant policy named by the pinned network-policy replacement line.
+fn probe_policy() -> microsandbox_types::NetworkPolicy {
+    microsandbox_types::NetworkPolicy {
+        default_egress: microsandbox_types::Action::Deny,
+        default_ingress: microsandbox_types::Action::Allow,
+        rules: vec![microsandbox_types::Rule {
+            direction: microsandbox_types::Direction::Egress,
+            destination: microsandbox_types::Destination::Domain("probe.example".into()),
+            protocols: vec![microsandbox_types::Protocol::Tcp],
+            ports: vec![microsandbox_types::PortRange {
+                start: 443,
+                end: 443,
+            }],
+            action: microsandbox_types::Action::Allow,
+        }],
+    }
+}
+
+#[test]
+fn network_policy_replace_pins_its_json_line_and_requires_a_revision() {
+    let request = ReplaceNetworkPolicy(NetworkPolicyReplace {
+        policy: probe_policy(),
+        placeholder_passthrough_hosts: None,
+    });
+    assert_eq!(request.min_generation(), 3);
+    assert_eq!(
+        std::str::from_utf8(&request.compatibility_json_bytes().unwrap()).unwrap(),
+        r#"{"op":"network_policy_replace","policy":{"default_egress":"deny","default_ingress":"allow","rules":[{"action":"allow","destination":{"domain":"probe.example"},"direction":"egress","ports":[{"end":443,"start":443}],"protocols":["tcp"]}]}}"#
+    );
+    let with_hosts = ReplaceNetworkPolicy(NetworkPolicyReplace {
+        policy: probe_policy(),
+        placeholder_passthrough_hosts: Some(vec![microsandbox_types::HostPattern::Exact(
+            "api.example".into(),
+        )]),
+    });
+    assert!(
+        std::str::from_utf8(&with_hosts.compatibility_json_bytes().unwrap())
+            .unwrap()
+            .contains(r#""placeholder_passthrough_hosts":[{"exact":"api.example"}]"#)
+    );
+
+    let reply = |line: &str| JsonReply::parse(line.as_bytes().to_vec()).unwrap();
+    assert_eq!(
+        request
+            .decode_compatibility_json(reply(r#"{"ok":true,"network_policy":{"revision":7}}"#))
+            .unwrap(),
+        NetworkPolicyResult { revision: 7 }
+    );
+    // A replacement can never report the launch revision, and success needs a revision.
+    for line in [
+        r#"{"ok":true,"network_policy":{"revision":1}}"#,
+        r#"{"ok":true,"network_policy":{"revision":0}}"#,
+        r#"{"ok":true,"network_policy":{}}"#,
+        r#"{"ok":true}"#,
+    ] {
+        assert!(
+            matches!(
+                request.decode_compatibility_json(reply(line)),
+                Err(ControlClientError::InvalidJsonResponse { .. })
+            ),
+            "{line}"
+        );
+    }
+    assert!(matches!(
+        request.decode_compatibility_json(reply(
+            r#"{"ok":false,"error_code":"invalid_network_policy","error":"refused"}"#
+        )),
+        Err(ControlClientError::LegacyRemote { .. })
+    ));
+}
+
+#[test]
+fn discovery_line_carries_the_network_policy_capability() {
+    for (field, expected) in [
+        ("", false),
+        (r#","network_policy_update":true"#, true),
+        (r#","network_policy_update":false"#, false),
+    ] {
+        let line = format!(
+            r#"{{"ok":true,"capabilities":{{"cpu_resize":true,"memory_resize":true,"secrets_update":true{field}}}}}"#
+        );
+        let capabilities = GetRuntimeCapabilitiesGenerationThree
+            .decode_compatibility_json(JsonReply::parse(line.into_bytes()).unwrap())
+            .unwrap();
+        assert_eq!(capabilities.network_policy_update, expected, "{field}");
+    }
+    let placeholder = GetRuntimeCapabilitiesGenerationThree
+        .decode_compatibility_json(JsonReply::parse(
+            br#"{"ok":true,"capabilities":{"cpu_resize":true,"memory_resize":true,"secrets_update":true,"network_policy_update":true,"placeholder_passthrough_update":true}}"#.to_vec(),
+        ).unwrap())
+        .unwrap();
+    assert!(placeholder.network_policy_update);
+    assert!(placeholder.placeholder_passthrough_update);
 }

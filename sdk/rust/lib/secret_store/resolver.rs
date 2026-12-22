@@ -69,6 +69,7 @@ impl LocalSecretResolver {
                     })?
                     .map_err(|message| NetworkSecretResolveError::ResolutionFailed { message })
             }
+            SecretSource::File { .. } => Err(NetworkSecretResolveError::UnsupportedFileSource),
         }
     }
 }
@@ -88,6 +89,7 @@ impl NetworkSecretResolver for LocalSecretResolver {
                 .store
                 .resolve_reference(reference)
                 .map_err(|message| NetworkSecretResolveError::ResolutionFailed { message }),
+            SecretSource::File { .. } => Err(NetworkSecretResolveError::UnsupportedFileSource),
         }
     }
 }

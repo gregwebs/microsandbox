@@ -68,6 +68,8 @@ mod storage_recovery;
 pub(crate) use patch::{
     windows_mark_delete, windows_open_relative_for_removal, windows_remove_open_entry,
 };
+#[cfg(all(feature = "local", feature = "net"))]
+mod network_policy;
 #[cfg(feature = "local")]
 pub(crate) mod pause;
 #[cfg(all(feature = "local", windows))]
@@ -247,6 +249,8 @@ pub use microsandbox_types::{
     VsockSpec, VsockSpecPatch,
 };
 pub use microsandbox_types::{ExternalMountRestorePolicy, ExternalMountWarning};
+#[cfg(all(feature = "local", feature = "net"))]
+pub use network_policy::NetworkPolicyUpdate;
 pub use restore_builder::RestoreBuilder;
 #[cfg(feature = "net")]
 pub use restore_builder::RestoreNetworkBuilder;

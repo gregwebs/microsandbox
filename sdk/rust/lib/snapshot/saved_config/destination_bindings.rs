@@ -113,6 +113,7 @@ fn source_bytes(source: &SecretSource) -> usize {
     match source {
         SecretSource::Env { var } => var.len(),
         SecretSource::Store { reference } => reference.len(),
+        SecretSource::File { path } => path.as_os_str().len(),
     }
 }
 

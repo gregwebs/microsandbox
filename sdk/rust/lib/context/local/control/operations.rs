@@ -5,6 +5,8 @@ use std::sync::Arc;
 use microsandbox_control_client::{
     CompactDisks, CreateCheckpoint, CreateDiskCheckpoint, GetCpuState, GetMemoryState,
 };
+#[cfg(feature = "net")]
+use microsandbox_control_client::{NetworkPolicyReplace, ReplaceNetworkPolicy};
 
 use crate::context::LocalContext;
 use crate::error::{Operation, UnsupportedReason};
@@ -124,6 +126,45 @@ impl LocalContext {
 }
 
 impl ControlSession {
+    /// Capability-gated tenant policy replacement; returns the runtime's new policy revision.
+    ///
+    /// The only caller is the networked `Sandbox::update_network_policy`.
+    #[cfg(feature = "net")]
+    pub(crate) async fn replace_network_policy(
+        &self,
+        policy: microsandbox_types::NetworkPolicy,
+        placeholder_passthrough_hosts: Option<Vec<microsandbox_types::HostPattern>>,
+    ) -> MicrosandboxResult<u64> {
+        let capabilities = self.capabilities_generation_three();
+        if !capabilities.network_policy_update {
+            return Err(MicrosandboxError::unsupported(
+                Operation::SandboxUpdateNetworkPolicy,
+                UnsupportedReason::NotAvailable(
+                    "this running sandbox cannot replace its network policy: its runtime predates \
+                     live policy replacement or networking is disabled"
+                        .into(),
+                ),
+            ));
+        }
+        if placeholder_passthrough_hosts.is_some() && !capabilities.placeholder_passthrough_update {
+            return Err(MicrosandboxError::unsupported(
+                Operation::SandboxUpdateNetworkPolicy,
+                UnsupportedReason::NotAvailable(
+                    "this running sandbox cannot update placeholder passthrough hosts live".into(),
+                ),
+            ));
+        }
+        // The runtime owns the revision; never infer success from a local acknowledgement.
+        let result = self
+            .request(&ReplaceNetworkPolicy(NetworkPolicyReplace {
+                policy,
+                placeholder_passthrough_hosts,
+            }))
+            .await
+            .map_err(MicrosandboxError::ControlClient)?;
+        Ok(result.revision)
+    }
+
     /// Capability-gated disk maintenance over the existing control endpoint.
     pub(crate) async fn compact_disks(
         &self,

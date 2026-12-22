@@ -202,7 +202,15 @@ fn account_credential(
                 "substitution input has both value and source",
             ));
         }
-        let (SecretSource::Env { var } | SecretSource::Store { reference: var }) = source;
+        let var = match source {
+            SecretSource::Env { var } | SecretSource::Store { reference: var } => var,
+            SecretSource::File { .. } => {
+                return Err(error(
+                    "SCFG_VALUE",
+                    "host file secret sources are local-only and cannot be captured",
+                ));
+            }
+        };
         account(total, var.as_bytes(), true)?;
     }
     Ok(())

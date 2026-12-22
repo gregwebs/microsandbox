@@ -23,6 +23,7 @@ use crate::vm::VmConfig;
 
 #[path = "executor/labels.rs"]
 mod labels;
+use microsandbox_protocol::control::ErrorEffect;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -47,6 +48,12 @@ pub struct RuntimeControlExecutor {
     pub(super) agent_sock: PathBuf,
     #[cfg(feature = "net")]
     secrets: Option<microsandbox_network::secrets::handle::SecretsHandle>,
+    /// Whether the boot configuration had secrets that live rotation can address.
+    #[cfg(feature = "net")]
+    secrets_configured: bool,
+    /// Live tenant policy, absent when this build or boot has no network stack to hold one.
+    #[cfg(feature = "net")]
+    network_policy: Option<microsandbox_network::policy::handle::NetworkPolicyHandle>,
     pub(super) state: Mutex<ExecutorState>,
     pub(super) resize_observer: ResizeObserver,
     retention_db: microsandbox_db::DbWriteConnection,
@@ -90,6 +97,9 @@ impl RuntimeControlExecutor {
         #[cfg(feature = "net")] secrets: Option<
             microsandbox_network::secrets::handle::SecretsHandle,
         >,
+        #[cfg(feature = "net")] network_policy: Option<
+            microsandbox_network::policy::handle::NetworkPolicyHandle,
+        >,
         runtime_dir: &Path,
         vm_config: &VmConfig,
         guest_bootstrap: &GuestBootstrap,
@@ -106,6 +116,10 @@ impl RuntimeControlExecutor {
         retention: crate::retention::RetentionJournal,
         retention_db: microsandbox_db::DbWriteConnection,
     ) -> Result<Self, String> {
+        #[cfg(feature = "net")]
+        let secrets_configured = secrets
+            .as_ref()
+            .is_some_and(|handle| !handle.load().secrets.is_empty());
         let runtime_boot_id = retention.record().owner.runtime_boot_id.clone();
         let jobs = crate::runner::jobs::JobManager::open(
             runtime_boot_id.clone(),
@@ -153,11 +167,15 @@ impl RuntimeControlExecutor {
             agent_sock: agent_sock.to_path_buf(),
             #[cfg(feature = "net")]
             secrets,
+            #[cfg(feature = "net")]
+            secrets_configured,
             resize_observer: ResizeObserver::new(
                 vm_config.memory_mib,
                 vm_config.max_memory_mib,
                 memory_limit,
             ),
+            #[cfg(feature = "net")]
+            network_policy,
             state: Mutex::new(ExecutorState {
                 resize: ResizeTracker::new(runtime_boot_id.clone()),
                 runtime_boot_id,
@@ -582,6 +600,7 @@ impl RuntimeControlExecutor {
                 | ControlRequest::RootDiskGrow { .. }
                 | ControlRequest::CpuTarget { .. }
                 | ControlRequest::SecretsUpdate { .. }
+                | ControlRequest::NetworkPolicyReplace { .. }
                 | ControlRequest::CheckpointCreate { .. }
                 | ControlRequest::DiskCheckpointCreate { .. }
                 | ControlRequest::BranchCreate { .. }
@@ -616,6 +635,9 @@ impl RuntimeControlExecutor {
                 "runtime_busy",
                 "runtime lifecycle does not currently admit mutations",
             );
+        }
+        if let Some(refused) = exhausted_mutation_refusal(mutation, state.revision) {
+            return refused;
         }
 
         if let ControlRequest::MemoryTarget { total_mib } = &request
@@ -1163,6 +1185,8 @@ impl RuntimeControlExecutor {
                     disk_compact_owned: true,
                     root_disk_grow: true,
                     pause_resume: self.vm.clock_sync_supported(),
+                    network_policy_update: self.network_policy_update_supported(),
+                    placeholder_passthrough_update: self.placeholder_passthrough_update_supported(),
                 }),
                 ..Default::default()
             },
@@ -1181,6 +1205,10 @@ impl RuntimeControlExecutor {
             }
             ControlRequest::CpuState => cpu(self.vm.cpu_state()),
             ControlRequest::SecretsUpdate { changes } => self.handle_secrets_update(changes),
+            ControlRequest::NetworkPolicyReplace {
+                policy,
+                placeholder_passthrough_hosts,
+            } => self.handle_network_policy_replace(policy, placeholder_passthrough_hosts),
             ControlRequest::CheckpointCreate { .. }
             | ControlRequest::DiskCheckpointCreate { .. }
             | ControlRequest::BranchCreate { .. }
@@ -1199,12 +1227,66 @@ impl RuntimeControlExecutor {
     fn secrets_update_supported(&self) -> bool {
         #[cfg(feature = "net")]
         {
-            self.secrets.is_some()
+            self.secrets_configured
         }
         #[cfg(not(feature = "net"))]
         {
             false
         }
+    }
+
+    /// Whether a live tenant policy can be replaced. True if and only if this runtime holds one.
+    fn network_policy_update_supported(&self) -> bool {
+        #[cfg(feature = "net")]
+        {
+            self.network_policy.is_some()
+        }
+        #[cfg(not(feature = "net"))]
+        {
+            false
+        }
+    }
+
+    /// Whether live placeholder passthrough hosts can be updated with a policy replacement.
+    fn placeholder_passthrough_update_supported(&self) -> bool {
+        #[cfg(feature = "net")]
+        {
+            self.network_policy.is_some() && self.secrets.is_some()
+        }
+        #[cfg(not(feature = "net"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "net")]
+    fn handle_network_policy_replace(
+        &self,
+        policy: microsandbox_types::NetworkPolicy,
+        placeholder_passthrough_hosts: Option<Vec<microsandbox_types::HostPattern>>,
+    ) -> ControlResponse {
+        super::handler::apply_network_policy_replace(
+            self.network_policy.as_ref(),
+            self.secrets.as_ref(),
+            policy,
+            placeholder_passthrough_hosts,
+        )
+    }
+
+    #[cfg(not(feature = "net"))]
+    fn handle_network_policy_replace(
+        &self,
+        _policy: microsandbox_types::NetworkPolicy,
+        _placeholder_passthrough_hosts: Option<Vec<microsandbox_types::HostPattern>>,
+    ) -> ControlResponse {
+        // The same refusal a `net` runtime with no handle gives: nothing was mutated, so the peer
+        // must not read the effect as unknown.
+        let mut refused = control_error(
+            "network_policy_unavailable",
+            "this runtime was built without network support",
+        );
+        refused.error_effect = Some(ErrorEffect::None);
+        refused
     }
 
     #[cfg(feature = "net")]
@@ -1322,6 +1404,81 @@ fn retained_source_after(
         _ => {}
     }
     Some(source)
+}
+
+/// What one mutation attempt leaves behind: the lifecycle and revision it ends at, and its reply.
+#[cfg(test)]
+struct MutationOutcome {
+    lifecycle: RuntimeLifecycle,
+    revision: u64,
+    response: ControlResponse,
+}
+
+/// Test seam for the mutation gate, revision preflight, dispatch, and bookkeeping tail.
+#[cfg(test)]
+fn admit_mutation<F>(
+    mutation: bool,
+    resident_operation: bool,
+    lifecycle: RuntimeLifecycle,
+    revision: u64,
+    resident_paused: &std::sync::atomic::AtomicBool,
+    dispatch: F,
+) -> MutationOutcome
+where
+    F: FnOnce() -> (RuntimeLifecycle, ControlResponse),
+{
+    if mutation && lifecycle != RuntimeLifecycle::Running && !resident_operation {
+        return MutationOutcome {
+            lifecycle,
+            revision,
+            response: control_error(
+                "runtime_busy",
+                "runtime lifecycle does not currently admit mutations",
+            ),
+        };
+    }
+    if let Some(refused) = exhausted_mutation_refusal(mutation, revision) {
+        return MutationOutcome {
+            lifecycle: RuntimeLifecycle::Retiring,
+            revision,
+            response: refused,
+        };
+    }
+    let (lifecycle, response) = dispatch();
+    resident_paused.store(
+        lifecycle != RuntimeLifecycle::Running,
+        std::sync::atomic::Ordering::Release,
+    );
+    let partial = matches!(
+        response.secret_result,
+        Some(microsandbox_protocol::control::SecretsResult::Failed {
+            applied_count: 1..,
+            ..
+        })
+    );
+    let revision = if mutation && (response.ok || partial) {
+        revision + 1
+    } else {
+        revision
+    };
+    MutationOutcome {
+        lifecycle,
+        revision,
+        response,
+    }
+}
+
+/// Refusal for a mutation whose bookkeeping revision cannot advance.
+fn exhausted_mutation_refusal(mutation: bool, revision: u64) -> Option<ControlResponse> {
+    if !mutation || revision.checked_add(1).is_some() {
+        return None;
+    }
+    let mut refused = control_error(
+        "revision_exhausted",
+        "runtime mutation revision is exhausted",
+    );
+    refused.error_effect = Some(ErrorEffect::None);
+    Some(refused)
 }
 
 fn unsupported_lifecycle_request(
@@ -1525,6 +1682,100 @@ mod tests {
         // Observation remains safe without a kernel clock callback.
         assert!(unsupported_lifecycle_request(&ControlRequest::PauseState, false).is_none());
         assert!(unsupported_lifecycle_request(&ControlRequest::Capabilities, false).is_none());
+    }
+
+    #[test]
+    fn an_exhausted_mutation_revision_is_refused_before_dispatch() {
+        let refused = exhausted_mutation_refusal(true, u64::MAX).expect("the terminal revision");
+        assert!(!refused.ok);
+        assert_eq!(refused.error_code.as_deref(), Some("revision_exhausted"));
+        assert_eq!(
+            refused.error_effect,
+            Some(ErrorEffect::None),
+            "the preflight precedes any change"
+        );
+
+        // The last usable revision still dispatches, and observation never advances the counter.
+        assert!(exhausted_mutation_refusal(true, u64::MAX - 1).is_none());
+        assert!(exhausted_mutation_refusal(false, u64::MAX).is_none());
+    }
+
+    /// A refused preflight never reaches the swap point, so the policy keeps its revision.
+    ///
+    /// The dispatcher is the real one (`apply_network_policy_replace` against a real handle), and
+    /// it reports whether it ran at all: if the preflight were dropped or moved after dispatch,
+    /// the policy would change here and the test would see it.
+    #[cfg(feature = "net")]
+    #[test]
+    fn a_refused_preflight_leaves_the_network_policy_untouched() {
+        use std::cell::Cell;
+        use std::sync::atomic::AtomicBool;
+
+        use microsandbox_network::policy::NetworkPolicy;
+        use microsandbox_network::policy::handle::NetworkPolicyHandle;
+
+        use super::super::handler::apply_network_policy_replace;
+
+        let handle = NetworkPolicyHandle::new(NetworkPolicy::none());
+        let replacement = microsandbox_types::NetworkPolicy {
+            default_egress: microsandbox_types::Action::Deny,
+            default_ingress: microsandbox_types::Action::Allow,
+            rules: Vec::new(),
+        };
+        let dispatched = Cell::new(false);
+
+        let outcome = admit_mutation(
+            true,
+            false,
+            RuntimeLifecycle::Running,
+            u64::MAX,
+            &AtomicBool::new(false),
+            || {
+                dispatched.set(true);
+                (
+                    RuntimeLifecycle::Running,
+                    apply_network_policy_replace(Some(&handle), None, replacement.clone(), None),
+                )
+            },
+        );
+
+        assert!(!dispatched.get(), "the preflight must precede dispatch");
+        assert!(!outcome.response.ok);
+        assert_eq!(
+            outcome.response.error_code.as_deref(),
+            Some("revision_exhausted")
+        );
+        assert_eq!(
+            outcome.response.error_effect,
+            Some(ErrorEffect::None),
+            "the refusal precedes any change"
+        );
+        assert_eq!(outcome.lifecycle, RuntimeLifecycle::Retiring);
+        assert_eq!(outcome.revision, u64::MAX);
+        assert_eq!(handle.revision(), 1, "the policy must be untouched");
+        assert!(handle.load().rules.is_empty());
+
+        // One revision below the terminal value the same dispatcher runs, the swap lands and the
+        // bookkeeping revision advances: the tail is part of the same unit.
+        let outcome = admit_mutation(
+            true,
+            false,
+            RuntimeLifecycle::Running,
+            u64::MAX - 1,
+            &AtomicBool::new(false),
+            || {
+                dispatched.set(true);
+                (
+                    RuntimeLifecycle::Running,
+                    apply_network_policy_replace(Some(&handle), None, replacement, None),
+                )
+            },
+        );
+
+        assert!(dispatched.get());
+        assert!(outcome.response.ok, "{:?}", outcome.response.error_code);
+        assert_eq!(outcome.revision, u64::MAX);
+        assert_eq!(handle.revision(), 2);
     }
 
     #[test]

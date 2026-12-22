@@ -130,6 +130,20 @@ Guest `ping` uses the `icmpv4` or `icmpv6` egress protocol. Both the sandbox pol
 
 The sandbox gateway answers echo locally when policy allows the `host` destination. The default public profile denies gateway echo. An `allow@public:icmpv4` rule applies to public IPv4 destinations. To permit gateway echo, use `allow@host:icmpv4` for IPv4 or `allow@host:icmpv6` for IPv6.
 
+## Live policy replacement
+
+A running local sandbox's policy can be replaced without a restart. A revoke is a forward-looking control, so it is worth being exact about what it covers.
+
+It applies to decisions made after the replacement returns: new connections at their admission point (the SYN, the hostname decision, or the SNI decision) and every new DNS query. UDP datagrams and ICMP echoes are checked per packet, so a revoke reaches the next datagram even inside an established UDP session. A hostname decision that is still pending when its rules disappear is made against the new policy and fails closed.
+
+It does not cut an already-admitted TCP connection. That connection keeps the policy it was admitted under, including its per-request plain-HTTP secret authority checks, so a host revoked mid-connection can still receive an injected secret on it until the connection closes. Only that connection closing, or the sandbox stopping, ends that exposure.
+
+A `CONNECT` tunnel opened through an already-admitted proxy connection is not revoked either. The strict `CONNECT` check only refuses a target the current policy allows by hostname alone, because a tunnel cannot be inspected; it does not authorize the target. The tunnel is authorized by the outer connection, so a tunnel to a revoked host keeps working until that connection closes.
+
+A replacement cannot relax the platform floor of a `multi-tenant` deployment, so traffic the floor refused stays refused. It is also not persisted: restart, restore, and fork begin again from the launch policy. Treat a replacement as a lease the launcher owns and re-sends, not as a change to the sandbox's configuration.
+
+See [Replacing a running sandbox's policy](/networking/overview#live-policy-replacement) for the API and per-reader details.
+
 ## Out of scope
 
 The network stack does not try to defend against:

@@ -286,8 +286,15 @@ pub fn prepare_gateway_configuration(
             },
             (SavedProxyProtocol::Socks5, Some(GatewayBindingInput::Socks5Credentials(auth))) => {
                 budget.bytes(auth.username.as_bytes())?;
-                let (SecretSource::Env { var: source } | SecretSource::Store { reference: source }) =
-                    &auth.password;
+                let source = match &auth.password {
+                    SecretSource::Env { var } | SecretSource::Store { reference: var } => var,
+                    SecretSource::File { .. } => {
+                        return Err(error(
+                            "SCFG_VALUE",
+                            "host file proxy password sources are local-only",
+                        ));
+                    }
+                };
                 budget.bytes(source.as_bytes())?;
                 OutboundProxy::Socks5 {
                     address: address.clone(),

@@ -84,6 +84,8 @@ async fn executor(root: &Path, socket: &Path) -> Arc<RuntimeControlExecutor> {
             vm.control_handle(),
             #[cfg(feature = "net")]
             None,
+            #[cfg(feature = "net")]
+            None,
             &root.join("run"),
             &config,
             &GuestBootstrap::default(),

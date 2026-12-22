@@ -88,6 +88,12 @@ impl ControlSession {
         *self.connection.runtime_capabilities()
     }
 
+    pub(crate) fn capabilities_generation_three(
+        &self,
+    ) -> microsandbox_control_client::RuntimeCapabilitiesGenerationThree {
+        *self.connection.runtime_capabilities_generation_three()
+    }
+
     /// Read-only capability selection; never treat a mutation failure as a fallback signal.
     pub(crate) async fn label_update_owner(&self) -> Result<Option<LabelUpdateOwner>, SharedError> {
         if self.connection.mode() == ControlMode::Json {

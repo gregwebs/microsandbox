@@ -1227,8 +1227,10 @@ async fn guard_is_enforced_on_start_and_restart() {
     let sandbox_dir = create_sandbox_dir(&sandboxes, "guarded");
     let log_dir = sandbox_dir.join("logs");
 
-    let mut global = crate::config::GlobalConfig::default();
-    global.home = Some(base.clone());
+    let global = crate::config::GlobalConfig {
+        home: Some(base.clone()),
+        ..Default::default()
+    };
 
     let rootfs = base.join("rootfs");
     std::fs::create_dir_all(&rootfs).unwrap();

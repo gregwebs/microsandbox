@@ -4,12 +4,13 @@ use microsandbox_protocol::{
     control::{
         BranchCreate, BranchResult, Capabilities, CheckpointCreate, CheckpointResult, ControlError,
         CpuState, CpuTarget, DiskCheckpointCreate, DiskCheckpointState, DiskCompact, Empty,
-        MemoryState, MemoryTarget, Pause, PauseState, RootDiskGrow, RootDiskState,
-        RuntimeCapabilities, SecretChange, SecretsResult,
+        MemoryState, MemoryTarget, NetworkPolicyReplace, NetworkPolicyResult, Pause, PauseState,
+        RootDiskGrow, RootDiskState, RuntimeCapabilities, RuntimeCapabilitiesGenerationThree,
+        SecretChange, SecretsResult,
     },
     wire,
 };
-use microsandbox_protocol_client::{EncodedMessage, Message, Request};
+use microsandbox_protocol_client::{ClientError, EncodedMessage, ErrorKind, Message, Request};
 use microsandbox_utils::size::Mebibytes;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -76,6 +77,13 @@ pub struct GrowRootDisk(pub RootDiskGrow);
 /// Compact selected owned disk chains.
 #[derive(Debug, Clone)]
 pub struct CompactDisks(pub DiskCompact);
+/// Replace the running tenant network policy and receive its new revision.
+#[derive(Debug, Clone)]
+pub struct ReplaceNetworkPolicy(pub NetworkPolicyReplace);
+
+/// Read the generation-three capability record, including policy update flags.
+#[derive(Debug, Clone)]
+pub struct GetRuntimeCapabilitiesGenerationThree;
 
 /// Capability-probed managed-job extension. No legacy mutation fallback exists.
 #[derive(Debug, Clone)]
@@ -358,6 +366,26 @@ v2_request!(
     "control.disk.compact.result"
 );
 
+impl Request<ControlProtocol> for ReplaceNetworkPolicy {
+    type Response = NetworkPolicyResult;
+    type Error = ControlClientError;
+
+    fn message(&self) -> ControlClientResult<EncodedMessage> {
+        prepared("control.network-policy.replace", &self.0)
+    }
+
+    fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
+        // A replacement can never report the launch revision.
+        checked_with(response, 3, "control.network-policy.result", |bytes| {
+            let result = wire::decode_record::<NetworkPolicyResult>(bytes)?;
+            if result.revision < 2 {
+                return Err(wire::WireError::InvalidRecord);
+            }
+            Ok(result)
+        })
+    }
+}
+
 impl Request<ControlProtocol> for ResumeRuntime {
     type Response = PauseState;
     type Error = ControlClientError;
@@ -529,6 +557,54 @@ compatible_v2!(
     |reply| decode_json_field(reply, "compaction")
 );
 
+impl CompatibleControlRequest for ReplaceNetworkPolicy {
+    fn min_generation(&self) -> u8 {
+        3
+    }
+    fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
+        let mut value = serde_json::json!({
+            "op": "network_policy_replace", "policy": self.0.policy,
+        });
+        if let Some(hosts) = &self.0.placeholder_passthrough_hosts {
+            value["placeholder_passthrough_hosts"] = serde_json::json!(hosts);
+        }
+        Ok(Zeroizing::new(
+            serde_json::to_vec(&value).map_err(|_| ClientError::new(ErrorKind::Encode))?,
+        ))
+    }
+    fn decode_compatibility_json(&self, reply: JsonReply) -> ControlClientResult<Self::Response> {
+        decode_network_policy_json(reply)
+    }
+}
+
+impl Request<ControlProtocol> for GetRuntimeCapabilitiesGenerationThree {
+    type Response = RuntimeCapabilitiesGenerationThree;
+    type Error = ControlClientError;
+
+    fn message(&self) -> ControlClientResult<EncodedMessage> {
+        prepared("control.capabilities", &Empty {})
+    }
+
+    fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
+        checked(response, 3, "control.capabilities.result")
+    }
+}
+
+impl CompatibleControlRequest for GetRuntimeCapabilitiesGenerationThree {
+    fn min_generation(&self) -> u8 {
+        3
+    }
+    fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
+        json_operation("capabilities")
+    }
+    fn decode_compatibility_json(&self, reply: JsonReply) -> ControlClientResult<Self::Response> {
+        reply.checked(|value| {
+            let capabilities = value.get("capabilities")?;
+            crate::json_reply::capabilities_generation_three(capabilities)
+        })
+    }
+}
+
 impl CompatibleControlRequest for ResumeRuntime {
     fn min_generation(&self) -> u8 {
         2
@@ -620,6 +696,16 @@ fn decode_json_field<T: DeserializeOwned>(reply: JsonReply, field: &str) -> Cont
         .and_then(|value| value.get(field).cloned())
         .and_then(|value| serde_json::from_value(value).ok());
     reply.checked(|_| decoded)
+}
+
+fn decode_network_policy_json(reply: JsonReply) -> ControlClientResult<NetworkPolicyResult> {
+    let revision = serde_json::from_slice::<serde_json::Value>(reply.raw())
+        .ok()
+        .and_then(|value| value.get("network_policy").cloned())
+        .and_then(|value| serde_json::from_value::<NetworkPolicyResult>(value).ok())
+        // A replacement can never report the launch revision.
+        .filter(|result| result.revision >= 2);
+    reply.checked(|_| revision)
 }
 
 fn decode_branch_json(reply: JsonReply) -> ControlClientResult<BranchResult> {

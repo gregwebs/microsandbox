@@ -54,6 +54,7 @@ struct Inner {
     closed: CancellationToken,
     capabilities: crate::Capabilities,
     runtime_capabilities: crate::RuntimeCapabilities,
+    runtime_capabilities_generation_three: crate::RuntimeCapabilitiesGenerationThree,
 }
 
 enum Selected {
@@ -126,7 +127,8 @@ impl ControlConnection {
                 options.clone(),
                 Some(ControlMode::Json),
             );
-            let (mode, runtime_capabilities) = json.discover(until).await?;
+            let (mode, runtime_capabilities_generation_three) = json.discover(until).await?;
+            let runtime_capabilities = runtime_capabilities_generation_three.base;
             let capabilities = runtime_capabilities.generation_one();
             let selected = match mode {
                 ControlMode::Json => Selected::Json(json),
@@ -150,6 +152,7 @@ impl ControlConnection {
                     closed: CancellationToken::new(),
                     capabilities,
                     runtime_capabilities,
+                    runtime_capabilities_generation_three,
                 }),
             })
         })
@@ -176,6 +179,13 @@ impl ControlConnection {
     /// Complete capability snapshot discovered through the compatibility endpoint.
     pub fn runtime_capabilities(&self) -> &crate::RuntimeCapabilities {
         &self.inner.runtime_capabilities
+    }
+
+    /// Generation-three capability snapshot discovered through the compatibility endpoint.
+    pub fn runtime_capabilities_generation_three(
+        &self,
+    ) -> &crate::RuntimeCapabilitiesGenerationThree {
+        &self.inner.runtime_capabilities_generation_three
     }
 
     /// Inspect shared closure without dialing or rediscovery.

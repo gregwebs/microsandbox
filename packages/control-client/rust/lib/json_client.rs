@@ -221,6 +221,7 @@ impl JsonControlClient {
                 .map_err(crate::connection::not_sent);
             let mode = match mode {
                 Ok((mode, capabilities)) => {
+                    let capabilities = capabilities.base;
                     if configuration_capture
                         && (!capabilities.configuration_capture
                             || (configuration_storage && !capabilities.configuration_storage)
@@ -251,7 +252,7 @@ impl JsonControlClient {
     pub(crate) async fn discover(
         &self,
         until: Instant,
-    ) -> ControlClientResult<(ControlMode, crate::RuntimeCapabilities)> {
+    ) -> ControlClientResult<(ControlMode, crate::RuntimeCapabilitiesGenerationThree)> {
         let request = Zeroizing::new(
             serde_json::to_vec(&ControlRequest::Capabilities)
                 .map_err(|_| ClientError::new(ErrorKind::Encode))?,
@@ -260,7 +261,7 @@ impl JsonControlClient {
             .exchange_bytes(request, until, until, Some(MAX_DISCOVERY_RESPONSE_SIZE))
             .await?;
         let mode = reply.discovery_mode()?;
-        let capabilities = crate::json_reply::capabilities(
+        let capabilities = crate::json_reply::capabilities_generation_three(
             reply
                 .value()
                 .get("capabilities")

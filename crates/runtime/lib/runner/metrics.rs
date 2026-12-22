@@ -578,6 +578,7 @@ mod tests {
         stop: Arc<AtomicBool>,
         injector: Option<std::thread::JoinHandle<()>>,
         shm_name: String,
+        memory_limit: ConfirmedMemoryLimit,
     }
 
     impl SamplerFixture {
@@ -1266,11 +1267,15 @@ mod tests {
         const FIRST_WINDOW_ROWS: usize = 3;
 
         let shm_name = unique_shm_name("slow-cpu");
+        // Constructs the control handle without booting a VM: `build()` only
+        // assembles resources, so `execution_state()` stays `None` (unpaused).
+        let vm = msb_krun::VmBuilder::new().build().unwrap();
         let mut fixture = SamplerFixture {
             sampler: None,
             stop: Arc::new(AtomicBool::new(false)),
             injector: None,
             shm_name: shm_name.clone(),
+            memory_limit: ConfirmedMemoryLimit::boot(1024 * 1024 * 1024, vm.metrics_handle()),
         };
 
         let registry = MetricsRegistry::open_or_create(&shm_name, 1).unwrap();
@@ -1290,10 +1295,6 @@ mod tests {
                 started_at: chrono::Utc::now(),
             })
             .unwrap();
-        // Constructs the control handle without booting a VM: `build()` only
-        // assembles resources, so `execution_state()` stays `None` (unpaused).
-        let vm = msb_krun::VmBuilder::new().build().unwrap();
-
         let metrics_writer = MetricsWriter::default();
         metrics_writer.add_vcpu_time_ns(0);
         let residency_calls = Arc::new(AtomicU64::new(0));
@@ -1335,6 +1336,7 @@ mod tests {
             vm_control: vm.control_handle(),
             network_metrics: None,
             upper_host_path: None,
+            memory_limit: fixture.memory_limit.clone(),
         })));
 
         // The initial publication deliberately carries no computed rate.

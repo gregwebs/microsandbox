@@ -638,8 +638,14 @@ mod tests {
             (MessageType::TcpFailed, "core.tcp.failed"),
             (MessageType::PortEvent, "core.port.event"),
             (MessageType::LoopbackForward, "core.loopback.forward"),
-            (MessageType::LoopbackForwardCancel, "core.loopback.forward.cancel"),
-            (MessageType::LoopbackForwardResp, "core.loopback.forward.resp"),
+            (
+                MessageType::LoopbackForwardCancel,
+                "core.loopback.forward.cancel",
+            ),
+            (
+                MessageType::LoopbackForwardResp,
+                "core.loopback.forward.resp",
+            ),
             (MessageType::FsMaintenance, "core.fs.maintenance"),
         ];
 
@@ -958,7 +964,11 @@ mod tests {
             MessageType::LoopbackForwardResp,
             MessageType::FsMaintenance,
         ] {
-            assert_eq!(mt.min_protocol_version(), 14, "{mt:?} should require gen 14");
+            assert_eq!(
+                mt.min_protocol_version(),
+                14,
+                "{mt:?} should require gen 14"
+            );
         }
 
         // Every current type must be sendable to a current peer.

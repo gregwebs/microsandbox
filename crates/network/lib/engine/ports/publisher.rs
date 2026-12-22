@@ -27,7 +27,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use crate::config::{ConnectionLimit, PortProtocol, PublishedPort, TcpAcceptQueueSize};
 use crate::netstack::shared::SharedState;
-use crate::policy::{NetworkPolicy, Protocol};
+use crate::policy::Protocol;
+use crate::policy::handle::NetworkPolicyHandle;
 use crate::tcp::deferred_close::DeferredClose;
 use crate::tcp::socket::new_guest_socket;
 use crate::udp::relay::{construct_udp_response, extract_udp_payload};
@@ -406,7 +407,7 @@ impl PortPublisher {
         guest_ipv6: Option<Ipv6Addr>,
         gateway_mac: [u8; 6],
         guest_mac: [u8; 6],
-        policy: Arc<NetworkPolicy>,
+        policy: NetworkPolicyHandle,
         shared: Arc<SharedState>,
         tokio_handle: &tokio::runtime::Handle,
     ) -> Self {
@@ -805,7 +806,7 @@ impl PortPublisher {
         ephemeral_port: Arc<AtomicU16>,
         gateway_mac: [u8; 6],
         guest_mac: [u8; 6],
-        policy: Arc<NetworkPolicy>,
+        policy: NetworkPolicyHandle,
         shared: Arc<SharedState>,
         tokio_handle: &tokio::runtime::Handle,
     ) {
@@ -989,7 +990,7 @@ async fn tcp_listener_task(
     guest_port: u16,
     inbound_limit: ConnectionLimit,
     inbound_tx: InboundSender,
-    policy: Arc<NetworkPolicy>,
+    policy: NetworkPolicyHandle,
     shared: Arc<SharedState>,
 ) -> std::io::Result<()> {
     log_published_port_listener("TCP", bind_addr, guest_port);
@@ -1001,7 +1002,9 @@ async fn tcp_listener_task(
         };
 
         // Policy gate: peer source IP and the guest's listening port.
-        let action = policy.evaluate_ingress(peer, guest_port, Protocol::Tcp, &shared);
+        let action = policy
+            .load()
+            .evaluate_ingress(peer, guest_port, Protocol::Tcp, &shared);
         if action.is_deny() {
             tracing::debug!(
                 peer = %peer,
@@ -1041,7 +1044,7 @@ async fn udp_listener_task(
     mut outbound_rx: mpsc::Receiver<PublishedUdpOutbound>,
     peers: Arc<Mutex<PublishedUdpPeers>>,
     ephemeral_port: Arc<AtomicU16>,
-    policy: Arc<NetworkPolicy>,
+    policy: NetworkPolicyHandle,
     shared: Arc<SharedState>,
     gateway_mac: EthernetAddress,
     guest_mac: EthernetAddress,
@@ -1053,7 +1056,9 @@ async fn udp_listener_task(
         tokio::select! {
             inbound = socket.recv_from(&mut buf) => {
                 let (n, peer) = inbound?;
-                let action = policy.evaluate_ingress(peer, guest_port, Protocol::Udp, &shared);
+                let action = policy
+                    .load()
+                    .evaluate_ingress(peer, guest_port, Protocol::Udp, &shared);
                 if action.is_deny() {
                     tracing::debug!(
                         peer = %peer,
@@ -1427,6 +1432,7 @@ mod tests {
     use smoltcp::wire::{IpAddress, IpCidr};
 
     use super::*;
+    use crate::policy::NetworkPolicy;
 
     const TEST_GUEST_PORT: u16 = 8080;
 
@@ -1675,7 +1681,7 @@ mod tests {
                 None,
                 [2, 0, 0, 0, 0, 1],
                 [2, 0, 0, 0, 0, 2],
-                Arc::new(NetworkPolicy::default()),
+                NetworkPolicyHandle::new(NetworkPolicy::default()),
                 Arc::new(SharedState::new(4)),
                 &tokio::runtime::Handle::current(),
             );
@@ -2115,7 +2121,7 @@ mod tests {
             None,
             [2, 0, 0, 0, 0, 1],
             [2, 0, 0, 0, 0, 2],
-            Arc::new(NetworkPolicy::default()),
+            NetworkPolicyHandle::new(NetworkPolicy::default()),
             h.shared.clone(),
             &tokio::runtime::Handle::current(),
         );
@@ -2258,7 +2264,7 @@ mod tests {
                     tx: sender,
                     budget: None,
                 },
-                Arc::new(NetworkPolicy::default()),
+                NetworkPolicyHandle::new(NetworkPolicy::default()),
                 Arc::new(SharedState::new(4)),
             ),
         )
@@ -2381,7 +2387,7 @@ mod tests {
                 None,
                 [2, 0, 0, 0, 0, 1],
                 [2, 0, 0, 0, 0, 2],
-                Arc::new(NetworkPolicy::default()),
+                NetworkPolicyHandle::new(NetworkPolicy::default()),
                 h.shared.clone(),
                 &tokio::runtime::Handle::current(),
             );
