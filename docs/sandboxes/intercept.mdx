@@ -98,6 +98,7 @@ single-request-per-connection design described below.
 |---|---|
 | Unparseable / non-HTTP request line | `400`, connection closes |
 | Bare CR or bare LF in a policed HTTP request head | `400`, connection closes |
+| Malformed framing, or malformed chunk-size, extension, or trailer lines | Refused; `400` before the head is forwarded, otherwise the connection closes |
 | Method or path matches no rule (including absolute-form targets) | `403`, connection closes |
 | Request head arrives split across TLS records | Held and reassembled — never forwarded early |
 | Matched request exceeds `max_request_bytes` (non-streaming rule) | `413`, connection closes |

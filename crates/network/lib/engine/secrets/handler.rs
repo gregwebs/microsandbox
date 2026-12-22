@@ -3408,25 +3408,36 @@ pub(crate) fn skip_leading_empty_http_lines(mut data: &[u8]) -> &[u8] {
 
 fn http_header_names_are_valid(headers: &[u8]) -> bool {
     let headers = skip_leading_empty_http_lines(headers);
-    let Ok(headers) = std::str::from_utf8(headers) else {
+    let Some(request_line_end) = headers.windows(2).position(|w| w == b"\r\n") else {
         return false;
     };
-    let mut lines = headers.split("\r\n");
-    if lines.next().is_none() {
-        return false;
-    }
-    for line in lines {
+    let mut rest = &headers[request_line_end + 2..];
+    let mut saw_header = false;
+    while let Some(line_end) = rest.windows(2).position(|w| w == b"\r\n") {
+        let line = &rest[..line_end];
+        rest = &rest[line_end + 2..];
         if line.is_empty() {
             return true;
         }
-        let Some((name, _value)) = line.split_once(':') else {
-            return false;
-        };
-        if name.is_empty() || !name.bytes().all(is_http_token_byte) {
+        if line.contains(&b'\r') || line.contains(&b'\n') {
             return false;
         }
+        if line[0] == b' ' || line[0] == b'\t' {
+            if !saw_header {
+                return false;
+            }
+            continue;
+        }
+        let Some(colon) = line.iter().position(|&byte| byte == b':') else {
+            return false;
+        };
+        let name = &line[..colon];
+        if name.is_empty() || !name.iter().copied().all(is_http_token_byte) {
+            return false;
+        }
+        saw_header = true;
     }
-    true
+    false
 }
 
 fn is_http_token_byte(byte: u8) -> bool {
@@ -4680,11 +4691,13 @@ where
         let phase = std::mem::replace(&mut state.phase, ChunkedPhase::SizeLine);
         match phase {
             ChunkedPhase::SizeLine => {
-                state.line.push(data[cursor]);
+                let byte = data[cursor];
+                state.line.push(byte);
                 cursor += 1;
                 if state.line.len() > MAX_HTTP_HEADER_BYTES {
                     return Err(SecretViolationAction::Block);
                 }
+                reject_ambiguous_chunk_line_byte(&state.line, byte)?;
                 if state.line.ends_with(b"\r\n") {
                     let line = &state.line[..state.line.len() - 2];
                     if line.contains(&b'\r') || line.contains(&b'\n') {
@@ -4734,11 +4747,13 @@ where
                 }
             }
             ChunkedPhase::TrailerLine => {
-                state.line.push(data[cursor]);
+                let byte = data[cursor];
+                state.line.push(byte);
                 cursor += 1;
                 if state.line.len() > MAX_HTTP_HEADER_BYTES {
                     return Err(SecretViolationAction::Block);
                 }
+                reject_ambiguous_chunk_line_byte(&state.line, byte)?;
                 if state.line.ends_with(b"\r\n") {
                     let content = &state.line[..state.line.len() - 2];
                     if content.contains(&b'\r') || content.contains(&b'\n') {
@@ -4771,13 +4786,27 @@ where
     Ok(None)
 }
 
+/// Reject a bare CR or LF in an incomplete chunk-size or trailer line as soon
+/// as the next byte proves it is not part of a CRLF pair. A trailing CR is
+/// still allowed because the next network read may complete it.
+fn reject_ambiguous_chunk_line_byte(line: &[u8], byte: u8) -> Result<(), SecretViolationAction> {
+    if byte == b'\n' {
+        if !line.ends_with(b"\r\n") {
+            return Err(SecretViolationAction::Block);
+        }
+    } else if line.len() >= 2 && line[line.len() - 2] == b'\r' {
+        return Err(SecretViolationAction::Block);
+    }
+    Ok(())
+}
+
 fn parse_chunk_size(line: &[u8]) -> Result<usize, SecretViolationAction> {
     let size = line
         .split(|byte| *byte == b';')
         .next()
         .unwrap_or_default()
         .trim_ascii();
-    if size.is_empty() {
+    if size.is_empty() || !size.iter().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(SecretViolationAction::Block);
     }
     let size = std::str::from_utf8(size).map_err(|_| SecretViolationAction::Block)?;
@@ -11701,6 +11730,116 @@ mod tests {
                     handler.substitute(request).unwrap_err(),
                     SecretViolationAction::Block,
                     "request {:?} must be rejected (body_substitution={body_substitution})",
+                    String::from_utf8_lossy(request)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_unterminated_bare_cr_lf_in_metadata_is_rejected() {
+        let cases: &[&[u8]] = &[
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n5\n",
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n5\rhello",
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: a\n",
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Trailer: a\rDELETE / HTTP/1.1\r\nHost: other.example\r\n\r\n",
+        ];
+
+        for body_substitution in [false, true] {
+            for request in cases {
+                let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
+                secret.substitution.body = body_substitution;
+                let config = make_config(vec![secret]);
+                let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
+                assert_eq!(
+                    handler.substitute(request).unwrap_err(),
+                    SecretViolationAction::Block,
+                    "request {:?} must be rejected before forwarding (body_substitution={body_substitution})",
+                    String::from_utf8_lossy(request)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_size_with_leading_plus_is_rejected() {
+        let cases: &[&[u8]] = &[
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n",
+            b"POST / HTTP/1.1\r\nHost: api.openai.com\r\nTransfer-Encoding: chunked\r\n\r\n+0\r\n\r\n",
+        ];
+
+        for body_substitution in [false, true] {
+            for request in cases {
+                let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
+                secret.substitution.body = body_substitution;
+                let config = make_config(vec![secret]);
+                let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
+                assert_eq!(
+                    handler.substitute(request).unwrap_err(),
+                    SecretViolationAction::Block,
+                    "request {:?} must be rejected (body_substitution={body_substitution})",
+                    String::from_utf8_lossy(request)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn http_header_value_bytes_and_folded_lines_pass_without_host_and_connect() {
+        let mut secret = make_secret("$KEY", "real-secret", "api.example.com");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let cases: &[(&[u8], bool)] = &[
+            (b"GET / HTTP/1.1\r\nUser-Agent: caf\xe9\r\n\r\n", false),
+            (
+                b"GET / HTTP/1.1\r\nX-Note: first\r\n second\r\n\tthird\r\n\r\n",
+                false,
+            ),
+            (
+                b"CONNECT api.example.com:443 HTTP/1.1\r\nUser-Agent: caf\xe9\r\n\r\n",
+                true,
+            ),
+            (
+                b"CONNECT api.example.com:443 HTTP/1.1\r\nX-Note: first\r\n second\r\n\r\n",
+                true,
+            ),
+        ];
+
+        for (request, connect) in cases {
+            let mut handler = if *connect {
+                SecretsHandler::new_plain_http_untrusted_metadata(&config)
+            } else {
+                SecretsHandler::new_plain_http_invalid_host(&config)
+            };
+            let output = handler.substitute(request).unwrap();
+            assert_eq!(output.as_ref(), *request);
+            assert!(handler.http1_bad_request_response().is_none());
+        }
+    }
+
+    #[test]
+    fn hostile_framing_is_still_rejected_for_plain_and_connect_handlers() {
+        let mut secret = make_secret("$KEY", "real-secret", "api.example.com");
+        secret.require_tls_identity = false;
+        let config = make_config(vec![secret]);
+        let cases: &[&[u8]] = &[
+            b"GET / HTTP/1.1\r\nUser-Agent: caf\xe9\r\nX-Header : value\r\n\r\n",
+            b"GET / HTTP/1.1\r\nUser-Agent: caf\xe9\nHost: api.example.com\r\n\r\n",
+            b"GET / HTTP/1.1\r\n continuation\r\n\r\n",
+            b"GET / HTTP/1.1\r\nNoColon\r\n\r\n",
+        ];
+
+        for request in cases {
+            for connect in [false, true] {
+                let mut handler = if connect {
+                    SecretsHandler::new_plain_http_untrusted_metadata(&config)
+                } else {
+                    SecretsHandler::new_plain_http_invalid_host(&config)
+                };
+                assert_eq!(
+                    handler.substitute(request).unwrap_err(),
+                    SecretViolationAction::Block,
+                    "request {:?} must stay rejected (connect={connect})",
                     String::from_utf8_lossy(request)
                 );
             }
