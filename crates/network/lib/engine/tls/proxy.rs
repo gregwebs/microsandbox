@@ -897,10 +897,17 @@ async fn forward_plaintext(
                     // the denial and close_notify before dropping the connection.
                     if matches!(action, SecretViolationAction::BlockAndTerminate) {
                         shared.trigger_termination();
-                    } else if shared.secret_deny_response_enabled()
-                        && !upstream_response_started
+                    } else if !upstream_response_started
                         && let Some(response) =
-                            secrets_handler.http1_violation_response(shared.secret_deny_message())
+                            secrets_handler.http1_bad_request_response().or_else(|| {
+                                shared
+                                    .secret_deny_response_enabled()
+                                    .then(|| {
+                                        secrets_handler
+                                            .http1_violation_response(shared.secret_deny_message())
+                                    })
+                                    .flatten()
+                            })
                     {
                         guest_tls.writer().write_all(&response)?;
                         guest_tls.send_close_notify();
@@ -922,10 +929,17 @@ async fn forward_plaintext(
                 // the denial and close_notify before dropping the connection.
                 if matches!(action, SecretViolationAction::BlockAndTerminate) {
                     shared.trigger_termination();
-                } else if shared.secret_deny_response_enabled()
-                    && !upstream_response_started
+                } else if !upstream_response_started
                     && let Some(response) =
-                        secrets_handler.http1_violation_response(shared.secret_deny_message())
+                        secrets_handler.http1_bad_request_response().or_else(|| {
+                            shared
+                                .secret_deny_response_enabled()
+                                .then(|| {
+                                    secrets_handler
+                                        .http1_violation_response(shared.secret_deny_message())
+                                })
+                                .flatten()
+                        })
                 {
                     guest_tls.writer().write_all(&response)?;
                     guest_tls.send_close_notify();

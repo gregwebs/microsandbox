@@ -20,7 +20,8 @@ use super::file_source;
 use super::hpack::check_header_block;
 use crate::engine::addr::normalize_ip_addr;
 use crate::engine::http_deny::{
-    SecretDenial, SecretDenialCause, classify_http_request, secret_http_forbidden_response,
+    SecretDenial, SecretDenialCause, classify_http_request, malformed_http_head_response,
+    secret_http_forbidden_response,
 };
 use crate::netstack::shared::SharedState;
 use crate::policy::handle::PolicySnapshot;
@@ -136,6 +137,8 @@ pub struct SecretsHandler {
     http1_requests: u8,
     /// Whether the first request can receive a normal HTTP/1 response body.
     http1_response_allowed: bool,
+    /// Whether the first request head was malformed and must receive a 400.
+    http1_bad_request: bool,
     /// The HTTP/1 placeholder violation a 403 may answer; set only by an actual violation, not parse
     /// failures.
     http1_violation: Option<SecretViolationReport>,
@@ -1015,6 +1018,7 @@ impl SecretsHandler {
             http2_state: None,
             http1_requests: 0,
             http1_response_allowed: false,
+            http1_bad_request: false,
             http1_violation: None,
             header_credentials: Vec::new(),
             credential_identity,
@@ -1164,6 +1168,15 @@ impl SecretsHandler {
         if !self.http_pending.is_empty() {
             self.http_pending.extend_from_slice(data);
             let header_boundary = find_header_boundary(&self.http_pending);
+            let head_end = header_boundary.unwrap_or(self.http_pending.len());
+            if self.should_validate_http_head(&self.http_pending[..head_end])
+                && has_malformed_http_line_endings(
+                    &self.http_pending[..head_end],
+                    header_boundary.is_none(),
+                )
+            {
+                return Err(self.reject_malformed_http_head());
+            }
             if http_request_line_has_binary_control(&self.http_pending) {
                 let pending = std::mem::take(&mut self.http_pending);
                 let output = self.scan_opaque(&pending)?.into_owned();
@@ -1188,11 +1201,19 @@ impl SecretsHandler {
             return Ok(Cow::Owned(output));
         }
 
+        let header_boundary = find_header_boundary(data);
+        let head_end = header_boundary.unwrap_or(data.len());
+        if self.should_validate_http_head(&data[..head_end])
+            && has_malformed_http_line_endings(&data[..head_end], header_boundary.is_none())
+        {
+            return Err(self.reject_malformed_http_head());
+        }
+
         if http_request_line_has_binary_control(data) {
             return self.scan_opaque(data);
         }
 
-        if find_header_boundary(data).is_none() {
+        if header_boundary.is_none() {
             if !looks_like_http_request_prefix(data) || first_line_is_not_http_request(data) {
                 return self.scan_opaque(data);
             }
@@ -1204,6 +1225,11 @@ impl SecretsHandler {
         }
 
         self.substitute_headers(data)
+    }
+
+    /// Build a 400 response when the first HTTP/1 request head used a bare CR or LF.
+    pub(crate) fn http1_bad_request_response(&self) -> Option<Vec<u8>> {
+        self.http1_bad_request.then(malformed_http_head_response)
     }
 
     /// Build a secret-policy denial only for the first recognized HTTP/1 request: the refused
@@ -1222,6 +1248,19 @@ impl SecretsHandler {
         };
 
         Some(secret_http_forbidden_response(&denial, &self.sni, remedy))
+    }
+
+    fn should_validate_http_head(&self, data: &[u8]) -> bool {
+        self.strict_upgrade.is_some() || looks_like_policed_http_head(data)
+    }
+
+    fn reject_malformed_http_head(&mut self) -> SecretViolationAction {
+        if self.http1_requests == 0 {
+            self.http1_requests = 1;
+        }
+        self.http1_bad_request = true;
+        self.http_pending.clear();
+        SecretViolationAction::Block
     }
 
     fn scan_opaque<'a>(&mut self, data: &'a [u8]) -> Result<Cow<'a, [u8]>, SecretViolationAction> {
@@ -4282,6 +4321,51 @@ fn update_content_length(headers: &str, new_len: usize) -> String {
 /// Size httparse's scratch space by field count rather than header byte length.
 fn http_header_slots(bytes: &[u8]) -> Vec<httparse::Header<'_>> {
     vec![httparse::EMPTY_HEADER; bytes.iter().filter(|&&byte| byte == b'\n').count()]
+}
+
+/// Reject bare CR or bare LF in a policed HTTP request head. A trailing CR is
+/// allowed only while the head is still incomplete and may be completed by the
+/// next chunk.
+fn has_malformed_http_line_endings(data: &[u8], allow_trailing_cr: bool) -> bool {
+    let mut index = 0;
+    while index < data.len() {
+        match data[index] {
+            b'\r' => match data.get(index + 1) {
+                Some(b'\n') => index += 2,
+                Some(_) => return true,
+                None => return !allow_trailing_cr,
+            },
+            b'\n' => return true,
+            _ => index += 1,
+        }
+    }
+    false
+}
+
+/// Whether `data` starts with an HTTP request head, including one whose first
+/// line is separated by bare CR or LF.
+fn looks_like_policed_http_head(data: &[u8]) -> bool {
+    let mut rest = data;
+    while let Some(first) = rest.first().copied() {
+        match first {
+            b'\n' => rest = &rest[1..],
+            b'\r' if rest.get(1) == Some(&b'\n') => rest = &rest[2..],
+            b'\r' => rest = &rest[1..],
+            _ => break,
+        }
+    }
+    if rest.is_empty() {
+        return looks_like_http_request_prefix(data);
+    }
+
+    let Some(line_end) = rest.iter().position(|&byte| matches!(byte, b'\r' | b'\n')) else {
+        return looks_like_http_request_prefix(rest);
+    };
+    let line = String::from_utf8_lossy(&rest[..line_end]);
+    if http_request_version(&line).is_none() {
+        return false;
+    }
+    true
 }
 
 /// The framing and authority parsers both use CRLF. Decline ambiguous line endings.
@@ -11372,6 +11456,116 @@ mod tests {
 
         let payload = b"SSH-2.0-OpenSSH_9.0 foo bar\r\nAuthorization: Bearer $KEY\r\n";
         assert_eq!(handler.substitute(payload).unwrap().as_ref(), payload);
+    }
+
+    #[test]
+    fn bare_cr_and_lf_http_heads_are_rejected_in_every_mode() {
+        let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
+        secret.passthrough_hosts = vec![HostPattern::Exact("api.openai.com".into())];
+        let config = make_config(vec![secret]);
+        let cases: &[&[u8]] = &[
+            b"GET / HTTP/1.1\nHost: api.openai.com\r\nAuthorization: Bearer $KEY\r\n\r\n",
+            b"GET / HTTP/1.1\rHost: api.openai.com\r\nAuthorization: Bearer $KEY\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: api.openai.com\nAuthorization: Bearer $KEY\r\n\r\n",
+            b"GET / HTTP/1.1\r\nHost: api.openai.com\rAuthorization: Bearer $KEY\r\n\r\n",
+        ];
+
+        for require_http in [false, true] {
+            for request in cases {
+                let mut handler = SecretsHandler::new(&config, "api.openai.com", true);
+                if require_http {
+                    handler = handler.with_require_http(true);
+                }
+                assert_eq!(
+                    handler.substitute(request).unwrap_err(),
+                    SecretViolationAction::Block,
+                    "request {:?} must be rejected (require_http={require_http})",
+                    String::from_utf8_lossy(request)
+                );
+                let response = handler
+                    .http1_bad_request_response()
+                    .expect("malformed HTTP head must retain a 400 response");
+                let text = String::from_utf8_lossy(&response);
+                assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+                assert!(!text.contains("real-secret"));
+            }
+        }
+    }
+
+    #[test]
+    fn split_bare_lf_and_credentialed_smuggling_are_rejected() {
+        let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
+        secret.passthrough_hosts = vec![HostPattern::Exact("api.openai.com".into())];
+        let config = make_config(vec![secret]);
+
+        let mut split = SecretsHandler::new(&config, "api.openai.com", true);
+        assert!(
+            split
+                .substitute(b"POST /v1 HTTP/1.1\r\nHost: api.openai.com\r\nX: ")
+                .is_ok()
+        );
+        assert_eq!(
+            split.substitute(b"a\nx-api-key: $KEY\r\n\r\n").unwrap_err(),
+            SecretViolationAction::Block
+        );
+        let response = split.http1_bad_request_response().expect("400 response");
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+        assert!(!text.contains("real-secret"));
+
+        let mut trailing_cr = SecretsHandler::new(&config, "api.openai.com", true);
+        assert!(
+            trailing_cr
+                .substitute(
+                    b"GET / HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer $KEY\r"
+                )
+                .is_ok()
+        );
+        let output = trailing_cr.substitute(b"\n\r\n").unwrap();
+        assert!(
+            String::from_utf8_lossy(&output).contains("real-secret"),
+            "valid trailing CR split must still substitute"
+        );
+
+        let mut credentialed = creds_handler(vec![resolved_credential("sk-secret")], 443);
+        let malformed = b"GET / HTTP/1.1\nHost: api.example.com\r\nx-api-key: sk-secret\r\n\r\n";
+        assert_eq!(
+            credentialed.substitute(malformed).unwrap_err(),
+            SecretViolationAction::Block
+        );
+        let response = credentialed
+            .http1_bad_request_response()
+            .expect("credentialed malformed request must produce 400");
+        let text = String::from_utf8_lossy(&response);
+        assert!(text.starts_with("HTTP/1.1 400"), "{text}");
+        assert!(!text.contains("sk-secret"));
+    }
+
+    #[test]
+    fn bare_cr_and_lf_in_request_body_are_substituted_not_rejected() {
+        let mut secret = make_secret("$KEY", "real-secret", "api.openai.com");
+        secret.passthrough_hosts = vec![HostPattern::Exact("api.openai.com".into())];
+        let config = make_config(vec![secret]);
+        let body = b"line1\nline2\rcarriage";
+        let request = [
+            b"POST /v1 HTTP/1.1\r\nHost: api.openai.com\r\nAuthorization: Bearer $KEY\r\nContent-Length: 20\r\n\r\n".as_slice(),
+            body,
+        ]
+        .concat();
+
+        for require_http in [false, true] {
+            let mut handler = if require_http {
+                SecretsHandler::new_tls_intercepted_via_connect(&config, "api.openai.com")
+                    .with_require_http(true)
+            } else {
+                SecretsHandler::new(&config, "api.openai.com", true)
+            };
+            let output = handler.substitute(&request).unwrap();
+            let text = String::from_utf8_lossy(&output);
+            assert!(text.contains("real-secret"), "credential must substitute");
+            assert!(output.ends_with(body), "body bytes must be preserved");
+            assert!(handler.http1_bad_request_response().is_none());
+        }
     }
 
     #[test]

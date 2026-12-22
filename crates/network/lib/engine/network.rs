@@ -215,6 +215,10 @@ pub enum NetworkInitError {
         source: microsandbox_types::SecretConfigError,
     },
 
+    /// Active TLS interception cannot run safely under the multi-tenant profile.
+    #[error("multi-tenant deployment profile does not permit active TLS interception")]
+    InterceptUnsupportedUnderMultiTenant,
+
     /// Header credentials were configured while networking is disabled.
     #[error("header credentials require networking to be enabled")]
     HeaderCredentialRequiresNetwork,
@@ -1061,6 +1065,10 @@ fn enforce_deployment_profile(
         return Ok(());
     }
 
+    if config.config().intercept.is_active() {
+        return Err(NetworkInitError::InterceptUnsupportedUnderMultiTenant);
+    }
+
     config.clear_outbound_proxy();
 
     let config = config.config_mut();
@@ -1087,7 +1095,6 @@ fn enforce_deployment_profile(
     let had_outbound_proxy = config.outbound_proxy.is_some();
     let had_proxy_from_env = config.proxy_from_env;
     let had_auto_publish = config.auto_publish.is_some();
-    let had_intercept = config.intercept.is_active();
     let had_header_credentials = !config.secrets.header_credentials.is_empty();
     let had_file_secrets = config
         .secrets
@@ -1102,10 +1109,10 @@ fn enforce_deployment_profile(
     // Clear ambient intent before discovery so a tenant never inherits the
     // server's host proxy settings.
     config.proxy_from_env = false;
-    // Tenant configuration cannot publish host ports implicitly, run a host
-    // interception hook, read host files, or inject host-resolved headers.
+    // Tenant configuration cannot publish host ports implicitly, read host
+    // files, or inject host-resolved headers. Active interception is rejected
+    // before this point rather than silently removed.
     config.auto_publish = None;
-    config.intercept = Default::default();
     config.secrets.header_credentials.clear();
     config
         .secrets
@@ -1119,7 +1126,6 @@ fn enforce_deployment_profile(
         || had_outbound_proxy
         || had_proxy_from_env
         || had_auto_publish
-        || had_intercept
         || had_header_credentials
         || had_file_secrets
     {
@@ -1132,7 +1138,6 @@ fn enforce_deployment_profile(
             had_outbound_proxy,
             had_proxy_from_env,
             had_auto_publish,
-            had_intercept,
             had_header_credentials,
             had_file_secrets,
             "multi-tenant deployment profile overrode unsafe network configuration"
@@ -1450,16 +1455,6 @@ mod tests {
         config.max_tcp_connections = Some(ConnectionLimit::from(257));
         config.policy = NetworkPolicy::allow_all();
         config.auto_publish = Some(AutoPublishConfig::default());
-        config.intercept = InterceptConfig {
-            rules: vec![InterceptRule {
-                host: "api.example.com".into(),
-                method: "GET".into(),
-                path_prefix: "/".into(),
-                dispatch_on_headers: false,
-            }],
-            hook: Some(vec!["/bin/true".into()]),
-            max_request_bytes: 1024,
-        };
         let (header_credential, resolved_header) = credential_definition_and_resolution(443);
         config.secrets.header_credentials.push(header_credential);
         config.secrets.secrets.push(SecretEntry {
@@ -1504,7 +1499,6 @@ mod tests {
         assert!(resolved.config().outbound_proxy.is_none());
         assert!(resolved.outbound_proxy().is_none());
         assert!(config.auto_publish.is_none());
-        assert!(!config.intercept.is_active());
         assert!(config.secrets.header_credentials.is_empty());
         assert!(config.secrets.secrets.is_empty());
         sanitize_host_integrations(DeploymentProfile::MultiTenant, &mut host);
@@ -1512,6 +1506,35 @@ mod tests {
         // Tenant policy stays intact and is intersected with the platform
         // policy at evaluation time instead of being reordered or flattened.
         assert!(config.policy.default_egress.is_allow());
+    }
+
+    #[test]
+    fn multi_tenant_profile_refuses_active_interception() {
+        let mut config = NetworkConfig::default();
+        config.intercept = InterceptConfig {
+            rules: vec![InterceptRule {
+                host: "api.example.com".into(),
+                method: "GET".into(),
+                path_prefix: "/".into(),
+                dispatch_on_headers: false,
+            }],
+            hook: Some(vec!["/bin/true".into()]),
+            max_request_bytes: 1024,
+        };
+        let mut resolved = resolved(config);
+
+        let error = enforce_deployment_profile(
+            &mut resolved,
+            DeploymentProfile::MultiTenant,
+            &MultiTenantConfig::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            NetworkInitError::InterceptUnsupportedUnderMultiTenant
+        ));
+        assert!(resolved.config().intercept.is_active());
     }
 
     #[test]

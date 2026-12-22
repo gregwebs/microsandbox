@@ -876,6 +876,46 @@ async fn send_loopback_req<T: serde::Serialize>(
     write_half: &mut tokio::net::unix::OwnedWriteHalf,
     read_half: &mut BufReader<&mut tokio::net::unix::OwnedReadHalf>,
 ) -> std::io::Result<()> {
+    send_loopback_req_with_timeout(
+        msg_type,
+        payload,
+        next_req_id,
+        write_half,
+        read_half,
+        PROC_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn send_loopback_req_with_timeout<T: serde::Serialize>(
+    msg_type: MessageType,
+    payload: &T,
+    next_req_id: &mut IdCounter,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    read_half: &mut BufReader<&mut tokio::net::unix::OwnedReadHalf>,
+    limit: Duration,
+) -> std::io::Result<()> {
+    match timeout(
+        limit,
+        send_loopback_req_inner(msg_type, payload, next_req_id, write_half, read_half),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "auto-publish: timed out waiting for loopback reply",
+        )),
+    }
+}
+
+async fn send_loopback_req_inner<T: serde::Serialize>(
+    msg_type: MessageType,
+    payload: &T,
+    next_req_id: &mut IdCounter,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    read_half: &mut BufReader<&mut tokio::net::unix::OwnedReadHalf>,
+) -> std::io::Result<()> {
     let id = next_req_id.next();
     let msg = Message::with_payload(msg_type, id, payload).map_err(io_err)?;
     write_message(write_half, &msg)
@@ -1001,6 +1041,27 @@ mod tests {
         let mut ids = IdCounter::new(1, 100);
         let error = read_proc_with_timeout(
             "/proc/net/tcp",
+            &mut ids,
+            &mut writer,
+            &mut buffered,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(is_stream_error(&error));
+    }
+
+    #[tokio::test]
+    async fn loopback_request_is_bounded_by_deadline() {
+        let (client, _server) = tokio::net::UnixStream::pair().unwrap();
+        let (mut reader, mut writer) = client.into_split();
+        let mut buffered = BufReader::new(&mut reader);
+        let mut ids = IdCounter::new(1, 100);
+        let req = LoopbackForwardCancelReq { port: 8080 };
+        let error = send_loopback_req_with_timeout(
+            MessageType::LoopbackForwardCancel,
+            &req,
             &mut ids,
             &mut writer,
             &mut buffered,

@@ -1,30 +1,30 @@
 //! Per-connection interceptor state machine.
 //!
 //! The proxy feeds each decrypted, post-secret-substitution plaintext chunk
-//! to [`Interceptor::process_chunk`]. The handler tracks one of five states:
+//! to [`Interceptor::process_chunk`]. The handler tracks one of six states:
 //!
 //! - **Pristine.** Haven't seen any data yet. On first chunk, either latch to
 //!   `Forwarding` (unpoliced SNI / inactive config) or start evaluating the
 //!   request head (policed SNI).
-//! - **Forwarding.** Terminal fast path: no rule can ever match this SNI, or
-//!   interception is inactive. Pass every chunk through unchanged forever.
+//! - **Forwarding.** Terminal fast path for an unpoliced SNI or inactive
+//!   interception. Pass every chunk through unchanged forever. A policed SNI
+//!   never enters this state.
 //! - **AwaitingHead.** Policed SNI, request line not yet complete. Holds
 //!   bytes rather than latching to `Forwarding` — see
 //!   [`Interceptor::process_first_chunk`] for why that latch is a bypass.
 //! - **Buffering.** A rule matched the request line. Accumulate until the
 //!   hook can be dispatched (full body, or immediately for
 //!   `dispatch_on_headers` rules).
-//! - **Disabled.** Terminal: the hook already ran (or the request was
-//!   refused) for this connection. Further chunks forward unchanged, but see
-//!   the load-bearing invariant on the `Disabled` arm of
-//!   [`Interceptor::process_chunk`] for why that never actually happens on a
-//!   policed connection.
+//! - **StreamingBody.** A `dispatch_on_headers` request passed the hook and
+//!   its head was sent upstream. Only bytes that belong to that request's
+//!   framed body are forwarded; bytes after the body are held and dropped.
+//! - **Done.** Terminal: the hook synthesized a response, the request was
+//!   refused, a framed body completed, or a malformed hint arrived. Further
+//!   guest bytes are held/dropped, never forwarded; the connection closes.
 //!
-//! Per-connection state means a long-lived connection that opens with an
-//! HTTP/1.1 keep-alive but ships an intercepted request first will not have
-//! subsequent requests on the same connection inspected — the connection is
-//! effectively single-request on a policed SNI. That's acceptable for the
-//! OAuth-refresh / scoped-API-call use case these rules are for.
+//! A policed connection forwards only its first framed request (with
+//! `Connection: close` and any bytes after that request's body dropped).
+//! Subsequent requests on the same connection are not inspected or forwarded.
 
 use std::process::Stdio;
 
@@ -152,18 +152,15 @@ impl Interceptor {
     pub(crate) async fn process_chunk(&mut self, chunk: &[u8]) -> std::io::Result<Verdict> {
         match &mut self.state {
             State::Pristine => self.process_first_chunk(chunk).await,
-            // Load-bearing invariant: this arm is reachable in-process (see
-            // the state's own doc), but never actually reached on a policed
-            // connection. `Disabled` is only entered via `Verdict::Intercept`
-            // (refusal or hook-synthesized response), and the seam's
-            // `forward_plaintext` terminates the relay as soon as it sees
-            // `RequestAction::RespondAndClose` — no further chunk is ever
-            // fed to this `Interceptor` afterward. If a future change let
-            // the relay keep reading after `RespondAndClose`, this arm would
-            // become a per-connection credential bypass on keep-alive: the
-            // secret layer runs upstream of the interceptor and would keep
-            // substituting the real credential into chunks this arm waves
-            // through. Guarded by
+            // `Forwarding` is only selected for an unpoliced SNI or an
+            // inactive interceptor; a policed SNI never reaches this state.
+            // The seam's `forward_plaintext` also terminates the relay once
+            // it sees `RequestAction::RespondAndClose`, so refused and
+            // synthesized-response paths never feed later chunks here. If a
+            // future change let the relay keep reading after
+            // `RespondAndClose`, it could reopen a per-connection credential
+            // bypass: the secret layer runs upstream and would keep
+            // substituting real credentials. Guarded by
             // `tls::proxy::tests::intercept_extension_refuses_unmatched_request_and_writes_nothing_upstream`
             // in `tls/proxy.rs`.
             State::Forwarding => Ok(Verdict::Forward),
@@ -251,6 +248,20 @@ impl Interceptor {
     /// to decide; never latches to plain forwarding without first making
     /// the connection single-request.
     async fn evaluate_head(&mut self, buf: Vec<u8>) -> std::io::Result<Verdict> {
+        let header_end = find_subsequence(&buf, b"\r\n\r\n").map(|position| position + 4);
+        let malformed = match header_end {
+            Some(end) => has_malformed_http_line_endings(&buf[..end], false),
+            None => has_malformed_http_line_endings(&buf, true),
+        };
+        if malformed {
+            tracing::warn!(
+                sni = %self.sni,
+                "interceptor: malformed HTTP request head on a policed host; refusing",
+            );
+            self.state = State::Done;
+            return Ok(Verdict::Intercept(bad_request_response()));
+        }
+
         let Some(eol) = find_subsequence(&buf, b"\r\n") else {
             // Not even a request line yet. Hold — latching here is the
             // one-byte-first bypass.
@@ -334,7 +345,7 @@ impl Interceptor {
     }
 
     async fn maybe_dispatch(&mut self) -> std::io::Result<Verdict> {
-        let (rule, framing) = {
+        let (rule, framing, malformed) = {
             let State::Buffering {
                 rule,
                 accumulated,
@@ -356,9 +367,22 @@ impl Interceptor {
                     None => return Ok(Verdict::Hold),
                 },
             };
-
-            (rule.clone(), parse_body_framing(&accumulated[..header_end]))
+            let malformed = has_malformed_http_line_endings(&accumulated[..header_end], false);
+            let framing = if malformed {
+                Err(FramingError::Malformed)
+            } else {
+                parse_body_framing(&accumulated[..header_end])
+            };
+            (rule.clone(), framing, malformed)
         };
+        if malformed {
+            tracing::warn!(
+                sni = %self.sni,
+                "interceptor: malformed HTTP request head on a policed host; refusing",
+            );
+            self.state = State::Done;
+            return Ok(Verdict::Intercept(bad_request_response()));
+        }
         let framing = match framing {
             Ok(framing) => framing,
             Err(error) => return Ok(self.refuse_framing(error)),
@@ -683,6 +707,24 @@ fn unpoliced_request_response(method: &str, path: &str) -> Vec<u8> {
     out.extend_from_slice(head.as_bytes());
     out.extend_from_slice(body.as_bytes());
     out
+}
+
+/// Reject bare CR or bare LF in a request head. A trailing CR is allowed only
+/// while the head is incomplete and may be completed by the next chunk.
+fn has_malformed_http_line_endings(data: &[u8], allow_trailing_cr: bool) -> bool {
+    let mut index = 0;
+    while index < data.len() {
+        match data[index] {
+            b'\r' => match data.get(index + 1) {
+                Some(b'\n') => index += 2,
+                Some(_) => return true,
+                None => return !allow_trailing_cr,
+            },
+            b'\n' => return true,
+            _ => index += 1,
+        }
+    }
+    false
 }
 
 /// Synthesized `400` for a request we cannot parse on a policed host.
@@ -1762,6 +1804,122 @@ mod tests {
             }
             _ => panic!("oversized decoded chunked body must be refused"),
         }
+    }
+
+    #[tokio::test]
+    async fn bare_cr_and_lf_in_request_head_are_refused_before_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("hook-ran");
+        let hook = format!(
+            "echo ran > '{}'",
+            marker.to_string_lossy().replace('\'', "'\\''")
+        );
+        let cases: &[&[u8]] = &[
+            b"POST /x HTTP/1.1\nHost: api.github.com\r\nContent-Length: 0\r\n\r\n",
+            b"POST /x HTTP/1.1\rHost: api.github.com\r\nContent-Length: 0\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nHost: api.github.com\nContent-Length: 0\r\n\r\n",
+            b"POST /x HTTP/1.1\r\nHost: api.github.com\rContent-Length: 0\r\n\r\n",
+        ];
+
+        for dispatch_on_headers in [false, true] {
+            for request in cases {
+                let mut i = Interceptor::new(
+                    cfg_with_hook(
+                        vec![InterceptRule {
+                            host: "api.github.com".into(),
+                            method: "POST".into(),
+                            path_prefix: "/".into(),
+                            dispatch_on_headers,
+                        }],
+                        vec!["/bin/sh".into(), "-c".into(), hook.clone()],
+                    ),
+                    "api.github.com",
+                );
+                let verdict = i.process_chunk(request).await.unwrap();
+                match verdict {
+                    Verdict::Intercept(response) => assert!(
+                        String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400"),
+                        "unexpected refusal for {request:?}"
+                    ),
+                    _ => panic!("malformed head must be refused"),
+                }
+            }
+        }
+        assert!(!marker.exists(), "hook must not run for malformed heads");
+    }
+
+    #[tokio::test]
+    async fn bare_cr_and_lf_in_request_body_are_forwarded() {
+        let body = b"line1\nline2\rcarriage";
+        let request = [
+            b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nContent-Length: 20\r\n\r\n".as_slice(),
+            body,
+        ]
+        .concat();
+
+        for dispatch_on_headers in [false, true] {
+            let mut i = Interceptor::new(
+                cfg(vec![InterceptRule {
+                    host: "api.github.com".into(),
+                    method: "POST".into(),
+                    path_prefix: "/".into(),
+                    dispatch_on_headers,
+                }]),
+                "api.github.com",
+            );
+            let verdict = i.process_chunk(&request).await.unwrap();
+            match verdict {
+                Verdict::ForwardBuffered(out) => {
+                    assert!(out.ends_with(body), "request body must be preserved");
+                }
+                _ => panic!("body bytes do not make a request head malformed"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_bare_lf_split_is_refused_but_trailing_cr_is_held() {
+        let rule = InterceptRule {
+            host: "api.github.com".into(),
+            method: "POST".into(),
+            path_prefix: "/".into(),
+            dispatch_on_headers: false,
+        };
+        let mut rejected = Interceptor::new(cfg(vec![rule.clone()]), "api.github.com");
+        assert!(matches!(
+            rejected
+                .process_chunk(b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nX: a")
+                .await
+                .unwrap(),
+            Verdict::Hold
+        ));
+        let verdict = rejected
+            .process_chunk(b"\nY: b\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(matches!(
+            verdict,
+            Verdict::Intercept(ref response)
+                if String::from_utf8_lossy(response).starts_with("HTTP/1.1 400")
+        ));
+
+        let mut split_crlf = Interceptor::new(cfg(vec![rule]), "api.github.com");
+        assert!(matches!(
+            split_crlf
+                .process_chunk(b"POST /x HTTP/1.1\r\nHost: api.github.com\r\nX: a\r")
+                .await
+                .unwrap(),
+            Verdict::Hold
+        ));
+        let verdict = split_crlf
+            .process_chunk(b"\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        assert!(!matches!(
+            verdict,
+            Verdict::Intercept(ref response)
+                if String::from_utf8_lossy(response).starts_with("HTTP/1.1 400")
+        ));
     }
 
     #[cfg(unix)]

@@ -7,7 +7,11 @@
 
 use std::sync::{Arc, RwLock};
 
+use microsandbox_types::SecretSource;
+
 use crate::secrets::config::{HostPattern, SecretsConfig};
+
+use super::file_source;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -54,7 +58,12 @@ pub enum SecretsUpdateError {
 
 impl SecretsHandle {
     /// Create a handle over the boot-time secrets configuration.
-    pub fn new(config: SecretsConfig) -> Self {
+    pub fn new(mut config: SecretsConfig) -> Self {
+        for entry in &mut config.secrets {
+            if let Some(SecretSource::File { path }) = &mut entry.source {
+                *path = file_source::resolve_file_secret_path(path);
+            }
+        }
         Self {
             inner: Arc::new(RwLock::new(Arc::new(config))),
         }
@@ -271,5 +280,52 @@ mod tests {
             })
         );
         assert_eq!(handle.load().secrets[0].allowed_hosts.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admission_resolves_symlinked_parent_but_rejects_final_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let token = real.join("token");
+        std::fs::write(&token, b"tok-AAA\n").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let handle = SecretsHandle::new(file_secret_config(&link.join("token")));
+        let resolved = match handle.load().secrets[0].source.as_ref().unwrap() {
+            SecretSource::File { path } => path.clone(),
+            other => panic!("expected file source, got {other:?}"),
+        };
+        assert_eq!(resolved, real.canonicalize().unwrap().join("token"));
+        assert_eq!(
+            file_source::read_file_secret(&resolved).unwrap().as_str(),
+            "tok-AAA"
+        );
+
+        let final_link = real.join("token-link");
+        std::os::unix::fs::symlink(&token, &final_link).unwrap();
+        let handle = SecretsHandle::new(file_secret_config(&final_link));
+        let resolved = match handle.load().secrets[0].source.as_ref().unwrap() {
+            SecretSource::File { path } => path.clone(),
+            other => panic!("expected file source, got {other:?}"),
+        };
+        assert_eq!(
+            file_source::read_file_secret(&resolved)
+                .unwrap_err()
+                .kind_str(),
+            "symlink"
+        );
+    }
+
+    fn file_secret_config(path: &std::path::Path) -> SecretsConfig {
+        let mut config = config_with_secret("API_KEY", "");
+        let entry = &mut config.secrets[0];
+        entry.value = zeroize::Zeroizing::new(String::new());
+        entry.source = Some(SecretSource::File {
+            path: path.to_path_buf(),
+        });
+        config
     }
 }

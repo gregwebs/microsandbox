@@ -138,6 +138,20 @@ pub fn http_forbidden_response(body: &str) -> Vec<u8> {
     response
 }
 
+/// Build an HTTP/1.1 400 for a malformed HTTP request head.
+pub(crate) fn malformed_http_head_response() -> Vec<u8> {
+    const BODY: &str =
+        "{\"code\":\"invalid_http_request\",\"message\":\"Malformed HTTP request head.\"}";
+    let mut response = Vec::with_capacity(160 + BODY.len());
+    response.extend_from_slice(b"HTTP/1.1 400 Bad Request\r\n");
+    response.extend_from_slice(b"Content-Type: application/json\r\n");
+    response.extend_from_slice(b"Connection: close\r\n");
+    response.extend_from_slice(b"Cache-Control: no-store\r\n");
+    response.extend_from_slice(format!("Content-Length: {}\r\n\r\n", BODY.len()).as_bytes());
+    response.extend_from_slice(BODY.as_bytes());
+    response
+}
+
 /// Build an HTTP/1.1 403 with a stable network-policy code and JSON message and requested domain.
 pub fn json_http_forbidden_response(message: &str, host: &str) -> Vec<u8> {
     let domain = (!host.is_empty()).then_some(host);

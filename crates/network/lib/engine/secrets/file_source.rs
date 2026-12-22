@@ -5,16 +5,20 @@
 //! `crates/network/lib/engine/secrets/handler.rs`) so a host process rotating
 //! the credential file is picked up without restarting the sandbox. This module
 //! is the deep, independently-tested primitive that performs that read
-//! safely: it rejects symlinks, caps the size, and never lets a failure leak
-//! partial file contents into a log or error message — only the path and a
-//! failure kind.
+//! safely: it caps the size and never lets a failure leak partial file
+//! contents into a log or error message — only the path and a failure kind.
 //!
-//! Every path component is opened without following a symlink: Unix walks the
-//! path with `openat(..., O_NOFOLLOW)` relative to the previously opened
-//! directory; Windows opens each component relative to the preceding directory
-//! handle with reparse-point refusal. The final descriptor is then checked and
-//! read, so replacing a checked path component or the file itself cannot
-//! redirect the read.
+//! The operator-owned parent directory is resolved once when the secrets handle
+//! is created ([`resolve_file_secret_path`]), so symlinks above that anchor
+//! (for example macOS `/var`, `/tmp`, or a symlinked `$HOME`) are allowed. The
+//! resolved path is what handlers read on each connection. From that anchor
+//! down, every path component is opened without following a symlink: Unix walks
+//! the path with `openat(..., O_NOFOLLOW)` relative to the previously opened
+//! directory, using search-only descriptors for parent directories where the
+//! platform supports them; Windows opens each component relative to the
+//! preceding directory handle with reparse-point refusal. The final descriptor
+//! is then checked and read, so replacing a checked path component or the file
+//! itself cannot redirect the read.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -132,6 +136,28 @@ impl FileSecretError {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
+/// Resolve the operator-owned parent of a file-backed secret once at admission.
+///
+/// Canonicalizing the parent resolves symlinks above the anchor, such as macOS
+/// `/var`, `/tmp`, or a symlinked `$HOME`. The final component is left untouched
+/// so [`read_file_secret`] still refuses a symlinked file or a symlink introduced
+/// beneath the resolved parent. If the parent cannot be resolved yet (for
+/// example because it is missing), the original path is retained and the
+/// no-follow reader fails closed at connection time.
+pub(crate) fn resolve_file_secret_path(path: &Path) -> PathBuf {
+    let Some(file_name) = path.file_name() else {
+        return path.to_path_buf();
+    };
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+
+    match parent.canonicalize() {
+        Ok(parent) => parent.join(file_name),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
 /// Read a file-backed secret's current value.
 ///
 /// Opens `path` refusing to follow a symlink at the final component, checks
@@ -217,6 +243,19 @@ fn open_no_follow_unix(path: &Path) -> Result<File, FileSecretError> {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
 
+    fn is_symlink_at(parent: RawFd, name: &std::ffi::CStr) -> bool {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let result = unsafe {
+            libc::fstatat(
+                parent,
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        result == 0 && unsafe { stat.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFLNK
+    }
+
     fn map_error(path: &Path, source: io::Error) -> FileSecretError {
         if source.raw_os_error() == Some(libc::ELOOP) {
             FileSecretError::Symlink {
@@ -246,12 +285,35 @@ fn open_no_follow_unix(path: &Path) -> Result<File, FileSecretError> {
     ) -> Result<OwnedFd, FileSecretError> {
         let fd = unsafe { libc::openat(parent, name.as_ptr(), flags, 0) };
         if fd < 0 {
-            return Err(map_error(path, io::Error::last_os_error()));
+            let error = io::Error::last_os_error();
+            if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+                && is_symlink_at(parent, name)
+            {
+                return Err(FileSecretError::Symlink {
+                    path: path.to_path_buf(),
+                });
+            }
+            return Err(map_error(path, error));
         }
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    const OPEN_FLAGS: libc::c_int =
+    fn search_directory_flags() -> libc::c_int {
+        #[cfg(target_os = "linux")]
+        {
+            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW
+        }
+        #[cfg(target_os = "macos")]
+        {
+            libc::O_SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW
+        }
+    }
+
+    const FILE_OPEN_FLAGS: libc::c_int =
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
 
     let mut components = path.components().peekable();
@@ -259,7 +321,12 @@ fn open_no_follow_unix(path: &Path) -> Result<File, FileSecretError> {
 
     if matches!(components.peek(), Some(Component::RootDir)) {
         let root = CString::new("/").unwrap();
-        current = Some(openat(libc::AT_FDCWD, &root, OPEN_FLAGS, path)?);
+        current = Some(openat(
+            libc::AT_FDCWD,
+            &root,
+            search_directory_flags(),
+            path,
+        )?);
         components.next();
     }
 
@@ -292,15 +359,25 @@ fn open_no_follow_unix(path: &Path) -> Result<File, FileSecretError> {
             Component::Prefix(_) => unreachable!("prefix components are Windows-only"),
         };
         let parent = current.as_ref().map_or(libc::AT_FDCWD, |fd| fd.as_raw_fd());
-        let fd = openat(parent, &name, OPEN_FLAGS, path)?;
-        if is_last {
-            return Ok(File::from(fd));
-        }
+        let flags = if is_last {
+            FILE_OPEN_FLAGS
+        } else {
+            search_directory_flags()
+        };
+        let fd = openat(parent, &name, flags, path)?;
         let file = File::from(fd);
         let metadata = file.metadata().map_err(|source| FileSecretError::Io {
             path: path.to_path_buf(),
             source,
         })?;
+        if metadata.file_type().is_symlink() {
+            return Err(FileSecretError::Symlink {
+                path: path.to_path_buf(),
+            });
+        }
+        if is_last {
+            return Ok(file);
+        }
         if !metadata.is_dir() {
             return Err(FileSecretError::NotRegular {
                 path: path.to_path_buf(),
@@ -612,13 +689,77 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn allowed_symlinked_ancestor_resolves_once_and_final_symlink_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = test_root(&dir).join("real");
+        std::fs::create_dir(&real).unwrap();
+        let token = real.join("token");
+        std::fs::write(&token, b"tok-AAA\n").unwrap();
+        let link = test_root(&dir).join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let resolved = resolve_file_secret_path(&link.join("token"));
+        assert_eq!(resolved, real.canonicalize().unwrap().join("token"));
+        assert_eq!(read_file_secret(&resolved).unwrap().as_str(), "tok-AAA");
+
+        let final_link = real.join("token-link");
+        std::os::unix::fs::symlink(&token, &final_link).unwrap();
+        let resolved_link = resolve_file_secret_path(&final_link);
+        assert_eq!(
+            read_file_secret(&resolved_link).unwrap_err().kind_str(),
+            "symlink"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_introduced_below_pinned_anchor_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let anchor = test_root(&dir).join("anchor");
+        let outside = test_root(&dir).join("outside");
+        let parked = test_root(&dir).join("parked");
+        std::fs::create_dir(&anchor).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(anchor.join("token"), b"safe").unwrap();
+        std::fs::write(outside.join("token"), b"outside").unwrap();
+
+        let resolved = resolve_file_secret_path(&anchor.join("token"));
+        std::fs::rename(&anchor, &parked).unwrap();
+        std::os::unix::fs::symlink(&outside, &anchor).unwrap();
+
+        let error = read_file_secret(&resolved).unwrap_err();
+        assert_eq!(error.kind_str(), "symlink");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_only_parent_directory_is_traversable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let parent = test_root(&dir).join("search-only");
+        std::fs::create_dir(&parent).unwrap();
+        let token = parent.join("token");
+        std::fs::write(&token, b"tok-AAA\n").unwrap();
+        let resolved = resolve_file_secret_path(&token);
+
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let value = read_file_secret(&resolved);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(value.unwrap().as_str(), "tok-AAA");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn concurrent_parent_replacement_never_follows_symlink() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
         let dir = tempfile::tempdir().unwrap();
         let switch = test_root(&dir).join("switch");
         let outside = test_root(&dir).join("outside");
+        let parked = test_root(&dir).join("parked");
         std::fs::create_dir(&switch).unwrap();
         std::fs::create_dir(&outside).unwrap();
         std::fs::write(switch.join("token"), b"safe").unwrap();
@@ -628,23 +769,31 @@ mod tests {
         let stop_thread = Arc::clone(&stop);
         let switch_thread = switch.clone();
         let outside_thread = outside.clone();
+        let parked_thread = parked.clone();
+        let swaps = Arc::new(AtomicUsize::new(0));
+        let swaps_thread = Arc::clone(&swaps);
         let toggler = std::thread::spawn(move || {
             while !stop_thread.load(Ordering::Relaxed) {
-                let _ = std::fs::remove_file(&switch_thread);
-                let _ = std::fs::remove_dir(&switch_thread);
-                let _ = std::os::unix::fs::symlink(&outside_thread, &switch_thread);
-                let _ = std::fs::remove_file(&switch_thread);
-                let _ = std::fs::create_dir(&switch_thread);
-                let _ = std::fs::write(switch_thread.join("token"), b"safe");
+                if std::fs::rename(&switch_thread, &parked_thread).is_ok() {
+                    if std::os::unix::fs::symlink(&outside_thread, &switch_thread).is_ok() {
+                        swaps_thread.fetch_add(1, Ordering::Relaxed);
+                        std::thread::yield_now();
+                    }
+                    let _ = std::fs::remove_file(&switch_thread);
+                    let _ = std::fs::rename(&parked_thread, &switch_thread);
+                }
             }
         });
 
         let path = switch.join("token");
-        for _ in 0..200 {
+        for _ in 0..500 {
             match read_file_secret(&path) {
                 Ok(value) => assert_eq!(value.as_str(), "safe"),
                 Err(error) => assert!(
-                    matches!(error.kind_str(), "symlink" | "not_found" | "empty" | "io"),
+                    matches!(
+                        error.kind_str(),
+                        "symlink" | "not_found" | "empty" | "not_regular" | "io"
+                    ),
                     "unexpected kind: {}",
                     error.kind_str()
                 ),
@@ -652,5 +801,9 @@ mod tests {
         }
         stop.store(true, Ordering::Relaxed);
         toggler.join().unwrap();
+        assert!(
+            swaps.load(Ordering::Relaxed) > 0,
+            "the race test never installed the symlink"
+        );
     }
 }

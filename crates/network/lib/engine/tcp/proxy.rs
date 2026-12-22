@@ -614,10 +614,15 @@ impl TcpProxy {
                     Err(action) => {
                         if matches!(action, SecretViolationAction::BlockAndTerminate) {
                             shared.trigger_termination();
-                        } else if shared.secret_deny_response_enabled()
-                            && !upstream_response_started
-                            && let Some(response) =
-                                h.http1_violation_response(shared.secret_deny_message())
+                        } else if !upstream_response_started
+                            && let Some(response) = h.http1_bad_request_response().or_else(|| {
+                                shared
+                                    .secret_deny_response_enabled()
+                                    .then(|| {
+                                        h.http1_violation_response(shared.secret_deny_message())
+                                    })
+                                    .flatten()
+                            })
                         {
                             let _ = to_smoltcp.send(Bytes::from(response)).await;
                             shared.proxy_wake.wake();
@@ -675,9 +680,19 @@ impl TcpProxy {
                                         if matches!(action, SecretViolationAction::BlockAndTerminate)
                                         {
                                             shared.trigger_termination();
-                                        } else if shared.secret_deny_response_enabled()
-                                            && !upstream_response_started
-                                            && let Some(response) = h.http1_violation_response(shared.secret_deny_message())
+                                        } else if !upstream_response_started
+                                            && let Some(response) = h
+                                                .http1_bad_request_response()
+                                                .or_else(|| {
+                                                    shared
+                                                        .secret_deny_response_enabled()
+                                                        .then(|| {
+                                                            h.http1_violation_response(
+                                                                shared.secret_deny_message(),
+                                                            )
+                                                        })
+                                                        .flatten()
+                                                })
                                         {
                                             let _ = to_smoltcp.send(Bytes::from(response)).await;
                                             shared.proxy_wake.wake();
