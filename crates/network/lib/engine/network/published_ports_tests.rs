@@ -11,7 +11,7 @@ use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::test_support::{GuestDevice, ipv6_loopback_unavailable};
-use super::{HostRoutes, SmoltcpNetwork};
+use super::{HostIntegrations, HostRoutes, SmoltcpNetwork};
 use crate::config::{
     EnvNetworkSecretResolver, MultiTenantConfig, NetworkConfig, PortProtocol, PublishedPort,
 };
@@ -80,6 +80,7 @@ async fn start_fails_when_a_published_port_is_taken() {
         7,
         microsandbox_types::DeploymentProfile::SingleTenant,
         &MultiTenantConfig::default(),
+        HostIntegrations::default(),
         HostRoutes {
             ipv4: false,
             ipv6: false,
@@ -199,6 +200,7 @@ async fn check_published_port_with_activation(
         7,
         microsandbox_types::DeploymentProfile::SingleTenant,
         &MultiTenantConfig::default(),
+        HostIntegrations::default(),
         HostRoutes {
             ipv4: false,
             ipv6: false,

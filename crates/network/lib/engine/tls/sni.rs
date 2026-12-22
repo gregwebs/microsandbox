@@ -117,7 +117,14 @@ fn parse_sni_extension(data: &[u8], first_name_only: bool) -> Option<String> {
             if server_name.is_some() {
                 return None;
             }
-            server_name = Some(String::from_utf8(name.to_vec()).ok()?);
+            let name = String::from_utf8(name.to_vec()).ok()?;
+            if name
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+            {
+                return None;
+            }
+            server_name = Some(name);
             if first_name_only {
                 return server_name;
             }
@@ -222,6 +229,16 @@ mod tests {
     fn extract_sni_from_client_hello() {
         let hello = build_client_hello("example.com");
         assert_eq!(extract_sni(&hello), Some("example.com".to_string()));
+    }
+
+    #[test]
+    fn extract_sni_rejects_controls_and_whitespace() {
+        assert_eq!(
+            extract_sni(&build_client_hello("evil.test\r\nheader")),
+            None
+        );
+        assert_eq!(extract_sni(&build_client_hello("evil\ttest")), None);
+        assert_eq!(extract_sni(&build_client_hello("evil test")), None);
     }
 
     #[test]

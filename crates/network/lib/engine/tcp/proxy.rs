@@ -26,6 +26,7 @@ use crate::engine::secrets::config::SecretsConfigExt;
 use crate::engine::tls::proxy::TlsProxy;
 use crate::engine::tls::sni;
 use crate::engine::tls::state::TlsState;
+use crate::extensions::{NetworkExtensions, OutboundProtocol};
 use crate::netstack::shared::SharedState;
 use crate::policy::handle::NetworkPolicyHandle;
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
@@ -96,6 +97,7 @@ pub(crate) struct TcpProxy {
     tls_state: Option<Arc<TlsState>>,
     strict: bool,
     proxy_connect: Arc<ProxyConnectState>,
+    extensions: NetworkExtensions,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
     dns_forwarder: DnsForwarderHandle,
 }
@@ -168,6 +170,7 @@ impl TcpProxy {
         tls_state: Option<Arc<TlsState>>,
         strict: bool,
         proxy_connect: Arc<ProxyConnectState>,
+        extensions: NetworkExtensions,
         outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
         dns_forwarder: DnsForwarderHandle,
     ) -> Self {
@@ -184,6 +187,7 @@ impl TcpProxy {
             tls_state,
             strict,
             proxy_connect,
+            extensions,
             outbound_proxy,
             dns_forwarder,
         }
@@ -219,6 +223,7 @@ impl TcpProxy {
             tls_state,
             strict,
             proxy_connect,
+            extensions,
             outbound_proxy,
             dns_forwarder,
         } = self;
@@ -390,6 +395,7 @@ impl TcpProxy {
                 tls_state,
                 strict,
                 proxy_connect,
+                extensions.clone(),
                 outbound_proxy,
                 upstream,
                 dns_forwarder.clone(),
@@ -405,7 +411,15 @@ impl TcpProxy {
             Some(stream) => stream,
             None => {
                 connect_target
-                    .connect(&proxy_connect, &shared, outbound_proxy.as_deref())
+                    .connect(
+                        guest_dst,
+                        sni.as_deref(),
+                        OutboundProtocol::Tcp,
+                        &extensions,
+                        &proxy_connect,
+                        &shared,
+                        outbound_proxy.clone(),
+                    )
                     .await?
             }
         };
@@ -483,6 +497,7 @@ impl TcpProxy {
                 tls_state,
                 strict,
                 proxy_connect,
+                extensions.clone(),
                 outbound_proxy,
                 Some(proxy_stream),
                 dns_forwarder.clone(),
@@ -705,6 +720,7 @@ impl TcpProxy {
                 tls_state,
                 strict,
                 proxy_connect,
+                extensions.clone(),
                 outbound_proxy,
                 Some(proxy_stream),
                 dns_forwarder.clone(),
@@ -762,6 +778,7 @@ pub fn spawn_tcp_proxy(
         tls_state,
         strict,
         proxy_connect,
+        NetworkExtensions::default(),
         outbound_proxy,
         dns_forwarder,
     );
@@ -798,6 +815,7 @@ async fn handle_connect_tunnel(
     tls_state: Arc<TlsState>,
     strict: bool,
     proxy_connect: Arc<ProxyConnectState>,
+    extensions: NetworkExtensions,
     outbound_proxy: Option<Arc<ResolvedOutboundProxy>>,
     preconnected_proxy: Option<TcpStream>,
     dns_forwarder: DnsForwarderHandle,
@@ -821,7 +839,15 @@ async fn handle_connect_tunnel(
         Some(stream) => stream,
         None => {
             proxy_target
-                .connect(&proxy_connect, &shared, outbound_proxy.as_deref())
+                .connect(
+                    guest_dst,
+                    None,
+                    OutboundProtocol::Tcp,
+                    &extensions,
+                    &proxy_connect,
+                    &shared,
+                    outbound_proxy,
+                )
                 .await?
         }
     };
@@ -928,6 +954,7 @@ async fn handle_connect_tunnel(
         policy_handle,
         strict,
         proxy_connect,
+        extensions,
         // The outbound proxy was already applied to the supplied stream.
         None,
         dns_forwarder,
@@ -1564,7 +1591,15 @@ mod tests {
         let shared = SharedState::new(4);
         let proxy_connect = ProxyConnectState::new();
         let mut stream = UpstreamTcpTarget::direct(addr)
-            .connect(&proxy_connect, &shared, None)
+            .connect(
+                addr,
+                None,
+                OutboundProtocol::Tcp,
+                &NetworkExtensions::default(),
+                &proxy_connect,
+                &shared,
+                None,
+            )
             .await
             .unwrap();
         stream.write_all(b"hello").await.unwrap();
@@ -1646,6 +1681,7 @@ mod tests {
             tls_state,
             false,
             proxy_connect.clone(),
+            NetworkExtensions::default(),
             Some(Arc::new(outbound_proxy)),
             None,
             tokio::sync::watch::channel(None).1,
@@ -1871,6 +1907,7 @@ mod tests {
                 None,
                 false,
                 status.clone(),
+                NetworkExtensions::default(),
                 None,
                 tokio::sync::watch::channel(None).1,
             )
@@ -2645,6 +2682,7 @@ mod tests {
             Some(intercepting_tls_state()),
             false,
             Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -2722,6 +2760,7 @@ mod tests {
             None,
             false,
             proxy_connect,
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -2976,6 +3015,7 @@ mod tests {
             None,
             strict,
             Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         );
@@ -3016,6 +3056,7 @@ mod tests {
             None,
             false,
             Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -3093,6 +3134,7 @@ mod tests {
             None,
             false,
             Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         );
@@ -3155,6 +3197,7 @@ mod tests {
             None,
             false,
             Arc::clone(&proxy_connect),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         );
@@ -3246,6 +3289,7 @@ mod tests {
                 None,
                 strict,
                 Arc::new(ProxyConnectState::new()),
+                NetworkExtensions::default(),
                 None,
                 tokio::sync::watch::channel(None).1,
             );
@@ -3309,6 +3353,7 @@ mod tests {
             None,
             false,
             Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -3643,6 +3688,7 @@ mod tests {
             None,
             true,
             proxy_connect.clone(),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -3687,6 +3733,7 @@ mod tests {
             None,
             true,
             proxy_connect.clone(),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -3818,6 +3865,7 @@ mod tests {
                 None,
                 true,
                 proxy_connect,
+                NetworkExtensions::default(),
                 None,
                 tokio::sync::watch::channel(None).1,
             )
@@ -3869,6 +3917,7 @@ mod tests {
             None,
             false,
             Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -3907,6 +3956,7 @@ mod tests {
             None,
             true,
             Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -3951,6 +4001,7 @@ mod tests {
             None,
             true,
             Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -3999,6 +4050,7 @@ mod tests {
             None,
             true,
             Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -4101,6 +4153,7 @@ mod tests {
             None,
             false,
             proxy_connect,
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -4177,6 +4230,7 @@ mod tests {
             None,
             false,
             proxy_connect,
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -4284,6 +4338,7 @@ mod tests {
             None,
             false,
             proxy_connect,
+            NetworkExtensions::default(),
             None,
             tokio::sync::watch::channel(None).1,
         )
@@ -4349,6 +4404,7 @@ mod tests {
                 None,
                 false,
                 proxy_connect,
+                NetworkExtensions::default(),
                 None,
                 tokio::sync::watch::channel(None).1,
             )
@@ -4493,6 +4549,7 @@ mod tests {
                 non_intercepting_tls_state(),
                 true,
                 Arc::clone(&proxy_connect),
+                NetworkExtensions::default(),
                 None,
                 None,
                 tokio::sync::watch::channel(None).1,

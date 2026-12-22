@@ -21,12 +21,14 @@ use microsandbox_types::{
 };
 use msb_krun::backends::net::NetBackend;
 
-use crate::config::{ConnectionLimit, IpFamilies, MultiTenantConfig, ResolvedNetworkConfig};
+pub use crate::config::MultiTenantConfig;
+use crate::config::{ConnectionLimit, IpFamilies, ResolvedNetworkConfig};
 use crate::dns::Nameserver;
 use crate::engine::tls::state::{TlsState, TlsStateError};
+use crate::extensions::NetworkExtensions;
 use crate::netstack::{
     backend::SmoltcpBackend,
-    poll::{self, GatewayIps, PollLoopConfig},
+    poll::{self, GatewayIps, PollLoopConfig, PollLoopHost},
     shared::{DEFAULT_QUEUE_CAPACITY, SharedState},
 };
 use crate::policy::handle::NetworkPolicyHandle;
@@ -95,6 +97,9 @@ pub struct SmoltcpNetwork {
     // Live-swappable tenant policy view shared with the poll loop, proxies, DNS forwarder and
     // publisher. The platform floor is separate and unreachable from here.
     network_policy: NetworkPolicyHandle,
+
+    // Host-local extension adapters, threaded into the poll loop.
+    extensions: NetworkExtensions,
 }
 
 #[derive(Clone, Default)]
@@ -105,6 +110,77 @@ struct HostRoutes {
     host_ipv4_networks: Vec<Ipv4Network>,
     host_ipv6: Vec<Ipv6Addr>,
     host_ipv6_networks: Vec<Ipv6Network>,
+}
+
+/// Host-local integrations that are never part of serialized configuration.
+///
+/// Everything here is installed by the host process for one sandbox and is
+/// deliberately absent by default, so [`SmoltcpNetwork::new`] keeps upstream's
+/// signature and meaning. One value type rather than one constructor per
+/// feature: these extras are orthogonal and all optional.
+#[derive(Default)]
+pub struct HostIntegrations {
+    /// Outbound-connection and authorized-request extension adapters.
+    pub extensions: NetworkExtensions,
+}
+
+impl HostIntegrations {
+    /// Install the ambient host HTTP `CONNECT` proxy, if the environment sets
+    /// one and no explicit configuration takes precedence.
+    ///
+    /// An explicit `outbound_proxy` (the guest's SOCKS proxy) wins over an
+    /// ambient `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`: the two are distinct
+    /// mechanisms, and silently replacing configured SOCKS egress with an
+    /// ambient HTTP proxy would ignore explicit configuration. A caller that
+    /// has already installed its own outbound extension also wins.
+    pub fn with_ambient_host_proxy(mut self, explicit_outbound_proxy: bool) -> Self {
+        let connector = crate::engine::host_proxy::HostHttpProxyConnector::from_env();
+        if explicit_outbound_proxy && connector.is_some() {
+            tracing::info!(
+                "explicit outbound_proxy configured; ignoring the ambient host HTTP proxy"
+            );
+            return self;
+        }
+        self.extensions = install_host_proxy_extension(self.extensions, connector);
+        self
+    }
+
+    /// Testable core of [`Self::with_ambient_host_proxy`].
+    #[cfg(test)]
+    fn with_host_proxy(
+        mut self,
+        connector: Option<crate::engine::host_proxy::HostHttpProxyConnector>,
+        explicit_outbound_proxy: bool,
+    ) -> Self {
+        if explicit_outbound_proxy {
+            return self;
+        }
+        self.extensions = install_host_proxy_extension(self.extensions, connector);
+        self
+    }
+}
+
+fn install_host_proxy_extension(
+    extensions: NetworkExtensions,
+    host_proxy: Option<crate::engine::host_proxy::HostHttpProxyConnector>,
+) -> NetworkExtensions {
+    let Some(host_proxy) = host_proxy else {
+        return extensions;
+    };
+    if extensions.outbound().is_some() {
+        tracing::debug!(
+            "caller-installed outbound connection extension takes precedence over host HTTP proxy"
+        );
+        return extensions;
+    }
+    let (https, http) = host_proxy.endpoint_displays();
+    tracing::info!(
+        https = ?https,
+        http = ?http,
+        no_proxy_configured = host_proxy.has_no_proxy_rules(),
+        "guest egress will use the host HTTP proxy"
+    );
+    extensions.with_outbound(Arc::new(host_proxy))
 }
 
 /// Errors that prevent the smoltcp network from being created safely.
@@ -322,11 +398,29 @@ impl SmoltcpNetwork {
         deployment_profile: DeploymentProfile,
         multi_tenant: &MultiTenantConfig,
     ) -> Result<Self, NetworkInitError> {
+        Self::with_host(
+            config,
+            slot,
+            deployment_profile,
+            multi_tenant,
+            HostIntegrations::default(),
+        )
+    }
+
+    /// Create the backend with host-local integrations installed.
+    pub fn with_host(
+        config: ResolvedNetworkConfig,
+        slot: u16,
+        deployment_profile: DeploymentProfile,
+        multi_tenant: &MultiTenantConfig,
+        host: HostIntegrations,
+    ) -> Result<Self, NetworkInitError> {
         Self::build(
             config,
             slot,
             deployment_profile,
             multi_tenant,
+            host,
             HostRoutes::detect(),
         )
     }
@@ -336,6 +430,7 @@ impl SmoltcpNetwork {
         slot: u16,
         deployment_profile: DeploymentProfile,
         multi_tenant: &MultiTenantConfig,
+        host: HostIntegrations,
         host_routes: HostRoutes,
     ) -> Result<Self, NetworkInitError> {
         enforce_deployment_profile(&mut config, deployment_profile, multi_tenant)?;
@@ -478,6 +573,7 @@ impl SmoltcpNetwork {
             tls_state,
             secrets,
             network_policy,
+            extensions: host.extensions,
         })
     }
 
@@ -571,6 +667,7 @@ impl SmoltcpNetwork {
         let secrets = self.secrets.clone();
         let activation_gate = self.activation_gate.take();
         let outbound_proxy = self.config.outbound_proxy().cloned().map(Arc::new);
+        let host_extensions = self.extensions.clone();
 
         self.poll_handle = Some(
             std::thread::Builder::new()
@@ -599,6 +696,9 @@ impl SmoltcpNetwork {
                         tokio_handle,
                         secrets,
                         outbound_proxy,
+                        PollLoopHost {
+                            extensions: host_extensions.clone(),
+                        },
                     );
                 })
                 .expect("failed to spawn smoltcp poll thread"),
@@ -1026,6 +1126,7 @@ mod tests {
             7,
             DeploymentProfile::SingleTenant,
             &MultiTenantConfig::default(),
+            HostIntegrations::default(),
             routes(true, true),
         )
         .unwrap();
@@ -1039,6 +1140,7 @@ mod tests {
                 slot,
                 DeploymentProfile::SingleTenant,
                 &MultiTenantConfig::default(),
+                HostIntegrations::default(),
                 routes(true, true),
             )
             .unwrap()
@@ -1061,6 +1163,7 @@ mod tests {
                 8,
                 DeploymentProfile::SingleTenant,
                 &MultiTenantConfig::default(),
+                HostIntegrations::default(),
                 routes(true, true),
             )
             .unwrap();
@@ -1078,6 +1181,7 @@ mod tests {
             0,
             DeploymentProfile::SingleTenant,
             &MultiTenantConfig::default(),
+            HostIntegrations::default(),
             routes(true, false),
         )
         .unwrap();
@@ -1411,6 +1515,7 @@ mod tests {
             0,
             DeploymentProfile::SingleTenant,
             &MultiTenantConfig::default(),
+            HostIntegrations::default(),
             routes(true, false),
         )
         .unwrap();
@@ -1432,6 +1537,7 @@ mod tests {
             0,
             DeploymentProfile::SingleTenant,
             &MultiTenantConfig::default(),
+            HostIntegrations::default(),
             routes(true, true),
         )
         .unwrap();
@@ -1452,6 +1558,7 @@ mod tests {
             0,
             DeploymentProfile::SingleTenant,
             &MultiTenantConfig::default(),
+            HostIntegrations::default(),
             routes(true, false),
         )
         .unwrap();
@@ -1467,6 +1574,7 @@ mod tests {
             0,
             DeploymentProfile::SingleTenant,
             &MultiTenantConfig::default(),
+            HostIntegrations::default(),
             routes(false, true),
         )
         .unwrap();
@@ -1487,6 +1595,7 @@ mod tests {
             0,
             DeploymentProfile::SingleTenant,
             &MultiTenantConfig::default(),
+            HostIntegrations::default(),
             routes(true, false),
         )
         .unwrap();
@@ -1578,6 +1687,7 @@ mod tests {
                 7,
                 profile,
                 &MultiTenantConfig::default(),
+                HostIntegrations::default(),
                 host_routes,
             )
             .unwrap();
@@ -1604,6 +1714,7 @@ mod tests {
             0,
             DeploymentProfile::SingleTenant,
             &MultiTenantConfig::default(),
+            HostIntegrations::default(),
             routes(false, false),
         )
         .unwrap();
@@ -1621,6 +1732,7 @@ mod tests {
             7,
             DeploymentProfile::SingleTenant,
             &MultiTenantConfig::default(),
+            HostIntegrations::default(),
             routes(true, true),
         )
         .unwrap();
@@ -1642,6 +1754,7 @@ mod tests {
             0,
             DeploymentProfile::SingleTenant,
             &MultiTenantConfig::default(),
+            HostIntegrations::default(),
             routes(false, false),
         )
         .unwrap();
@@ -1663,6 +1776,7 @@ mod tests {
                 0,
                 DeploymentProfile::MultiTenant,
                 &MultiTenantConfig::default(),
+                HostIntegrations::default(),
                 routes(true, false),
             );
             assert!(net.is_ok(), "large explicit cap should allow startup");
@@ -1690,6 +1804,7 @@ mod tests {
             0,
             DeploymentProfile::SingleTenant,
             &MultiTenantConfig::default(),
+            HostIntegrations::default(),
             routes(true, false),
         ) {
             Ok(_) => panic!("empty rate limiter should fail"),
@@ -1703,5 +1818,16 @@ mod tests {
                 source: RateLimitConfigError::EmptyLimiter,
             }
         ));
+    }
+
+    #[test]
+    fn ambient_host_proxy_is_installed_only_without_explicit_config() {
+        let connector = crate::engine::host_proxy::HostHttpProxyConnector::from_url(
+            "http://proxy.example:3128",
+        );
+        let installed = HostIntegrations::default().with_host_proxy(connector.clone(), false);
+        assert!(installed.extensions.outbound().is_some());
+        let skipped = HostIntegrations::default().with_host_proxy(connector, true);
+        assert!(skipped.extensions.outbound().is_none());
     }
 }

@@ -2898,11 +2898,15 @@ fn build_vm(
             .map_err(|err| RuntimeError::Custom(format!("invalid network secrets: {err}")))?;
         let rate_limiters = to_krun_network_rate_limiters(vm.network.config());
 
-        let mut network = SmoltcpNetwork::new(
+        let mut network = SmoltcpNetwork::with_host(
             vm.network.clone(),
             vm.sandbox_slot,
             vm.deployment_profile,
             &vm.multi_tenant,
+            microsandbox_network::network::HostIntegrations::default()
+                // Explicit `outbound_proxy` (SOCKS) wins over an ambient
+                // `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` host HTTP proxy.
+                .with_ambient_host_proxy(vm.network.config().outbound_proxy.is_some()),
         )
         .map_err(|err| RuntimeError::Custom(format!("initialize network: {err}")))?;
 
