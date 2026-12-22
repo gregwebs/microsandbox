@@ -468,4 +468,3 @@ fn hostless_stream_denial_reports_the_destination_whatever_the_policy() {
         });
     }
 }
-

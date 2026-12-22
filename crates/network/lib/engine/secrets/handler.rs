@@ -4322,8 +4322,8 @@ fn detect_blocking_action_with_tail(
 
     let scan;
     let mut fragments = Vec::new();
-    let headers = std::str::from_utf8(skip_leading_empty_http_lines(headers.as_bytes()))
-        .unwrap_or(headers);
+    let headers =
+        std::str::from_utf8(skip_leading_empty_http_lines(headers.as_bytes())).unwrap_or(headers);
     let summary = if matches!(protocol, RequestProtocol::Http1)
         && !headers.is_empty()
         && !is_scoped_fragment_location(location_hint)
