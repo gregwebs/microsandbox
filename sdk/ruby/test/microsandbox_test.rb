@@ -401,12 +401,17 @@ end
 
 class ProxyFromEnvTest < Test::Unit::TestCase
   def test_create_accepts_proxy_from_env_keyword
-    # Parse-time acceptance is observable because the runtime never launches:
-    # both explicit values reach the builder, and the failure is the ordinary
-    # runtime/detection error rather than an unknown keyword.
+    # Parse-time acceptance is observable because an invalid CPU count fails
+    # validation before any runtime launch: both explicit values reach the
+    # builder, and the failure is a config error rather than an unknown keyword.
     [true, false, nil].each do |value|
-      error = assert_raise(Microsandbox::Error) do
-        Microsandbox::Sandbox.create("ruby-ambient", image: "alpine", proxy_from_env: value)
+      error = assert_raise_kind_of(Microsandbox::Error) do
+        Microsandbox::Sandbox.create(
+          "ruby-ambient",
+          image: "alpine",
+          cpus: 0,
+          proxy_from_env: value
+        )
       end
       refute_match(/unknown keyword/i, error.message)
     end
