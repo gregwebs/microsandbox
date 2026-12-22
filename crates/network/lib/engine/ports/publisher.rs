@@ -451,7 +451,7 @@ impl PortPublisher {
     /// Listeners are only spawned when at least one of `guest_ipv4` /
     /// `guest_ipv6` is `Some`; published ports need a smoltcp dial target.
     /// Each TCP listener task gates accepted connections through the
-    /// supplied [`NetworkPolicy`]'s `evaluate_ingress` before queuing
+    /// supplied [`crate::policy::NetworkPolicy`]'s `evaluate_ingress` before queuing
     /// them; rejected connections drop with TCP RST (zero-linger) so
     /// the peer observes `ECONNRESET`.
     #[allow(clippy::too_many_arguments)]
