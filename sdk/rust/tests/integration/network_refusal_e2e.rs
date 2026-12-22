@@ -11,7 +11,7 @@
 //! attribute marks them `#[ignore]`, so plain `cargo test --workspace`
 //! skips them. Run them via:
 //!
-//!     cargo nextest run -p microsandbox --test network_refusal_e2e --run-ignored=only
+//!     cargo nextest run -p microsandbox --test integration --run-ignored=only -E 'test(network_refusal_e2e)'
 //!
 //! Set `MSB_TEST_ISOLATE_HOME=1` (CI does this) to give each test its
 //! own `~/.microsandbox` so they can run in parallel without sharing
@@ -36,7 +36,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-#[path = "support/refusal_log.rs"]
+#[path = "../support/refusal_log.rs"]
 mod refusal_log;
 
 use refusal_log::RefusalLog;
@@ -148,7 +148,7 @@ async fn create_sandbox(name: &str, policy: NetworkPolicy) -> Sandbox {
         .expect("create sandbox");
     sandbox
         .fs()
-        .write(PROBE, include_str!("fixtures/refusal_probe.py"))
+        .write(PROBE, include_str!("../fixtures/refusal_probe.py"))
         .await
         .expect("upload refusal probe");
     sandbox

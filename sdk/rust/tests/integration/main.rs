@@ -23,6 +23,8 @@ mod exec_limits_live;
 mod flat_rootfs_e2e;
 #[cfg(unix)]
 mod guest_memory_overcommit;
+#[cfg(all(feature = "local", feature = "net"))]
+mod header_credential_e2e;
 #[cfg(feature = "net")]
 mod host_access;
 #[cfg(feature = "net")]
@@ -37,6 +39,8 @@ mod log_stream_e2e;
 mod long_sandbox_name;
 #[cfg(feature = "net")]
 mod network_ports;
+#[cfg(all(feature = "local", feature = "net"))]
+mod network_refusal_e2e;
 #[cfg(all(feature = "local", any(unix, windows)))]
 mod oci_upper_lock_live;
 #[cfg(feature = "net")]

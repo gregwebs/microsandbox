@@ -27,7 +27,7 @@
 //! # 2. Run this test against the freshly built binary:
 //! MSB_PATH="$PWD/build/msb-dev" \
 //! MSB_LIBKRUNFW_PATH="$PWD/build/libkrunfw.5.dylib" \
-//!   cargo test -p microsandbox --test header_credential_e2e \
+//!   cargo test -p microsandbox --test integration header_credential_e2e \
 //!     -- --ignored --nocapture --test-threads=1
 //! ```
 //!
