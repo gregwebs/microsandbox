@@ -4,6 +4,8 @@
 mod attach_burst;
 #[cfg(unix)]
 mod attach_output;
+#[cfg(all(feature = "local", feature = "net"))]
+mod auto_publish_idle;
 mod bulk_limits;
 mod child_reaping;
 mod create_from_spec;
