@@ -19,6 +19,8 @@ mod eager_lifecycle_live;
 mod exec_limits;
 mod exec_limits_live;
 mod flat_rootfs_e2e;
+#[cfg(unix)]
+mod guest_memory_overcommit;
 #[cfg(feature = "net")]
 mod host_access;
 #[cfg(feature = "net")]
