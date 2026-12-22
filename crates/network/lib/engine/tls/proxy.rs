@@ -994,6 +994,9 @@ async fn flush_to_guest(
 // Tests
 //--------------------------------------------------------------------------------------------------
 #[cfg(test)]
+// Some ported helper types are used only by tests not restored in this
+// commit; keep them for the follow-up suite rather than dropping coverage.
+#[allow(dead_code)]
 mod tests {
     use std::io;
     use std::net::SocketAddr;

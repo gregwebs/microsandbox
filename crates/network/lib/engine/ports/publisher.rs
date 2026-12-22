@@ -24,6 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::AbortHandle;
 
 use crate::config::{ConnectionLimit, PortProtocol, PublishedPort, TcpAcceptQueueSize};
 use crate::netstack::shared::SharedState;
@@ -74,6 +75,12 @@ const UDP_EPHEMERAL_PORT_START: u16 = 49152;
 /// Number of usable ephemeral ports from [`UDP_EPHEMERAL_PORT_START`] through `u16::MAX`.
 const UDP_EPHEMERAL_PORT_COUNT: usize =
     (u16::MAX as usize) - (UDP_EPHEMERAL_PORT_START as usize) + 1;
+
+/// Initial backoff after an `accept()` failure in [`run_accept_loop`].
+const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(10);
+
+/// Cap on the exponential backoff between `accept()` failures.
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -131,8 +138,22 @@ pub struct PortPublisher {
     inbound_rx: mpsc::Receiver<InboundConnection>,
     /// FIFO head retained while all active connection slots are occupied.
     pending_inbound: Option<InboundConnection>,
-    /// Held to keep the channel open (listener tasks hold clones).
-    _inbound_tx: InboundSender,
+    /// Listener handoff and shared admission budget; cloned into every
+    /// spawned accept task. Also keeps the channel open.
+    inbound_tx: InboundSender,
+    /// Network policy handle used to gate runtime-added listeners' ingress.
+    policy: NetworkPolicyHandle,
+    /// Configured inbound TCP connection limit for runtime-added listeners.
+    inbound_limit: ConnectionLimit,
+    /// Runtime add/remove command receiver. `SmoltcpNetwork` owns the
+    /// matching sender (`port_handle()`), so callers can add/remove host
+    /// listeners at runtime (auto-publish) without the publisher owning the
+    /// sender lifetime. Drained at the head of each [`PortPublisher::accept_inbound`] tick.
+    cmd_rx: mpsc::UnboundedReceiver<PortCommand>,
+    /// Per-runtime-listener `AbortHandle`, keyed by `(host_bind, host_port)`,
+    /// so [`PortCommand::Remove`] can stop the accept loop. Boot-time
+    /// `--publish` listeners are not tracked here (they are never removed).
+    listener_handles: HashMap<(IpAddr, u16), AbortHandle>,
     /// Tracked inbound connections (smoltcp socket → relay state).
     connections: Vec<InboundRelay>,
     /// Guest IP that inbound connections are dialed to. Prefers IPv4 (the
@@ -156,6 +177,40 @@ pub struct PortPublisher {
     last_capacity_warning: Option<Instant>,
     /// UDP published-port routes, keyed by guest-side port.
     udp_routes: PublishedUdpRoutes,
+}
+
+/// Runtime command sent to a live [`PortPublisher`] from outside the smoltcp
+/// poll thread, on the unbounded channel returned by
+/// [`crate::network::SmoltcpNetwork::port_handle`]. Processed at the head of
+/// each [`PortPublisher::accept_inbound`] tick. Used by the auto-publish loop
+/// to mirror guest LISTEN sockets onto host listeners as they appear.
+///
+/// `Add` carries a pre-bound listener (not a `host_bind + host_port` pair) so
+/// the caller picks its own bind strategy and knows the final port up front —
+/// useful for the auto-publish loop, which needs to emit a precise mapping
+/// back to the SDK. Static `--publish` ports at boot bypass this channel.
+#[derive(Debug)]
+pub enum PortCommand {
+    /// Take ownership of a host TCP listener and forward each accepted
+    /// connection into the guest at `guest_port`.
+    Add {
+        /// Pre-bound host TCP listener.
+        listener: TcpListener,
+        /// Bookkeeping key — `(host_bind, host_port)` from the listener's
+        /// `local_addr()` at bind time. A later `Remove` matches on this.
+        key: (IpAddr, u16),
+        /// Guest port to dial via smoltcp on each accepted connection.
+        guest_port: u16,
+    },
+    /// Stop the listener at `(host_bind, host_port)` if any. In-flight
+    /// connections keep draining on their smoltcp sockets; only the accept
+    /// loop stops.
+    Remove {
+        /// Host bind address of the listener to stop.
+        host_bind: IpAddr,
+        /// Host port of the listener to stop.
+        host_port: u16,
+    },
 }
 
 /// An accepted host-side connection waiting to be wired to the guest.
@@ -410,6 +465,7 @@ impl PortPublisher {
         policy: NetworkPolicyHandle,
         shared: Arc<SharedState>,
         tokio_handle: &tokio::runtime::Handle,
+        cmd_rx: mpsc::UnboundedReceiver<PortCommand>,
     ) -> Self {
         let inbound_limit = max_inbound_tcp_connections.unwrap_or(ConnectionLimit::Unlimited);
         // Include still-unused active slots: a cold burst must not exhaust the
@@ -441,7 +497,7 @@ impl PortPublisher {
             ephemeral_port.clone(),
             gateway_mac,
             guest_mac,
-            policy,
+            policy.clone(),
             shared,
             tokio_handle,
         );
@@ -449,7 +505,11 @@ impl PortPublisher {
         Self {
             inbound_rx,
             pending_inbound: None,
-            _inbound_tx: inbound_tx,
+            inbound_tx,
+            policy,
+            inbound_limit,
+            cmd_rx,
+            listener_handles: HashMap::new(),
             connections: Vec::new(),
             guest_ip,
             guest_ipv4,
@@ -463,6 +523,63 @@ impl PortPublisher {
         }
     }
 
+    /// Apply one runtime [`PortCommand`]. Called from `accept_inbound` so
+    /// spawn/abort runs on the poll loop's tokio handle.
+    fn apply_command(
+        &mut self,
+        cmd: PortCommand,
+        shared: &Arc<SharedState>,
+        tokio_handle: &tokio::runtime::Handle,
+    ) {
+        match cmd {
+            PortCommand::Add {
+                listener,
+                key,
+                guest_port,
+            } => {
+                if self.guest_ip.is_none() {
+                    tracing::warn!(
+                        guest_port,
+                        "ignoring PortCommand::Add: guest has no IPv4 or IPv6 address",
+                    );
+                    return;
+                }
+                if self.listener_handles.contains_key(&key) {
+                    tracing::debug!(
+                        bind = %key.0,
+                        port = key.1,
+                        "PortCommand::Add: listener already present, ignoring",
+                    );
+                    return;
+                }
+                let handle = spawn_accept_task(
+                    listener,
+                    guest_port,
+                    self.inbound_tx.clone(),
+                    self.inbound_limit,
+                    self.policy.clone(),
+                    shared.clone(),
+                    tokio_handle,
+                );
+                self.listener_handles.insert(key, handle);
+            }
+            PortCommand::Remove {
+                host_bind,
+                host_port,
+            } => {
+                if let Some(handle) = self.listener_handles.remove(&(host_bind, host_port)) {
+                    handle.abort();
+                }
+            }
+        }
+    }
+
+    /// Snapshot of currently-active runtime-added listeners. For the
+    /// auto-publish loop's bookkeeping and tests.
+    pub fn active_listeners(&self) -> Vec<(IpAddr, u16)> {
+        self.listener_handles.keys().copied().collect()
+    }
+
     /// Accept queued inbound connections: create smoltcp sockets and
     /// initiate connections to the guest.
     ///
@@ -474,6 +591,13 @@ impl PortPublisher {
         shared: &Arc<SharedState>,
         tokio_handle: &tokio::runtime::Handle,
     ) {
+        // Apply pending runtime commands first so an Add becomes observable on
+        // the very next inbound_rx.try_recv() (no need to wait another tick),
+        // and a Remove takes effect even when there is no guest IP.
+        while let Ok(cmd) = self.cmd_rx.try_recv() {
+            self.apply_command(cmd, shared, tokio_handle);
+        }
+
         // No guest IP means listeners weren't spawned; the channel is empty
         // and there's nothing to do.
         let Some(guest_ip) = self.guest_ip else {
@@ -957,7 +1081,7 @@ fn reject_with_rst(stream: &TcpStream) {
 /// `TcpListener::bind`. That includes `SO_REUSEADDR` on Unix, so a listener can be re-created
 /// without waiting out `TIME_WAIT`, and deliberately not on Windows, where the option would let
 /// another socket bind over a port that is still in use.
-fn bind_listener(
+pub fn bind_listener(
     bind_addr: SocketAddr,
     backlog: TcpAcceptQueueSize,
 ) -> std::io::Result<TcpListener> {
@@ -994,11 +1118,78 @@ async fn tcp_listener_task(
     shared: Arc<SharedState>,
 ) -> std::io::Result<()> {
     log_published_port_listener("TCP", bind_addr, guest_port);
+    run_accept_loop(
+        listener,
+        guest_port,
+        inbound_limit,
+        inbound_tx,
+        policy,
+        shared,
+    )
+    .await;
+    Ok(())
+}
 
+/// Spawn an accept loop for a pre-bound `TcpListener` (a runtime-added
+/// listener from [`PortCommand::Add`]) and return its [`AbortHandle`] so
+/// [`PortCommand::Remove`] can stop it.
+fn spawn_accept_task(
+    listener: TcpListener,
+    guest_port: u16,
+    inbound_tx: InboundSender,
+    inbound_limit: ConnectionLimit,
+    policy: NetworkPolicyHandle,
+    shared: Arc<SharedState>,
+    tokio_handle: &tokio::runtime::Handle,
+) -> AbortHandle {
+    tokio_handle
+        .spawn(async move {
+            run_accept_loop(
+                listener,
+                guest_port,
+                inbound_limit,
+                inbound_tx,
+                policy,
+                shared,
+            )
+            .await;
+        })
+        .abort_handle()
+}
+
+/// Accept loop for an already-bound TCP listener: gate each connection
+/// through the policy's ingress evaluator and queue allowed connections.
+/// Returns when the publisher drops `inbound_tx`. `accept()` errors get
+/// capped exponential backoff (EMFILE/ENFILE/EBADF are sticky and would
+/// otherwise hot-spin); backoff resets on the next successful accept.
+async fn run_accept_loop(
+    listener: TcpListener,
+    guest_port: u16,
+    inbound_limit: ConnectionLimit,
+    inbound_tx: InboundSender,
+    policy: NetworkPolicyHandle,
+    shared: Arc<SharedState>,
+) {
+    let mut backoff = ACCEPT_BACKOFF_INITIAL;
     loop {
         let (stream, peer) = tokio::select! {
-            accepted = listener.accept() => accepted?,
-            _ = inbound_tx.tx.closed() => return Ok(()),
+            accepted = listener.accept() => match accepted {
+                Ok(pair) => {
+                    backoff = ACCEPT_BACKOFF_INITIAL;
+                    pair
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        ?backoff,
+                        "published port: accept failed, backing off"
+                    );
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+                    continue;
+                }
+            },
+            _ = inbound_tx.tx.closed() => return,
         };
 
         // Policy gate: peer source IP and the guest's listening port.
@@ -1006,11 +1197,7 @@ async fn tcp_listener_task(
             .load()
             .evaluate_ingress(peer, guest_port, Protocol::Tcp, &shared);
         if action.is_deny() {
-            tracing::debug!(
-                peer = %peer,
-                guest_port,
-                "ingress denied by policy; sending RST",
-            );
+            tracing::debug!(peer = %peer, guest_port, "ingress denied by policy; sending RST");
             reject_with_rst(&stream);
             drop(stream);
             continue;
@@ -1028,8 +1215,6 @@ async fn tcp_listener_task(
             break; // Publisher dropped.
         }
     }
-
-    Ok(())
 }
 
 /// UDP listener task: receives host datagrams, injects them into the guest,
@@ -1488,13 +1673,18 @@ mod tests {
             let guest = sockets.add(guest);
 
             let (inbound_tx, inbound_rx) = mpsc::channel(1);
+            let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
             let publisher = PortPublisher {
                 inbound_rx,
                 pending_inbound: None,
-                _inbound_tx: InboundSender {
+                inbound_tx: InboundSender {
                     tx: inbound_tx,
                     budget: None,
                 },
+                policy: NetworkPolicyHandle::new(NetworkPolicy::none()),
+                inbound_limit: ConnectionLimit::Unlimited,
+                cmd_rx,
+                listener_handles: HashMap::new(),
                 connections: Vec::new(),
                 guest_ip: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
                 guest_ipv4: Some(Ipv4Addr::LOCALHOST),
@@ -1553,7 +1743,7 @@ mod tests {
             }
             assert!(
                 queue_inbound_connection(
-                    &self.publisher._inbound_tx,
+                    &self.publisher.inbound_tx,
                     InboundConnection {
                         stream,
                         guest_port,
@@ -1674,6 +1864,7 @@ mod tests {
 
         for stalled in [false, true] {
             let mut network = TestNetwork::new(false);
+            let (_port_cmd_tx, port_cmd_rx) = mpsc::unbounded_channel();
             let mut publisher = PortPublisher::new(
                 BoundPublishedPorts::default(),
                 None,
@@ -1684,6 +1875,7 @@ mod tests {
                 NetworkPolicyHandle::new(NetworkPolicy::default()),
                 Arc::new(SharedState::new(4)),
                 &tokio::runtime::Handle::current(),
+                port_cmd_rx,
             );
             let mut socket = tcp::Socket::new(
                 tcp::SocketBuffer::new(vec![0; TCP_RX_BUF_SIZE]),
@@ -1992,9 +2184,9 @@ mod tests {
         let first = h.publisher.inbound_rx.try_recv().unwrap();
         let mut second_client = h.connect_host().await;
         let second = h.publisher.inbound_rx.try_recv().unwrap();
-        h.publisher._inbound_tx.tx.try_send(first).unwrap();
+        h.publisher.inbound_tx.tx.try_send(first).unwrap();
 
-        let sender = h.publisher._inbound_tx.clone();
+        let sender = h.publisher.inbound_tx.clone();
         let shared = h.shared.clone();
         let mut handoff =
             tokio::spawn(async move { queue_inbound_connection(&sender, second, &shared).await });
@@ -2030,7 +2222,7 @@ mod tests {
         let mut client = h.connect_host().await;
         let mut expired = h.publisher.inbound_rx.try_recv().unwrap();
         expired.deadline = Some(Instant::now());
-        h.publisher._inbound_tx.tx.try_send(expired).unwrap();
+        h.publisher.inbound_tx.tx.try_send(expired).unwrap();
 
         h.step().await;
 
@@ -2114,6 +2306,7 @@ mod tests {
     #[tokio::test]
     async fn cold_burst_uses_active_slots_before_exhausting_the_waiting_budget() {
         let mut h = Harness::new();
+        let (_port_cmd_tx, port_cmd_rx) = mpsc::unbounded_channel();
         h.publisher = PortPublisher::new(
             BoundPublishedPorts::default(),
             Some(ConnectionLimit::from(1)),
@@ -2124,6 +2317,7 @@ mod tests {
             NetworkPolicyHandle::new(NetworkPolicy::default()),
             h.shared.clone(),
             &tokio::runtime::Handle::current(),
+            port_cmd_rx,
         );
 
         // Accept the whole burst before the poll loop has admitted any client.
@@ -2380,6 +2574,7 @@ mod tests {
     async fn inbound_limit_controls_live_connections_and_unlimited() {
         for (configured, attempts) in [(Some(1), 3), (Some(3), 4), (Some(0), 3), (None, 257)] {
             let mut h = Harness::new();
+            let (_port_cmd_tx, port_cmd_rx) = mpsc::unbounded_channel();
             h.publisher = PortPublisher::new(
                 BoundPublishedPorts::default(),
                 configured.map(ConnectionLimit::from),
@@ -2390,6 +2585,7 @@ mod tests {
                 NetworkPolicyHandle::new(NetworkPolicy::default()),
                 h.shared.clone(),
                 &tokio::runtime::Handle::current(),
+                port_cmd_rx,
             );
             let cap = configured.filter(|&value| value != 0);
             let mut clients = Vec::new();
@@ -2809,13 +3005,18 @@ mod tests {
             }],
         );
 
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let publisher = PortPublisher {
             inbound_rx,
             pending_inbound: None,
-            _inbound_tx: InboundSender {
+            inbound_tx: InboundSender {
                 tx: inbound_tx,
                 budget: None,
             },
+            policy: NetworkPolicyHandle::new(NetworkPolicy::default()),
+            inbound_limit: ConnectionLimit::Unlimited,
+            cmd_rx,
+            listener_handles: HashMap::new(),
             connections: Vec::new(),
             guest_ip: Some(IpAddr::V4(guest_ip)),
             guest_ipv4: Some(guest_ip),
@@ -2861,13 +3062,18 @@ mod tests {
             }],
         );
 
+        let (_cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let publisher = PortPublisher {
             inbound_rx,
             pending_inbound: None,
-            _inbound_tx: InboundSender {
+            inbound_tx: InboundSender {
                 tx: inbound_tx,
                 budget: None,
             },
+            policy: NetworkPolicyHandle::new(NetworkPolicy::default()),
+            inbound_limit: ConnectionLimit::Unlimited,
+            cmd_rx,
+            listener_handles: HashMap::new(),
             connections: Vec::new(),
             guest_ip: Some(IpAddr::V4(guest_ip)),
             guest_ipv4: Some(guest_ip),
