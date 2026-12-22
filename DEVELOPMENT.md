@@ -372,6 +372,8 @@ Dispatch the **Release version bump** workflow (`.github/workflows/release-bump.
 
 The workflow then regenerates `Cargo.lock`, the shared `packages/package-lock.json`, and the SDK npm lockfile and opens a PR titled `chore: release vX.Y.Z`.
 
+`sdk/node-ts/package-lock.json` cannot resolve the `@superradcompany/microsandbox-*` platform sub-packages until they exist on npm, so a bump PR deliberately leaves those entries unresolved and `release.yml` regenerates them after publishing. The `TypeScript and Node Quality` job checks that the committed lockfile is in sync with `package.json` (and with any platform package npm already serves), so a stale lockfile cannot sit unnoticed again.
+
 `microsandbox-mcp` is versioned in its own repository (the `mcp/` submodule). Bump it there and advance the `mcp/` (and, when changed, `skills/`) submodule pointers in the release PR — `release.yml` publishes the pinned `microsandbox-mcp` version and requires it to match the release tag.
 
 ### 2. Tag and Release

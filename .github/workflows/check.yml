@@ -1313,6 +1313,25 @@ jobs:
         working-directory: packages
         run: npm ci && npm run build && npm run typecheck && npm test
 
+      # The Node build installs the committed lockfile, so it must resolve every
+      # platform package npm has published. `npm install --package-lock-only` is
+      # a no-op when the lock is in sync, so a diff here means package.json was
+      # bumped without regenerating the lock. Runs before the prune step below,
+      # which rewrites package.json and would make the check lie.
+      - name: Check Node SDK lockfile is in sync
+        working-directory: sdk/node-ts
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          if ! git diff --exit-code -- package-lock.json >/dev/null; then
+            echo "::error::sdk/node-ts/package-lock.json is out of sync with package.json"
+            git --no-pager diff -- package-lock.json
+            echo "Regenerate it with: (cd sdk/node-ts && npm install --package-lock-only --ignore-scripts)"
+            exit 1
+          fi
+
+      # `npm ci` installs the committed lockfile instead of re-resolving the
+      # manifest against the registry. The platform packages are pruned first
+      # because release-bump PRs reference versions that are not published yet.
       - name: Build Node SDK
         working-directory: sdk/node-ts
         run: |
