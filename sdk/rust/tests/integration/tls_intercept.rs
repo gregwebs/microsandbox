@@ -22,10 +22,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
-#[path = "../support/refusal_log.rs"]
-mod refusal_log;
-
-use refusal_log::RefusalLog;
+use crate::refusal_log::RefusalLog;
 
 //--------------------------------------------------------------------------------------------------
 // Constants

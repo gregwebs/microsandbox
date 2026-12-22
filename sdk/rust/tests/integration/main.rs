@@ -51,6 +51,9 @@ mod plain_http_secret;
 #[cfg(feature = "local")]
 mod portable_defaults_live;
 mod readonly_file_mount;
+#[cfg(feature = "net")]
+#[path = "../support/refusal_log.rs"]
+mod refusal_log;
 mod replace;
 mod retained_helpers_live;
 #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]

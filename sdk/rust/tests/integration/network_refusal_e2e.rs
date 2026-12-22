@@ -36,10 +36,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-#[path = "../support/refusal_log.rs"]
-mod refusal_log;
-
-use refusal_log::RefusalLog;
+use crate::refusal_log::RefusalLog;
 
 //--------------------------------------------------------------------------------------------------
 // Constants
