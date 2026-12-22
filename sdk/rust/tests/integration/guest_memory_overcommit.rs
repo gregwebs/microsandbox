@@ -770,7 +770,7 @@ async fn cleanup(name: &str) -> Result<(), String> {
         }
     }
 
-    match timeout(REMOVE_DEADLINE, handle.remove()).await {
+    match timeout(REMOVE_DEADLINE, Sandbox::remove(name)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => failures.push(format!("remove: {error}")),
         Err(_) => failures.push("remove: timed out".to_owned()),
