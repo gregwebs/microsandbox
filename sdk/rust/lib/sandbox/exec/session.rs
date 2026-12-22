@@ -1910,9 +1910,15 @@ pub(crate) mod agent {
                     let signal = codec::read_message(&mut peer).await.unwrap();
                     assert_eq!(signal.t, MessageType::ExecSignal);
                     assert_eq!(signal.payload::<ExecSignal>().unwrap().signal, 9);
-                    let exited =
-                        Message::with_payload(MessageType::ExecExited, id, &ExecExited { code: 0, signal: None })
-                            .unwrap();
+                    let exited = Message::with_payload(
+                        MessageType::ExecExited,
+                        id,
+                        &ExecExited {
+                            code: 0,
+                            signal: None,
+                        },
+                    )
+                    .unwrap();
                     codec::write_message(&mut peer, &exited).await.unwrap();
                     pump.await.unwrap();
                 })
@@ -2012,7 +2018,15 @@ pub(crate) mod agent {
             .await
             .unwrap();
             tx.send(
-                Message::with_payload(MessageType::ExecExited, 1, &ExecExited { code: 0, signal: None }).unwrap(),
+                Message::with_payload(
+                    MessageType::ExecExited,
+                    1,
+                    &ExecExited {
+                        code: 0,
+                        signal: None,
+                    },
+                )
+                .unwrap(),
             )
             .await
             .unwrap();
@@ -2118,9 +2132,15 @@ pub(crate) mod agent {
         }
 
         async fn guest_exited(peer: &mut tokio::io::DuplexStream, id: u32) {
-            let exited =
-                Message::with_payload(MessageType::ExecExited, id, &ExecExited { code: 0, signal: None })
-                    .unwrap();
+            let exited = Message::with_payload(
+                MessageType::ExecExited,
+                id,
+                &ExecExited {
+                    code: 0,
+                    signal: None,
+                },
+            )
+            .unwrap();
             codec::write_message(peer, &exited).await.unwrap();
         }
 

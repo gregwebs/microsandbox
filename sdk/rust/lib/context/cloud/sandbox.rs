@@ -3383,7 +3383,10 @@ mod tests {
                         let exited = Message::with_payload(
                             MessageType::ExecExited,
                             message.id,
-                            &ExecExited { code: 0, signal: None },
+                            &ExecExited {
+                                code: 0,
+                                signal: None,
+                            },
                         )
                         .unwrap();
                         if codec::write_message(&mut io, &exited).await.is_err() {

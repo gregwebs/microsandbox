@@ -3261,8 +3261,11 @@ async fn handle_message_with_charge(
                 .get_mut(&msg.id)
                 .and_then(ExecSession::take_completed_exit)
             {
-                let reply =
-                    Message::with_payload(MessageType::ExecExited, msg.id, &ExecExited { code, signal: None })?;
+                let reply = Message::with_payload(
+                    MessageType::ExecExited,
+                    msg.id,
+                    &ExecExited { code, signal: None },
+                )?;
                 codec::encode_to_buf(&reply, out_buf)?;
                 state.sessions.remove(&msg.id);
             }

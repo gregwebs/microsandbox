@@ -492,8 +492,7 @@ pub(super) fn apply_network_policy_replace(
 
     // Boot decodes the launch JSON's `network.policy` with this same `Deserialize`; reusing it
     // accepts a replacement exactly when that document would boot, and invents no new rules.
-    let decoded = serde_json::to_value(&policy)
-        .and_then(serde_json::from_value::<NetworkPolicy>);
+    let decoded = serde_json::to_value(&policy).and_then(serde_json::from_value::<NetworkPolicy>);
     let policy = match decoded {
         Ok(policy) => policy,
         Err(error) => {

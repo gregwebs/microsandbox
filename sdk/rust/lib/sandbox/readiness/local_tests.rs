@@ -181,8 +181,15 @@ async fn streaming_execution_pins_its_runtime_until_completion() {
     assert!(generation.upgrade().is_some());
     codec::write_message(
         &mut peer,
-        &Message::with_payload(MessageType::ExecExited, request.id, &ExecExited { code: 0, signal: None })
-            .unwrap(),
+        &Message::with_payload(
+            MessageType::ExecExited,
+            request.id,
+            &ExecExited {
+                code: 0,
+                signal: None,
+            },
+        )
+        .unwrap(),
     )
     .await
     .unwrap();
@@ -242,8 +249,15 @@ async fn existing_connection_uses_new_exec_defaults_after_an_independent_write()
 
     codec::write_message(
         &mut peer,
-        &Message::with_payload(MessageType::ExecExited, request.id, &ExecExited { code: 0, signal: None })
-            .unwrap(),
+        &Message::with_payload(
+            MessageType::ExecExited,
+            request.id,
+            &ExecExited {
+                code: 0,
+                signal: None,
+            },
+        )
+        .unwrap(),
     )
     .await
     .unwrap();
@@ -468,8 +482,15 @@ async fn ssh_client_retains_selected_run_and_reuses_its_existing_agent() {
         assert_eq!(request.t, MessageType::ExecRequest);
         codec::write_message(
             &mut peer,
-            &Message::with_payload(MessageType::ExecExited, request.id, &ExecExited { code: 0, signal: None })
-                .unwrap(),
+            &Message::with_payload(
+                MessageType::ExecExited,
+                request.id,
+                &ExecExited {
+                    code: 0,
+                    signal: None,
+                },
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
