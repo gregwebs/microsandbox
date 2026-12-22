@@ -774,7 +774,6 @@ mod tests {
             "a denied flow must never dial upstream"
         );
     }
-
     /// The route chosen at the SYN is stored on the connection and handed to the
     /// proxy task unchanged, and the legacy public entry point attaches none.
     #[tokio::test(start_paused = true)]

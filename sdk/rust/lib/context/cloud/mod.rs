@@ -317,10 +317,12 @@ impl RemoteContextBuilder {
     /// Omitted credentials and endpoint use `MSB_API_KEY` and `MSB_API_URL`.
     /// A missing or blank environment URL uses [`DEFAULT_CLOUD_API_URL`].
     pub fn build(self) -> MicrosandboxResult<RemoteContext> {
+        // Capture the ordinary environment defaults once for either supplied or loaded sources.
         let config = match self.config {
-            Some(config) => config,
-            None => Arc::new(BackendConfig::load()?),
+            Some(config) => Arc::try_unwrap(config).unwrap_or_else(|arc| (*arc).clone()),
+            None => BackendConfig::load()?,
         };
+        let config = Arc::new(config.capture_environment_defaults()?);
 
         config.require_backend(super::ContextKind::Remote, None)?;
         let url = self.url.unwrap_or_else(Self::environment_url);

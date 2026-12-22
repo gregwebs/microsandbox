@@ -916,6 +916,23 @@ impl SandboxRecord {
         }
     }
 
+    /// Re-run local restart admission against the persisted desired configuration.
+    ///
+    /// Callers that stop and start outside [`SandboxHandle::restart_with`] use this
+    /// before their first destructive step. It reads the saved configuration, not
+    /// the running snapshot or a re-captured host toggle, and performs no write.
+    #[doc(hidden)]
+    pub async fn preflight_local_restart(&self) -> MicrosandboxResult<()> {
+        #[cfg(feature = "local")]
+        if let Some(local) = self.backend.as_local() {
+            let config = self.config()?;
+            crate::runtime::launch_contract::validate_runtime_config(&config, local.config())
+                .await?;
+        }
+
+        Ok(())
+    }
+
     /// Restart this exact sandbox using default graceful options.
     pub async fn restart(&self) -> MicrosandboxResult<Sandbox> {
         self.restart_with(RestartOptions::default()).await

@@ -46,6 +46,7 @@ EXPECTED_KWARGS = [
     "network",
     "intercept_tls",
     "proxy",
+    "proxy_from_env",
     "secrets",
     "secret_defaults",
     "secret_violation_action",
