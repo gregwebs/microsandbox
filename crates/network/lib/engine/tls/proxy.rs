@@ -993,11 +993,15 @@ async fn flush_to_guest(
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
+
+    use futures::future::BoxFuture;
 
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use tokio::net::TcpListener;
@@ -1005,6 +1009,12 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
+    use crate::extensions::{
+        AuthorizedRouteRequestExtension, AuthorizedRouteRequestStream, AuthorizedTcpRoute,
+        OutboundConnectionExtension,
+    };
+    use crate::intercept::InterceptExtension;
+    use crate::intercept::config::{InterceptConfig, InterceptRule};
     use crate::secrets::config::{HostPattern, SecretEntry, SecretSubstitution};
     use crate::secrets::{config::SecretsConfig, handle::SecretsHandle};
     use microsandbox_types::TlsConfig;
@@ -1032,7 +1042,7 @@ mod tests {
         std::fs::write(&key_path, ca.key_pem()).unwrap();
         config.intercept_ca.cert_path = Some(cert_path);
         config.intercept_ca.key_path = Some(key_path);
-        let state = TlsState::new(config, secrets);
+        let state = TlsState::new(config, secrets, false);
         // Construction reads both files synchronously and retains the CA material in memory.
         std::fs::remove_dir_all(directory).unwrap();
         state.unwrap()
@@ -2421,5 +2431,344 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), check_http2)
             .await
             .unwrap();
+    }
+
+    type RecordedRoute = (SocketAddr, Option<String>, OutboundProtocol);
+
+    struct DirectRecordingConnector {
+        routes: Mutex<Vec<RecordedRoute>>,
+    }
+
+    impl OutboundConnectionExtension for DirectRecordingConnector {
+        fn connect<'a>(
+            &'a self,
+            route: AuthorizedTcpRoute,
+        ) -> BoxFuture<'a, io::Result<TcpStream>> {
+            self.routes.lock().unwrap().push((
+                route.guest_destination(),
+                route.server_name().map(ToOwned::to_owned),
+                route.protocol(),
+            ));
+            Box::pin(route.connect_direct())
+        }
+    }
+
+    struct RecordingRequestStream {
+        seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl AuthorizedRouteRequestStream for RecordingRequestStream {
+        fn process<'a>(&'a mut self, chunk: &'a [u8]) -> BoxFuture<'a, io::Result<RequestAction>> {
+            self.seen.lock().unwrap().push(chunk.to_vec());
+            Box::pin(async { Ok(RequestAction::ForwardCurrent) })
+        }
+    }
+
+    struct RecordingRequestExtension {
+        routes: Mutex<Vec<AuthorizedTlsRoute>>,
+        seen: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl AuthorizedRouteRequestExtension for RecordingRequestExtension {
+        fn open(
+            &self,
+            route: &AuthorizedTlsRoute,
+        ) -> Option<Box<dyn AuthorizedRouteRequestStream>> {
+            self.routes.lock().unwrap().push(route.clone());
+            Some(Box::new(RecordingRequestStream {
+                seen: self.seen.clone(),
+            }))
+        }
+    }
+
+    struct UninterestedRequestExtension(AtomicUsize);
+
+    impl AuthorizedRouteRequestExtension for UninterestedRequestExtension {
+        fn open(
+            &self,
+            _route: &AuthorizedTlsRoute,
+        ) -> Option<Box<dyn AuthorizedRouteRequestStream>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    #[test]
+    fn request_factory_can_bypass_unrelated_tls_routes() {
+        let extension = Arc::new(UninterestedRequestExtension(AtomicUsize::new(0)));
+        let stream = open_authorized_request_stream(
+            &NetworkExtensions::new().with_authorized_requests(extension.clone()),
+            "203.0.113.10:443".parse().unwrap(),
+            "example.com",
+            false,
+        );
+
+        assert!(stream.is_none());
+        assert_eq!(extension.0.load(Ordering::Relaxed), 1);
+        assert!(
+            open_authorized_request_stream(
+                &NetworkExtensions::default(),
+                "203.0.113.10:443".parse().unwrap(),
+                "example.com",
+                false,
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn intercept_relay_orders_route_factory_secret_substitution_and_upstream_flush() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls_state = test_tls_state(host_bound_secret_config());
+        let (upstream, upstream_request, server) = spawn_upstream_request_sink().await;
+        let guest_destination: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let connector = Arc::new(DirectRecordingConnector {
+            routes: Mutex::new(Vec::new()),
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let requests = Arc::new(RecordingRequestExtension {
+            routes: Mutex::new(Vec::new()),
+            seen: seen.clone(),
+        });
+        let (from_tx, from_rx) = mpsc::channel(4);
+        let (to_tx, mut to_rx) = mpsc::channel(4);
+        let mut client = guest_client(&tls_state);
+        send_client_tls_output(&mut client, &from_tx).await;
+        let relay = tokio::spawn(intercept_relay(
+            guest_destination,
+            UpstreamTcpTarget::direct(upstream),
+            "example.com",
+            true,
+            true,
+            true,
+            Vec::new(),
+            from_rx,
+            to_tx,
+            Arc::new(SharedState::new(4)),
+            tls_state,
+            Arc::new(ProxyConnectState::new()),
+            NetworkExtensions::new()
+                .with_outbound(connector.clone())
+                .with_authorized_requests(requests.clone()),
+            None,
+            None,
+        ));
+
+        complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
+        client
+            .writer()
+            .write_all(
+                b"GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer $MSB_KEY\r\n\r\n",
+            )
+            .unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+
+        // The sink receives this before guest FIN, proving production relay
+        // flushes the extension-approved plaintext upstream.
+        let upstream_request =
+            tokio::time::timeout(std::time::Duration::from_secs(5), upstream_request)
+                .await
+                .expect("upstream did not receive flushed request")
+                .unwrap();
+        assert!(
+            upstream_request
+                .windows(b"real-secret-value".len())
+                .any(|window| window == b"real-secret-value")
+        );
+        assert!(
+            !upstream_request
+                .windows(b"$MSB_KEY".len())
+                .any(|window| window == b"$MSB_KEY")
+        );
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            std::slice::from_ref(&upstream_request)
+        );
+        assert_eq!(
+            requests.routes.lock().unwrap().as_slice(),
+            &[AuthorizedTlsRoute::new(
+                guest_destination,
+                "example.com",
+                true
+            )]
+        );
+        assert_eq!(
+            connector.routes.lock().unwrap().as_slice(),
+            &[(
+                guest_destination,
+                Some("example.com".to_owned()),
+                OutboundProtocol::Tls,
+            )]
+        );
+
+        drop(from_tx);
+        relay.await.unwrap().unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    fn github_style_intercept_config() -> InterceptConfig {
+        InterceptConfig {
+            rules: vec![InterceptRule {
+                host: "example.com".into(),
+                method: "GET".into(),
+                path_prefix: "/allowed".into(),
+                dispatch_on_headers: false,
+            }],
+            hook: Some(vec!["/bin/cat".to_string()]),
+            max_request_bytes: 64 * 1024,
+        }
+    }
+
+    #[tokio::test]
+    async fn intercept_extension_refuses_unmatched_request_and_writes_nothing_upstream() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls_state = test_tls_state(SecretsConfig::default());
+        let (upstream, upstream_request, server) = spawn_upstream_request_sink().await;
+        let (from_tx, from_rx) = mpsc::channel(4);
+        let (to_tx, mut to_rx) = mpsc::channel(4);
+        let mut client = guest_client(&tls_state);
+        send_client_tls_output(&mut client, &from_tx).await;
+        let extensions = NetworkExtensions::new().with_authorized_requests(Arc::new(
+            InterceptExtension::new(github_style_intercept_config()),
+        ));
+        let relay = tokio::spawn(intercept_relay(
+            "203.0.113.10:443".parse().unwrap(),
+            UpstreamTcpTarget::direct(upstream),
+            "example.com",
+            false,
+            false,
+            false,
+            Vec::new(),
+            from_rx,
+            to_tx,
+            Arc::new(SharedState::new(4)),
+            tls_state,
+            Arc::new(ProxyConnectState::new()),
+            extensions,
+            None,
+            None,
+        ));
+
+        complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
+        // "/denied" matches no rule — the only configured rule is `GET
+        // /allowed` — so this must be refused, not forwarded.
+        client
+            .writer()
+            .write_all(b"GET /denied HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+
+        let mut response = Vec::new();
+        for _ in 0..4 {
+            let encrypted = to_rx.recv().await.expect("relay closed before response");
+            let mut input = encrypted.as_ref();
+            client.read_tls(&mut input).unwrap();
+            client.process_new_packets().unwrap();
+            let mut buf = [0; RELAY_BUF_SIZE];
+            match client.reader().read(&mut buf) {
+                Ok(n) => response.extend_from_slice(&buf[..n]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("failed to decrypt refusal response: {error}"),
+            }
+            if response.starts_with(b"HTTP/1.1 403") {
+                break;
+            }
+        }
+        assert!(
+            response.starts_with(b"HTTP/1.1 403"),
+            "expected a 403 refusal, got: {}",
+            String::from_utf8_lossy(&response)
+        );
+        relay.await.unwrap().unwrap();
+        assert_eq!(
+            upstream_request.await.unwrap(),
+            b"",
+            "no bytes may reach upstream once a policed request is refused"
+        );
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn intercept_extension_forwards_matched_request_after_hook_approval() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let tls_state = test_tls_state(SecretsConfig::default());
+        let (upstream, upstream_request, server) = spawn_upstream_request_sink().await;
+        let (from_tx, from_rx) = mpsc::channel(4);
+        let (to_tx, mut to_rx) = mpsc::channel(4);
+        let mut client = guest_client(&tls_state);
+        send_client_tls_output(&mut client, &from_tx).await;
+        let extensions = NetworkExtensions::new().with_authorized_requests(Arc::new(
+            InterceptExtension::new(github_style_intercept_config()),
+        ));
+        let relay = tokio::spawn(intercept_relay(
+            "203.0.113.10:443".parse().unwrap(),
+            UpstreamTcpTarget::direct(upstream),
+            "example.com",
+            false,
+            false,
+            false,
+            Vec::new(),
+            from_rx,
+            to_tx,
+            Arc::new(SharedState::new(4)),
+            tls_state,
+            Arc::new(ProxyConnectState::new()),
+            extensions,
+            None,
+            None,
+        ));
+
+        complete_relay_handshake(&mut client, &from_tx, &mut to_rx).await;
+        client
+            .writer()
+            .write_all(b"GET /allowed HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        send_client_tls_output(&mut client, &from_tx).await;
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), upstream_request)
+            .await
+            .expect("upstream did not receive the approved request")
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&received).contains("GET /allowed"),
+            "the hook-approved request must reach upstream: {}",
+            String::from_utf8_lossy(&received)
+        );
+
+        drop(from_tx);
+        relay.await.unwrap().unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn request_dispatch_observes_substituted_secret_bytes() {
+        let mut handler = SecretsHandler::new_tls_intercepted_via_connect(
+            &host_bound_secret_config(),
+            "example.com",
+        );
+        let chunk =
+            b"GET / HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer $MSB_KEY\r\n\r\n";
+        let substituted = substitute_request_chunk(&mut handler, chunk).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut request_stream = RecordingRequestStream { seen: seen.clone() };
+        let (mut upstream, mut observed) = tokio::io::duplex(256);
+
+        dispatch_request_action(&mut request_stream, &substituted, &mut upstream)
+            .await
+            .unwrap();
+        let mut forwarded = vec![0; substituted.len()];
+        observed.read_exact(&mut forwarded).await.unwrap();
+
+        assert_eq!(seen.lock().unwrap().as_slice(), &[substituted.to_vec()]);
+        assert!(
+            seen.lock().unwrap()[0]
+                .windows(b"real-secret-value".len())
+                .any(|window| window == b"real-secret-value")
+        );
+        assert!(
+            !seen.lock().unwrap()[0]
+                .windows(b"$MSB_KEY".len())
+                .any(|window| window == b"$MSB_KEY")
+        );
     }
 }

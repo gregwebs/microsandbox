@@ -1482,6 +1482,7 @@ mod tests {
         );
     }
 
+    #[test]
     fn rejects_a_placeholder_create_would_refuse() {
         let too_long = "x".repeat(MAX_SECRET_PLACEHOLDER_BYTES + 1);
         for (placeholder, reason) in [

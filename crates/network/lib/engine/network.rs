@@ -297,6 +297,24 @@ fn validate_launch_header_credentials(
     Ok(())
 }
 
+/// Install the fail-closed request interceptor when it is active, unless the
+/// caller already installed a request extension.
+///
+/// A caller-installed request extension wins, because `NetworkExtensions`
+/// holds at most one and an embedder may want its own policy.
+fn install_intercept_extension(
+    extensions: NetworkExtensions,
+    intercept: &microsandbox_types::InterceptConfig,
+) -> NetworkExtensions {
+    if intercept.is_active() && extensions.authorized_requests().is_none() {
+        extensions.with_authorized_requests(Arc::new(crate::intercept::InterceptExtension::new(
+            intercept.clone(),
+        )))
+    } else {
+        extensions
+    }
+}
+
 /// Handle for installing host-side termination behavior into the network stack.
 #[derive(Clone)]
 pub struct TerminationHandle {
@@ -604,6 +622,7 @@ impl SmoltcpNetwork {
                 source,
             })?;
         let backend = SmoltcpBackend::new(shared.clone());
+        let extensions = install_intercept_extension(host.extensions, &config.intercept);
 
         // A stored config bypasses the builder, so validate the durable secret
         // grammar and the launch-only resolved list here, independently.
@@ -617,8 +636,12 @@ impl SmoltcpNetwork {
         let network_policy = NetworkPolicyHandle::new(config.policy.clone());
         let tls_state = if config.tls.enabled {
             Some(Arc::new(
-                TlsState::new(config.tls.clone(), secrets.clone())?
-                    .with_header_credentials(host.resolved_header_credentials),
+                TlsState::new(
+                    config.tls.clone(),
+                    secrets.clone(),
+                    config.intercept.is_active(),
+                )?
+                .with_header_credentials(host.resolved_header_credentials),
             ))
         } else {
             None
@@ -638,10 +661,10 @@ impl SmoltcpNetwork {
             gateway_ipv4,
             guest_ipv6,
             gateway_ipv6,
+            extensions,
             tls_state,
             secrets,
             network_policy,
-            extensions: host.extensions,
         })
     }
 
@@ -1964,14 +1987,17 @@ mod tests {
     fn validate_launch_header_credentials_requires_network_and_tls() {
         let (definition, resolved) = credential_definition_and_resolution(443);
 
-        let mut no_network = NetworkConfig::default();
-        no_network.enabled = false;
+        let mut no_network = NetworkConfig {
+            enabled: false,
+            ..Default::default()
+        };
         no_network
             .secrets
             .header_credentials
             .push(definition.clone());
         assert!(matches!(
-            validate_launch_header_credentials(&no_network, &[resolved.clone()]).unwrap_err(),
+            validate_launch_header_credentials(&no_network, std::slice::from_ref(&resolved))
+                .unwrap_err(),
             NetworkInitError::HeaderCredentialRequiresNetwork
         ));
 
@@ -2001,5 +2027,28 @@ mod tests {
         let mut empty = NetworkConfig::default();
         empty.tls.enabled = true;
         assert!(validate_launch_header_credentials(&empty, &[]).is_ok());
+    }
+
+    #[test]
+    fn install_intercept_extension_respects_activity() {
+        // Inactive config installs nothing, keeping the default path free.
+        let inactive = install_intercept_extension(
+            NetworkExtensions::default(),
+            &microsandbox_types::InterceptConfig::default(),
+        );
+        assert!(inactive.authorized_requests().is_none());
+
+        let active = microsandbox_types::InterceptConfig {
+            rules: vec![microsandbox_types::InterceptRule {
+                host: "api.github.com".into(),
+                method: "GET".into(),
+                path_prefix: "/".into(),
+                dispatch_on_headers: false,
+            }],
+            hook: Some(vec!["/bin/cat".into()]),
+            max_request_bytes: 1024,
+        };
+        let installed = install_intercept_extension(NetworkExtensions::default(), &active);
+        assert!(installed.authorized_requests().is_some());
     }
 }

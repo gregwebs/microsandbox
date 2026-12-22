@@ -104,7 +104,12 @@ async fn assert_proxy_violation_logs(logs: &CapturedLogs) {
             };
             let tls_state = (path == "CONNECT").then(|| {
                 Arc::new(
-                    TlsState::new(Default::default(), SecretsHandle::new(config.clone())).unwrap(),
+                    TlsState::new(
+                        Default::default(),
+                        SecretsHandle::new(config.clone()),
+                        false,
+                    )
+                    .unwrap(),
                 )
             });
             let shared = Arc::new(SharedState::new(4));

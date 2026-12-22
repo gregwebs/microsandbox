@@ -1853,7 +1853,7 @@ mod tests {
             ..TlsConfig::default()
         };
 
-        let state = TlsState::new(config, SecretsHandle::new(SecretsConfig::default()));
+        let state = TlsState::new(config, SecretsHandle::new(SecretsConfig::default()), false);
         std::fs::remove_dir_all(directory).unwrap();
         state.unwrap()
     }

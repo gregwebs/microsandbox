@@ -130,7 +130,7 @@ mod tests {
             ServerName::try_from("snapshot.example").unwrap(),
         )
         .unwrap();
-        let leaf = generate_domain_cert("snapshot.example", host_identity, 1).unwrap();
+        let leaf = generate_domain_cert("snapshot.example", host_identity, 1, false).unwrap();
         let mut server = ServerConnection::new(leaf.server_config).unwrap();
         for _ in 0..16 {
             let mut outbound = Vec::new();

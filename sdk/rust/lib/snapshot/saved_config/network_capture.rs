@@ -78,6 +78,7 @@ impl RuntimeCaptureSource<'_> {
             tls,
             strict,
             secrets,
+            intercept: _,
             max_tcp_connections,
             max_inbound_tcp_connections,
             max_udp_connections,

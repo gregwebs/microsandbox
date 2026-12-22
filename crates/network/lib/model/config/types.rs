@@ -8,7 +8,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 
 use ipnetwork::{Ipv4Network, Ipv6Network};
 use microsandbox_types::{
-    HttpConfig, NetworkRateLimiterConfig, TlsConfig, WELL_KNOWN_NAT64_PREFIX,
+    HttpConfig, InterceptConfig, NetworkRateLimiterConfig, TlsConfig, WELL_KNOWN_NAT64_PREFIX,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +88,11 @@ pub struct NetworkConfig {
     /// Secret injection settings.
     #[serde(default)]
     pub secrets: SecretsConfig,
+
+    /// Fail-closed request interception. Non-optional on the engine side: an
+    /// inactive config is the default and is inert.
+    #[serde(default)]
+    pub intercept: InterceptConfig,
 
     /// TCP connection cap. `None` uses the deployment profile's default.
     #[serde(default)]
@@ -390,6 +395,7 @@ impl Default for NetworkConfig {
             tls: TlsConfig::default(),
             strict: true,
             secrets: SecretsConfig::default(),
+            intercept: InterceptConfig::default(),
             max_tcp_connections: None,
             max_udp_connections: None,
             tcp_accept_queue_size: None,
