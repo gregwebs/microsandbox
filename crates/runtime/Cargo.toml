@@ -21,7 +21,6 @@ runner = [
     "client",
     "dep:bytes",
     "dep:crossbeam-queue",
-    "dep:clap",
     "dep:hex",
     "dep:microsandbox-image",
     "dep:microsandbox-agent-client",
@@ -48,7 +47,6 @@ cap-primitives.workspace = true
 ciborium-ll.workspace = true
 bytes = { workspace = true, optional = true }
 chrono.workspace = true
-clap = { workspace = true, features = ["derive"], optional = true }
 hex = { workspace = true, optional = true }
 crossbeam-queue = { workspace = true, optional = true }
 libc.workspace = true

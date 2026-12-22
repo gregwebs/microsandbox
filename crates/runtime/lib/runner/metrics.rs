@@ -1262,7 +1262,9 @@ mod tests {
         const RATE_25: u64 = 250;
         const RATE_75: u64 = 750;
         const RATE_IDLE: u64 = 0;
-        const PUBLICATIONS_PER_PHASE: usize = 8;
+        // Keep enough retained rows that a scheduling stall on one endpoint
+        // cannot consume the differential-lag budget on loaded CI hosts.
+        const PUBLICATIONS_PER_PHASE: usize = 16;
         const SETTLING_PUBLICATIONS: usize = 3;
         const FIRST_WINDOW_ROWS: usize = 3;
 

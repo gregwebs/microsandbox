@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
 };
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 use tokio::io::unix::AsyncFd;
 #[cfg(all(unix, not(target_os = "linux")))]
 use zeroize::Zeroizing;
