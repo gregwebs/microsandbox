@@ -4393,6 +4393,14 @@ fn thp_kernel_cmdline(policy: microsandbox_types::TransparentHugePagePolicy) -> 
 /// because the kernel command line stays internal (see the `.kernel()` builder call).
 const GUEST_OVERCOMMIT_CMDLINE: &str = "sysctl.vm.overcommit_memory=1";
 
+/// Keep a low-memory zone reserve for the kernel when user pages spill over from the
+/// Movable zone. The default ratio (256) protects only a tiny fraction of boot RAM.
+///
+/// One entry per zone (DMA, DMA32, Normal, Movable). ARM64 boots in DMA while x86_64
+/// boots in DMA32, so every entry is 16 rather than relying on a scalar that the
+/// sysctl parser writes only to the first zone.
+const GUEST_LOWMEM_RESERVE_CMDLINE: &str = r#"sysctl.vm.lowmem_reserve_ratio="16 16 16 16""#;
+
 fn agent_kernel_cmdline(
     thp: microsandbox_types::TransparentHugePagePolicy,
     transport: AgentTransportProfile,
@@ -4400,6 +4408,8 @@ fn agent_kernel_cmdline(
     let mut cmdline = thp_kernel_cmdline(thp);
     cmdline.push(' ');
     cmdline.push_str(GUEST_OVERCOMMIT_CMDLINE);
+    cmdline.push(' ');
+    cmdline.push_str(GUEST_LOWMEM_RESERVE_CMDLINE);
     if transport.offers_dual_port() {
         cmdline.push(' ');
         cmdline.push_str(microsandbox_protocol::AGENT_TRANSPORT_DUAL_PORT_CMDLINE);
@@ -4759,7 +4769,7 @@ mod tests {
     }
 
     #[test]
-    fn guest_kernel_cmdline_allows_virtual_memory_overcommit_on_every_boot() {
+    fn guest_kernel_cmdline_sets_memory_policies_on_every_boot() {
         use microsandbox_types::TransparentHugePagePolicy;
 
         for (thp, thp_word) in [
@@ -4781,16 +4791,15 @@ mod tests {
                 (AgentTransportProfile::DualPortV1, true),
                 (AgentTransportProfile::Combined, false),
             ] {
-                let mut expected = vec![thp_word, "sysctl.vm.overcommit_memory=1"];
+                let mut expected = format!(
+                    "{thp_word} sysctl.vm.overcommit_memory=1 \
+                     sysctl.vm.lowmem_reserve_ratio=\"16 16 16 16\""
+                );
                 if dual_port {
-                    expected.push("microsandbox.agent_transport=dual-port-v1");
+                    expected.push_str(" microsandbox.agent_transport=dual-port-v1");
                 }
                 let cmdline = agent_kernel_cmdline(thp, transport);
-                assert_eq!(
-                    cmdline.split_ascii_whitespace().collect::<Vec<_>>(),
-                    expected,
-                    "{thp:?} {transport:?}"
-                );
+                assert_eq!(cmdline, expected, "{thp:?} {transport:?}");
             }
         }
     }
