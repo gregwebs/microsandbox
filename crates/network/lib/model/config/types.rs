@@ -12,7 +12,7 @@ use microsandbox_types::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::dns::Nameserver;
+use crate::dns::{Nameserver, ParseNameserverError};
 use crate::policy::NetworkPolicy;
 use crate::proxy::{OutboundProxy, ResolvedOutboundProxy};
 use crate::secrets::config::SecretsConfig;
@@ -113,6 +113,12 @@ pub struct NetworkConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_accept_queue_size: Option<TcpAcceptQueueSize>,
 
+    /// Enable Nagle batching on guest-facing TCP relays.
+    /// `None` disables Nagle by default to avoid delayed-ACK stalls.
+    // Omitted when unset so launches that do not ask for it stay byte-identical for older runtimes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_nagle: Option<bool>,
+
     /// Egress and ingress rate limits. `None` means unlimited in both directions.
     #[serde(default)]
     pub rate_limiter: Option<NetworkRateLimiterConfig>,
@@ -141,12 +147,6 @@ pub struct NetworkConfig {
     #[serde(default)]
     pub outbound_proxy: Option<OutboundProxy>,
 
-    /// Auto-publish: mirror guest TCP LISTEN sockets onto host listeners. The
-    /// publisher emits `MessageType::PortEvent` frames for SDK clients to
-    /// observe. Default: `None` (disabled).
-    #[serde(default)]
-    pub auto_publish: Option<AutoPublishConfig>,
-
     /// Discover an HTTP CONNECT proxy from the host environment at network startup.
     ///
     /// Only this boolean is persisted. The selected endpoint, `NO_PROXY` rules and URL
@@ -154,6 +154,11 @@ pub struct NetworkConfig {
     /// startup and stay in host memory. Explicit `outbound_proxy` wins.
     #[serde(default, skip_serializing_if = "is_false")]
     pub proxy_from_env: bool,
+    /// Auto-publish: mirror guest TCP LISTEN sockets onto host listeners. The
+    /// publisher emits `MessageType::PortEvent` frames for SDK clients to
+    /// observe. Default: `None` (disabled).
+    #[serde(default)]
+    pub auto_publish: Option<AutoPublishConfig>,
 }
 
 /// Configuration for the runtime auto-publish loop.
@@ -180,6 +185,12 @@ fn default_auto_publish_host_bind() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
 }
 
+impl AutoPublishConfig {
+    /// Smallest accepted poll interval to avoid a hostile guest or a
+    /// misconfigured saved value turning the supervisor into a busy loop.
+    pub const MIN_POLL_INTERVAL_MS: u64 = 100;
+}
+
 impl Default for AutoPublishConfig {
     fn default() -> Self {
         Self {
@@ -187,6 +198,14 @@ impl Default for AutoPublishConfig {
             host_bind: default_auto_publish_host_bind(),
         }
     }
+}
+
+/// Operator-owned settings enforced for multi-tenant sandboxes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MultiTenantConfig {
+    /// Upstream resolver IPs queried on port 53. Omission uses the public defaults.
+    pub nameservers: Option<Vec<IpAddr>>,
 }
 
 /// Network configuration whose runtime-only values have been resolved.
@@ -288,6 +307,22 @@ pub enum PortProtocol {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
+impl DnsConfig {
+    /// Validate user-configured nameservers.
+    ///
+    /// Rejects port `0` even when a nameserver was constructed directly from a
+    /// `SocketAddr`, enum variant, or deserialized from a spec patch rather
+    /// than parsed via [`str::parse`].
+    pub fn validate(&self) -> Result<(), ParseNameserverError> {
+        for ns in &self.nameservers {
+            if ns.port() == 0 {
+                return Err(ParseNameserverError(ns.to_string()));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl NetworkConfig {
     /// The first configured header credential whose origin port is not in the
     /// TLS [`intercepted_ports`](microsandbox_types::TlsConfig::intercepted_ports)
@@ -335,6 +370,13 @@ impl TcpAcceptQueueSize {
     /// Return the requested size.
     pub const fn get(self) -> u32 {
         self.0.get()
+    }
+}
+
+impl MultiTenantConfig {
+    /// Whether every operator setting uses its built-in default.
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
     }
 }
 
@@ -409,6 +451,7 @@ impl Default for NetworkConfig {
             max_tcp_connections: None,
             max_udp_connections: None,
             tcp_accept_queue_size: None,
+            tcp_nagle: None,
             max_inbound_tcp_connections: None,
             rate_limiter: None,
             nat64_prefixes: default_nat64_prefixes(),
@@ -1137,6 +1180,29 @@ mod connection_limit_tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn tcp_nagle_is_omitted_when_unset_and_round_trips_when_set() {
+        let default = NetworkConfig::default();
+        assert_eq!(default.tcp_nagle, None);
+        assert!(
+            serde_json::to_value(&default)
+                .unwrap()
+                .get("tcp_nagle")
+                .is_none()
+        );
+
+        for value in [false, true] {
+            let config = NetworkConfig {
+                tcp_nagle: Some(value),
+                ..Default::default()
+            };
+            let wire = serde_json::to_value(&config).unwrap();
+            assert_eq!(wire["tcp_nagle"], serde_json::json!(value));
+            let decoded: NetworkConfig = serde_json::from_value(wire).unwrap();
+            assert_eq!(decoded.tcp_nagle, Some(value));
         }
     }
 }

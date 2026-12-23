@@ -8,12 +8,6 @@ All sandbox traffic flows through a host-side network stack. From inside the VM 
 
 This is the network chapter of the security model: the threats the stack is built to stop and where each defense lives. For day-to-day configuration like policies, ports, DNS knobs, and TLS inspection, see the [Networking guide](/networking/overview).
 
-## Host proxy trust boundary
-
-Destination policy authorizes the original guest route before Microsandbox opens any host-side proxy connection for it, whether that is an explicitly configured `outbound_proxy` or, with `proxy_from_env` enabled, a proxy discovered from the host environment. The proxy endpoint, its URL credentials, and the `no_proxy` rules stay host-local and are never serialized into sandbox configuration or the guest environment. `no_proxy` deliberately creates a direct route, and it does so only after that policy authorization.
-
-A proxy operator can still observe the destinations a sandbox connects to. In multi-tenant deployments, treat the proxy, its destination controls, environment, and credentials as trusted platform policy infrastructure.
-
 ## Default posture
 
 With no custom policy, a sandbox can reach the public internet and nothing inward:
@@ -104,17 +98,21 @@ An attacker who controls a domain can make it resolve to a public IP during the 
 
 Rebind protection catches this at the response level. microsandbox rewrites a private, loopback, or link-local answer to `NXDOMAIN` unless the first matching explicit, address-only egress rule permits the returned address. For example, the `private` profile allows private DNS answers while retaining protection against loopback, link-local, metadata, and unspecified addresses. Ordered address-specific denies still win; policy defaults, `Any` rules, and port-scoped rules do not disable the check. Disable rebind protection globally only when policy-aware exceptions cannot represent the intended access. See [DNS](/networking/dns).
 
+Through the gateway, private reverse lookups (`in-addr.arpa`, `ip6.arpa`) require explicit access to the address they describe. A zone covering both public and private addresses, such as `172.in-addr.arpa`, requires access to the entire zone. `.local` discovery requires broad private-network access, as provided by the `private` profile; allowing only one subnet does not enable it. Platform policy can further restrict these permissions. This prevents PTR, SRV and TXT queries from using the host resolver to discover networks the sandbox cannot access.
+
+Gateway replies are checked for restricted names and addresses in every record section, including aliases and configured NAT64 translations. Restricted extra records are removed only when a complete successful answer can stand on its own; otherwise the lookup returns `NXDOMAIN`. Replies changed by this filtering lose whole-message authentication and the DNSSEC authenticated-data flag, so clients that need those records may fail validation. Explicitly selected resolvers keep their existing routing and answer-address checks. Disabling rebinding protection disables these checks too.
+
 ## DNS-to-IP binding (TOCTOU)
 
 Even without rebinding, a time-of-check to time-of-use race exists: an allowed domain resolves to an allowed IP when policy is checked, then the guest looks it up again at connect time and reaches a different IP.
 
-Domain-based rules close this with a pin set of observed DNS answers. A connection matches a domain rule only if its destination IP was actually returned as an answer to a DNS query for that domain *from this sandbox*. A guest that hard-codes an IP it never resolved through the interceptor can't slip past a domain allowlist. The same pin set gates [secret injection](/security/secrets).
+Domain rules require a live DNS binding between the allowed name and destination IP. When an allowed TLS SNI name has no live binding, microsandbox re-resolves it through the policy-filtered resolver and requires the answer to contain the chosen IP. No prior guest lookup is required; connections without SNI still need a live binding. The same pin set gates [secret injection](/security/secrets).
 
 ## SNI spoofing
 
 A TLS client picks the SNI in its ClientHello, and it's plaintext and unsigned. Some servers don't reject a mismatched SNI and complete the handshake against their default certificate anyway. That gives a workload a way to claim an allowed name while actually connecting elsewhere.
 
-Domain rules require two things when SNI is present, and both must pass: the SNI matches the rule, and the destination IP is bound to that name in the DNS pin set. Real traffic clears both because the client resolves the name before connecting. A spoof fails because no lookup ever tied the claimed name to that IP. For intercepted HTTP, the decrypted request authority, meaning the HTTP/1 `Host` header or the HTTP/2 `:authority`, must also match the SNI, which closes domain-fronting.
+With SNI, both the name match and DNS-to-IP binding must pass. Refreshing a missing binding does not authorize an IP absent from the fresh answer. Intercepted HTTP also requires `Host` or `:authority` to match SNI, preventing domain-fronting.
 
 ## The DNS bypass surface
 
@@ -126,6 +124,12 @@ Where DNS integrity matters, pair DoT interception with a policy that denies egr
 
 TLS inspection uses an auto-generated CA the guest trusts. A separate option, `trust_host_cas`, additionally ships your host's trusted root CAs into the guest so outbound TLS keeps working behind a corporate MITM proxy. It is **off by default** for a reason: anything in your host trust store becomes trusted inside every sandbox, so a CA an attacker managed to plant on your host would be trusted by your guests too. Leave it off unless you specifically need it. See [TLS inspection](/networking/tls).
 
+## ICMP echo
+
+Guest `ping` uses the `icmpv4` or `icmpv6` egress protocol. Both the sandbox policy and any platform policy must allow the destination before microsandbox sends a host echo request. Linux and macOS use host ping sockets. Windows uses the system ICMP API, which a standard user can call. The host needs a route to the target in the same address family, and the target must answer echo requests.
+
+The sandbox gateway answers echo locally when policy allows the `host` destination. The default public profile denies gateway echo. An `allow@public:icmpv4` rule applies to public IPv4 destinations. To permit gateway echo, use `allow@host:icmpv4` for IPv4 or `allow@host:icmpv6` for IPv6.
+
 ## Live policy replacement
 
 A running local sandbox's policy can be replaced without a restart. A revoke is a forward-looking control, so it is worth being exact about what it covers.
@@ -136,11 +140,7 @@ It does not cut an already-admitted TCP connection. That connection keeps the po
 
 A `CONNECT` tunnel opened through an already-admitted proxy connection is not revoked either. The strict `CONNECT` check only refuses a target the current policy allows by hostname alone, because a tunnel cannot be inspected; it does not authorize the target. The tunnel is authorized by the outer connection, so a tunnel to a revoked host keeps working until that connection closes.
 
-Two things sit outside a replacement, and they decide how to treat the call.
-
-The platform floor is the policy a `multi-tenant` host applies to every sandbox on the machine: public destinations and DNS are allowed, private ranges and the host gateway are not, and egress is denied by default. It is fixed for the sandbox's lifetime, evaluated beside the sandbox policy rather than inside it, and no control request can reach it. So a replacement cannot grant access the floor withholds, even when the replacement allows everything. See [Deployment profiles](/networking/overview#deployment-profiles).
-
-The replacement is not persisted. A sandbox keeps the policy it was created with, so restart, restore, and fork all start again from that policy at revision `1`. A launcher that needs a replaced policy to survive one of those starts must send it again; a replacement lasts only as long as the sandbox that accepted it.
+A replacement cannot relax the platform floor of a `multi-tenant` deployment, so traffic the floor refused stays refused. It is also not persisted: restart, restore, and fork begin again from the launch policy. Treat a replacement as a lease the launcher owns and re-sends, not as a change to the sandbox's configuration.
 
 See [Replacing a running sandbox's policy](/networking/overview#live-policy-replacement) for the API and per-reader details.
 
@@ -150,7 +150,7 @@ The network stack does not try to defend against:
 
 - **Kernel exploits inside the guest.** The [microVM boundary](/security/isolation) is what contains a compromised guest.
 - **Raw packet crafting from privileged host processes.** Host-side privileged code is on the trusted side.
-- **Deep ICMP behavior.** Supported ICMP is limited to unprivileged echo, and traceroute-style flows aren't proxied.
+- **Other ICMP traffic.** The external relay supports echo requests and replies only. It does not forward traceroute responses.
 - **Host trust store integrity** once `trust_host_cas` is opted in, as covered above.
 
 ## See also

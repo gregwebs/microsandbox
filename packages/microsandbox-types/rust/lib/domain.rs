@@ -686,6 +686,11 @@ pub struct NetworkSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_accept_queue_size: Option<u32>,
 
+    /// Enable Nagle batching on guest-facing TCP relays.
+    /// `None` disables Nagle by default to avoid delayed-ACK stalls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_nagle: Option<bool>,
+
     /// Local network rate limits. Missing means unlimited in both directions.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[config_patch(nested)]
@@ -712,12 +717,6 @@ pub struct NetworkSpec {
     #[config_patch(nullable)]
     pub outbound_proxy: Option<OutboundProxy>,
 
-    /// Auto-publish subdocument: mirror guest TCP LISTEN sockets onto host
-    /// listeners (Lima-style). `None` means disabled.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[config_patch(nullable)]
-    pub auto_publish: Option<AutoPublishConfig>,
-
     /// Discover an HTTP CONNECT proxy for outbound connections from the host environment.
     ///
     /// When true, each new runtime network startup reads `http_proxy`/`https_proxy`/`all_proxy`
@@ -728,6 +727,11 @@ pub struct NetworkSpec {
     /// memory. Explicit `outbound_proxy` wins. Default: false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub proxy_from_env: bool,
+    /// Auto-publish subdocument: mirror guest TCP LISTEN sockets onto host
+    /// listeners (Lima-style). `None` means disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[config_patch(nullable)]
+    pub auto_publish: Option<AutoPublishConfig>,
 }
 
 /// Wire twin of the local network engine's auto-publish configuration.
@@ -1010,7 +1014,7 @@ pub struct SnapshotSpec {
 // Types: Sandbox Specs
 //--------------------------------------------------------------------------------------------------
 
-/// Backend-neutral sandbox task description.
+/// Context-neutral sandbox task description.
 ///
 /// This is the durable contract for fields that are already shared across backends. Local-only execution state such as resolved manifest digests, snapshot upper-layer paths, registry credentials, replace flags, and backend dispatch stays outside this type.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, ConfigPatch)]
@@ -1748,7 +1752,8 @@ pub fn canonicalize_volume_mounts(mounts: &mut [VolumeMount]) -> TypesResult<()>
     Ok(())
 }
 
-fn canonical_guest_mount_path(guest: &str) -> TypesResult<String> {
+/// Validates a guest mount path and returns its canonical form.
+pub fn canonical_guest_mount_path(guest: &str) -> TypesResult<String> {
     let path = Utf8UnixPath::new(guest);
 
     if !path.is_valid() {
@@ -2055,14 +2060,15 @@ impl Default for NetworkSpec {
             max_tcp_connections: None,
             max_udp_connections: None,
             tcp_accept_queue_size: None,
+            tcp_nagle: None,
             max_inbound_tcp_connections: None,
             rate_limiter: None,
             nat64_prefixes: default_nat64_prefixes(),
             trust_host_cas: false,
             outbound_proxy: None,
-            auto_publish: None,
             proxy_from_env: false,
             http: HttpConfig::default(),
+            auto_publish: None,
         }
     }
 }

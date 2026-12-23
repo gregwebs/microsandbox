@@ -1083,6 +1083,38 @@ async fn windows_cancelled_reply_drain_releases_its_flush_worker() {
     drop(client);
 }
 
+#[tokio::test]
+async fn unsupported_label_probe_preserves_the_control_connection() {
+    let (_host, dispatcher) = dispatcher(true);
+    let (mut client, server) = connection(&dispatcher);
+    handshake_generation(&mut client, 64, 2).await;
+    request_at(
+        &mut client,
+        2,
+        1,
+        0,
+        microsandbox_protocol::labels::LABELS_REQUEST,
+        &microsandbox_protocol::labels::LabelsRequest::Hello,
+    )
+    .await;
+    let refused: ControlError = response(&mut client).await.payload().unwrap();
+    assert_eq!(refused.code, "unsupported_operation");
+    assert_eq!(refused.effect, ErrorEffect::None);
+    request_at(
+        &mut client,
+        2,
+        2,
+        0,
+        "control.cpu.target",
+        &CpuTarget { online: 2 },
+    )
+    .await;
+    let cpu: CpuState = response(&mut client).await.payload().unwrap();
+    assert_eq!(cpu.enforced, 2);
+    drop(client);
+    server.await.unwrap().unwrap();
+}
+
 #[test]
 fn reply_for_maps_policy_results_refusal_effects_and_capabilities() {
     let applied = super::handler::reply_for(
@@ -1123,6 +1155,28 @@ fn reply_for_maps_policy_results_refusal_effects_and_capabilities() {
         _ => panic!("expected a refusal"),
     }
 
+    // Pre-mutation refusal codes restore their historical `none` effect on a
+    // mutation request even when the executor leaves an explicit effect unset.
+    for code in ["configuration_not_applied", "memory_pressure"] {
+        let refusal = super::handler::reply_for(
+            RuntimeControlResponse {
+                ok: false,
+                error_code: Some(code.into()),
+                error: Some("artificial refusal".into()),
+                ..Default::default()
+            },
+            true,
+            2,
+        );
+        match refusal {
+            Reply::Error(error) => {
+                assert_eq!(error.code, code);
+                assert_eq!(error.effect, ErrorEffect::None);
+            }
+            _ => panic!("expected a refusal"),
+        }
+    }
+
     // Without an explicit effect a mutation keeps the blanket `unknown`.
     let unexplained = super::handler::reply_for(
         RuntimeControlResponse {
@@ -1147,9 +1201,11 @@ fn reply_for_maps_policy_results_refusal_effects_and_capabilities() {
         }),
         ..Default::default()
     };
-    match super::handler::reply_for(capabilities.clone(), false, 2) {
-        Reply::RuntimeCapabilities(capabilities) => assert!(capabilities.network_policy_update),
-        _ => panic!("expected generation-two capabilities"),
+    match super::handler::reply_for(capabilities.clone(), false, 3) {
+        Reply::RuntimeCapabilitiesGenerationThree(capabilities) => {
+            assert!(capabilities.network_policy_update);
+        }
+        _ => panic!("expected generation-three capabilities"),
     }
     match super::handler::reply_for(capabilities, false, 1) {
         Reply::Capabilities(capabilities) => {
@@ -1178,7 +1234,7 @@ mod network_policy {
     ) -> crate::control::ControlResponse {
         let policy: microsandbox_types::NetworkPolicy =
             serde_json::from_value(document).expect("the wire twin accepts the document");
-        apply_network_policy_replace(Some(handle), policy)
+        apply_network_policy_replace(Some(handle), None, policy, None)
     }
 
     #[test]
@@ -1253,11 +1309,13 @@ mod network_policy {
     fn a_runtime_without_a_handle_reports_the_policy_as_unavailable() {
         let response = apply_network_policy_replace(
             None,
+            None,
             microsandbox_types::NetworkPolicy {
                 default_egress: microsandbox_types::Action::Deny,
                 default_ingress: microsandbox_types::Action::Deny,
                 rules: Vec::new(),
             },
+            None,
         );
 
         assert!(!response.ok);
@@ -1359,7 +1417,7 @@ mod network_policy {
             // control decoder refuses it structurally, so only the pair below is comparable.
             match serde_json::from_value::<microsandbox_types::NetworkPolicy>(document.clone()) {
                 Ok(policy) => {
-                    let response = apply_network_policy_replace(Some(&handle), policy);
+                    let response = apply_network_policy_replace(Some(&handle), None, policy, None);
                     assert_eq!(response.ok, boot, "boot and replacement disagree");
                     if boot {
                         continue;
@@ -1409,5 +1467,48 @@ mod network_policy {
         assert!(protocols.is_empty() && ports.is_empty());
         assert_eq!(action, Action::Allow);
         assert_eq!(current.rules.len(), 1);
+    }
+    #[test]
+    fn passthrough_update_and_policy_commit_together_with_rollback() {
+        use microsandbox_network::secrets::handle::SecretsHandle;
+
+        let policy_handle = NetworkPolicyHandle::new(NetworkPolicy::none());
+        let secrets_handle =
+            SecretsHandle::new(microsandbox_network::secrets::config::SecretsConfig::default());
+        let hosts = vec![microsandbox_types::HostPattern::Exact(
+            "api.example.com".into(),
+        )];
+        let policy: microsandbox_types::NetworkPolicy = serde_json::from_value(
+            serde_json::json!({"rules": [{"direction": "egress", "destination": {"domain": "api.example.com"}, "action": "allow"}]}),
+        )
+        .unwrap();
+        let response = apply_network_policy_replace(
+            Some(&policy_handle),
+            Some(&secrets_handle),
+            policy,
+            Some(hosts.clone()),
+        );
+        assert!(response.ok);
+        assert_eq!(response.network_policy.unwrap().revision, 2);
+        assert_eq!(secrets_handle.load().passthrough_hosts, Some(hosts.clone()));
+
+        // Invalid passthrough validation changes neither handle.
+        let previous = policy_handle.load();
+        let response = apply_network_policy_replace(
+            Some(&policy_handle),
+            Some(&secrets_handle),
+            serde_json::from_value(serde_json::json!({"rules": []})).unwrap(),
+            Some(vec![microsandbox_types::HostPattern::Exact(
+                "bad host".into(),
+            )]),
+        );
+        assert!(!response.ok);
+        assert_eq!(
+            response.error_code.as_deref(),
+            Some("invalid_placeholder_passthrough_hosts")
+        );
+        assert_eq!(policy_handle.revision(), 2);
+        assert_eq!(policy_handle.load().rules.len(), previous.rules.len());
+        assert_eq!(secrets_handle.load().passthrough_hosts, Some(hosts));
     }
 }

@@ -1,5 +1,7 @@
+#[cfg(feature = "local")]
 use microsandbox::image as msb_image;
-use microsandbox::image::{ImageDetail, ImageHandle, ImagePruneReport};
+#[cfg(feature = "local")]
+use microsandbox::image::{ImageDetail, ImageHandle, ImagePruneOptions, ImagePruneReport};
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 
@@ -13,6 +15,7 @@ use crate::types::*;
 /// A lightweight handle to a cached image.
 #[napi(js_name = "ImageHandle")]
 pub struct JsImageHandle {
+    #[cfg(feature = "local")]
     inner: ImageHandle,
 }
 
@@ -76,6 +79,8 @@ pub struct ImagePruneReportJs {
     pub layers_removed: u32,
     pub fsmeta_removed: u32,
     pub vmdk_removed: u32,
+    pub flat_refs_removed: u32,
+    pub flat_blobs_removed: u32,
     pub skipped_in_use: u32,
     pub bytes_reclaimed: Option<f64>,
 }
@@ -84,6 +89,7 @@ pub struct ImagePruneReportJs {
 // Methods
 //--------------------------------------------------------------------------------------------------
 
+#[cfg(feature = "local")]
 #[napi]
 impl JsImageHandle {
     #[napi(getter)]
@@ -131,8 +137,9 @@ impl JsImageHandle {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-fn resolve_local() -> Result<std::sync::Arc<dyn microsandbox::Backend>> {
-    let backend = microsandbox::backend::default_backend();
+#[cfg(feature = "local")]
+fn resolve_local() -> Result<std::sync::Arc<dyn microsandbox::Context>> {
+    let backend = microsandbox::context::configured_context();
     if backend.as_local().is_none() {
         return Err(napi::Error::from_reason(
             "image ops require a local backend".to_string(),
@@ -144,56 +151,139 @@ fn resolve_local() -> Result<std::sync::Arc<dyn microsandbox::Backend>> {
 /// Look up a cached image by reference.
 #[napi(js_name = "imageGet")]
 pub async fn image_get(reference: String) -> Result<JsImageHandle> {
-    let backend = resolve_local()?;
-    let local = backend.as_local().expect("checked above");
-    let inner = msb_image::Image::get_local(local, &reference)
-        .await
-        .map_err(to_napi_error)?;
-    Ok(JsImageHandle { inner })
+    #[cfg(not(feature = "local"))]
+    {
+        Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
+            microsandbox::Operation::ImageGet,
+        )))
+    }
+    #[cfg(feature = "local")]
+    {
+        let backend = resolve_local()?;
+        let local = backend.as_local().expect("checked above");
+        let inner = msb_image::Image::get_local(local, &reference)
+            .await
+            .map_err(to_napi_error)?;
+        Ok(JsImageHandle { inner })
+    }
 }
 
 /// List all cached images.
 #[napi(js_name = "imageList")]
 pub async fn image_list() -> Result<Vec<ImageInfo>> {
-    let backend = resolve_local()?;
-    let local = backend.as_local().expect("checked above");
-    let handles = msb_image::Image::list_local(local)
-        .await
-        .map_err(to_napi_error)?;
-    Ok(handles.iter().map(image_handle_to_info).collect())
+    #[cfg(not(feature = "local"))]
+    {
+        Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
+            microsandbox::Operation::ImageList,
+        )))
+    }
+    #[cfg(feature = "local")]
+    {
+        let backend = resolve_local()?;
+        let local = backend.as_local().expect("checked above");
+        let handles = msb_image::Image::list_local(local)
+            .await
+            .map_err(to_napi_error)?;
+        Ok(handles.iter().map(image_handle_to_info).collect())
+    }
 }
 
 /// Full inspect (config + layers).
 #[napi(js_name = "imageInspect")]
 pub async fn image_inspect(reference: String) -> Result<ImageDetailJs> {
-    let backend = resolve_local()?;
-    let local = backend.as_local().expect("checked above");
-    let detail = msb_image::Image::inspect_local(local, &reference)
-        .await
-        .map_err(to_napi_error)?;
-    Ok(image_detail_to_js(detail))
+    #[cfg(not(feature = "local"))]
+    {
+        Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
+            microsandbox::Operation::ImageInspect,
+        )))
+    }
+    #[cfg(feature = "local")]
+    {
+        let backend = resolve_local()?;
+        let local = backend.as_local().expect("checked above");
+        let detail = msb_image::Image::inspect_local(local, &reference)
+            .await
+            .map_err(to_napi_error)?;
+        Ok(image_detail_to_js(detail))
+    }
 }
 
 /// Remove an image reference. Force permits untagging dependencies while retaining
 /// their backing; active storage operations are never bypassed.
 #[napi(js_name = "imageRemove")]
 pub async fn image_remove(reference: String, force: Option<bool>) -> Result<()> {
-    let backend = resolve_local()?;
-    let local = backend.as_local().expect("checked above");
-    msb_image::Image::remove_local(local, &reference, force.unwrap_or(false))
-        .await
-        .map_err(to_napi_error)
+    #[cfg(not(feature = "local"))]
+    {
+        Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
+            microsandbox::Operation::ImageRemove,
+        )))
+    }
+    #[cfg(feature = "local")]
+    {
+        let backend = resolve_local()?;
+        let local = backend.as_local().expect("checked above");
+        msb_image::Image::remove_local(local, &reference, force.unwrap_or(false))
+            .await
+            .map_err(to_napi_error)
+    }
+}
+
+/// Whether this native library supports dangling-only image prune.
+#[napi(js_name = "supportsDanglingOnlyImagePrune")]
+pub fn supports_dangling_only_image_prune() -> bool {
+    true
+}
+
+/// Whether this native library supports isolated `cacheDir` image prune.
+#[napi(js_name = "supportsCacheDirImagePrune")]
+pub fn supports_cache_dir_image_prune() -> bool {
+    true
 }
 
 /// Remove cached image data that is not used by any sandbox or indexed snapshot.
+/// `danglingOnly` removes only manifests with no image reference or pin, and
+/// never removes an image reference. `cacheDir` targets an isolated OCI image
+/// cache directory instead of the default global cache.
 #[napi(js_name = "imagePrune")]
-pub async fn image_prune() -> Result<ImagePruneReportJs> {
-    let backend = resolve_local()?;
-    let local = backend.as_local().expect("checked above");
-    msb_image::Image::prune_local(local)
-        .await
-        .map(image_prune_report_to_js)
-        .map_err(to_napi_error)
+pub async fn image_prune(
+    dangling_only: Option<bool>,
+    cache_dir: Option<String>,
+) -> Result<ImagePruneReportJs> {
+    #[cfg(not(feature = "local"))]
+    {
+        let _ = (dangling_only, cache_dir);
+        Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
+            microsandbox::Operation::ImagePrune,
+        )))
+    }
+    #[cfg(feature = "local")]
+    {
+        let cache_dir = match cache_dir.map(std::path::PathBuf::from) {
+            Some(path) if path.as_os_str().is_empty() => {
+                return Err(to_napi_error(
+                    microsandbox::MicrosandboxError::InvalidConfig(
+                        "image cache directory must not be empty".into(),
+                    ),
+                ));
+            }
+            Some(path) => Some(
+                std::path::absolute(&path)
+                    .map_err(|e| to_napi_error(microsandbox::MicrosandboxError::Io(e)))?,
+            ),
+            None => None,
+        };
+        let backend = resolve_local()?;
+        let local = backend.as_local().expect("checked above");
+        let options = ImagePruneOptions {
+            dangling_only: dangling_only.unwrap_or(false),
+            cache_dir,
+            ..Default::default()
+        };
+        msb_image::Image::prune_local_with_options(local, &options)
+            .await
+            .map(image_prune_report_to_js)
+            .map_err(to_napi_error)
+    }
 }
 
 /// Load images from a local archive (`docker save` tarball or OCI Image
@@ -201,13 +291,22 @@ pub async fn image_prune() -> Result<ImagePruneReportJs> {
 /// first image in the archive.
 #[napi(js_name = "imageLoad")]
 pub async fn image_load(input_path: String, tag: Option<String>) -> Result<Vec<ImageInfo>> {
-    let backend = resolve_local()?;
-    let local = backend.as_local().expect("checked above");
-    let tags: Vec<String> = tag.into_iter().collect();
-    let handles = msb_image::Image::load_local(local, std::path::Path::new(&input_path), tags)
-        .await
-        .map_err(to_napi_error)?;
-    Ok(handles.iter().map(image_handle_to_info).collect())
+    #[cfg(not(feature = "local"))]
+    {
+        Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
+            microsandbox::Operation::ImageLoad,
+        )))
+    }
+    #[cfg(feature = "local")]
+    {
+        let backend = resolve_local()?;
+        let local = backend.as_local().expect("checked above");
+        let tags: Vec<String> = tag.into_iter().collect();
+        let handles = msb_image::Image::load_local(local, std::path::Path::new(&input_path), tags)
+            .await
+            .map_err(to_napi_error)?;
+        Ok(handles.iter().map(image_handle_to_info).collect())
+    }
 }
 
 /// Save cached images to an archive file. `format` selects the layout:
@@ -218,32 +317,42 @@ pub async fn image_save(
     output_path: String,
     format: Option<String>,
 ) -> Result<()> {
-    let format = match format.as_deref().unwrap_or("docker") {
-        "docker" => microsandbox::ImageArchiveFormat::Docker,
-        "oci" => microsandbox::ImageArchiveFormat::Oci,
-        other => {
-            return Err(napi::Error::from_reason(format!(
-                "invalid archive format '{other}': expected 'docker' or 'oci'"
-            )));
-        }
-    };
-    if references.is_empty() {
-        return Err(napi::Error::from_reason(
-            "at least one image reference is required".to_string(),
-        ));
+    #[cfg(not(feature = "local"))]
+    {
+        Err(to_napi_error(microsandbox::MicrosandboxError::local_only(
+            microsandbox::Operation::ImageSave,
+        )))
     }
-    let backend = resolve_local()?;
-    let local = backend.as_local().expect("checked above");
-    msb_image::Image::save_local(
-        local,
-        &references,
-        std::path::Path::new(&output_path),
-        format,
-    )
-    .await
-    .map_err(to_napi_error)
+    #[cfg(feature = "local")]
+    {
+        let format = match format.as_deref().unwrap_or("docker") {
+            "docker" => microsandbox::ImageArchiveFormat::Docker,
+            "oci" => microsandbox::ImageArchiveFormat::Oci,
+            other => {
+                return Err(napi::Error::from_reason(format!(
+                    "invalid archive format '{other}': expected 'docker' or 'oci'"
+                )));
+            }
+        };
+        if references.is_empty() {
+            return Err(napi::Error::from_reason(
+                "at least one image reference is required".to_string(),
+            ));
+        }
+        let backend = resolve_local()?;
+        let local = backend.as_local().expect("checked above");
+        msb_image::Image::save_local(
+            local,
+            &references,
+            std::path::Path::new(&output_path),
+            format,
+        )
+        .await
+        .map_err(to_napi_error)
+    }
 }
 
+#[cfg(feature = "local")]
 fn image_handle_to_info(h: &ImageHandle) -> ImageInfo {
     ImageInfo {
         reference: h.reference().to_string(),
@@ -257,6 +366,7 @@ fn image_handle_to_info(h: &ImageHandle) -> ImageInfo {
     }
 }
 
+#[cfg(feature = "local")]
 fn image_detail_to_js(d: ImageDetail) -> ImageDetailJs {
     let h = &d.handle;
     let config = d.config.as_ref().map(|c| ImageConfigDetail {
@@ -295,6 +405,7 @@ fn image_detail_to_js(d: ImageDetail) -> ImageDetailJs {
     }
 }
 
+#[cfg(feature = "local")]
 fn image_prune_report_to_js(report: ImagePruneReport) -> ImagePruneReportJs {
     ImagePruneReportJs {
         image_refs_removed: report.image_refs_removed,
@@ -302,6 +413,8 @@ fn image_prune_report_to_js(report: ImagePruneReport) -> ImagePruneReportJs {
         layers_removed: report.layers_removed,
         fsmeta_removed: report.fsmeta_removed,
         vmdk_removed: report.vmdk_removed,
+        flat_refs_removed: report.flat_refs_removed,
+        flat_blobs_removed: report.flat_blobs_removed,
         skipped_in_use: report.skipped_in_use,
         bytes_reclaimed: report.bytes_reclaimed.map(|n| n as f64),
     }

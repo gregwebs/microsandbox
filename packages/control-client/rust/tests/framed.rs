@@ -157,12 +157,12 @@ async fn generation_two_is_negotiated_and_carries_typed_operations() {
         welcome(&mut server, 64).await;
         let request = codec::read_raw_frame(&mut server).await.unwrap();
         let envelope = Envelope::decode(&request.body).unwrap();
-        assert_eq!((envelope.v, envelope.t.as_str()), (2, "control.pause"));
+        assert_eq!((envelope.v, envelope.t.as_str()), (3, "control.pause"));
         assert_eq!(envelope.payload::<Pause>().unwrap(), Pause::default());
         codec::write_raw_frame(
             &mut server,
             &Envelope::new(
-                2,
+                3,
                 "control.pause.state",
                 &PauseState {
                     paused: true,
@@ -178,7 +178,7 @@ async fn generation_two_is_negotiated_and_carries_typed_operations() {
         .unwrap();
     });
     let client = ControlClient::connect_stream(stream).await.unwrap();
-    assert_eq!(client.ready().welcome.generation, 2);
+    assert_eq!(client.ready().welcome.generation, 3);
     assert!(
         client
             .request_typed(&PauseRuntime::default())
@@ -224,6 +224,14 @@ async fn generation_one_rejects_generation_two_operations_before_writing() {
             if error.kind == ErrorKind::UnsupportedOperation
                 && error.delivery == Delivery::NotSent
     ));
+    let error = client
+        .request_typed(&ManageResize(
+            microsandbox_protocol::resize::ResizeRequest::Hello,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, ControlClientError::Client(error)
+        if error.kind == ErrorKind::UnsupportedOperation && error.delivery == Delivery::NotSent));
     client.close().await;
     peer.await.unwrap();
 }
@@ -240,7 +248,7 @@ async fn invalid_welcome_never_admits_an_application_request() {
             let mut generation = 1;
             match case {
                 0 => selected.protocol = "other".into(),
-                1 => selected.generation = 3,
+                1 => selected.generation = 4,
                 2 => selected.max_frame_size = 4095,
                 3 => selected.max_frame_size = 4 * 1024 * 1024 + 1,
                 4 => selected.max_in_flight = 65,
@@ -399,6 +407,11 @@ fn all_checked_operations_use_shared_records_and_full_width_values() {
 #[test]
 fn generation_two_checked_operations_use_stable_names_and_typed_results() {
     let checkpoint = CreateCheckpoint(CheckpointCreate {
+        retain_configuration: None,
+        retain_configuration_block_capacity: None,
+        retain_configuration_exec_limits: None,
+        retain_configuration_freeze_resources: None,
+        retain_configuration_storage: None,
         guest_flush: None,
         record_integrity: true,
         checkpoint_id: "full-1".into(),
@@ -410,6 +423,11 @@ fn generation_two_checked_operations_use_stable_names_and_typed_results() {
     );
     assert_eq!(
         CreateDiskCheckpoint(DiskCheckpointCreate {
+            retain_configuration: None,
+            retain_configuration_block_capacity: None,
+            retain_configuration_exec_limits: None,
+            retain_configuration_freeze_resources: None,
+            retain_configuration_storage: None,
             guest_flush: None,
             checkpoint_id: "disk-1".into(),
         })
@@ -566,13 +584,42 @@ fn partial_secret_progress_is_preserved_and_inconsistent_or_duplicate_records_re
 }
 
 #[test]
+fn resize_extension_is_opt_in_and_has_no_legacy_mutation_fallback() {
+    use microsandbox_protocol::resize::{ResizeRequest, ResizeTarget};
+    let legacy: RuntimeCapabilities =
+        serde_json::from_str(r#"{"cpu_resize":true,"memory_resize":true,"secrets_update":false}"#)
+            .unwrap();
+    assert!(!legacy.resize_operations);
+    assert!(
+        serde_json::to_value(legacy)
+            .unwrap()
+            .get("resize_operations")
+            .is_none()
+    );
+    let request = ManageResize(ResizeRequest::Apply {
+        runtime_boot_id: "boot".into(),
+        target: ResizeTarget::Memory {
+            total_mib: u64::MAX,
+        },
+    });
+    assert_eq!(request.message().unwrap().message_type, "control.resize");
+    assert!(matches!(
+        request.compatibility_json_bytes(),
+        Err(ControlClientError::UnsupportedMode)
+    ));
+    let decoded: ResizeRequest = wire::decode_record(&request.message().unwrap().payload).unwrap();
+    assert_eq!(decoded, request.0);
+}
+
+#[test]
 fn network_policy_replace_pins_its_payload_and_requires_a_new_revision() {
     let replace = ReplaceNetworkPolicy(NetworkPolicyReplace {
         policy: probe_policy(),
+        placeholder_passthrough_hosts: None,
     });
     let encoded = replace.message().unwrap();
     assert_eq!(encoded.message_type, "control.network-policy.replace");
-    assert_eq!(replace.min_generation(), 2);
+    assert_eq!(replace.min_generation(), 3);
     // Byte-identical to the protocol crate's pinned request payload.
     assert_eq!(
         hex(&encoded.payload),
@@ -582,7 +629,7 @@ fn network_policy_replace_pins_its_payload_and_requires_a_new_revision() {
     let result = NetworkPolicyResult { revision: 2 };
     assert_eq!(
         replace
-            .decode(message_at(2, "control.network-policy.result", &result))
+            .decode(message_at(3, "control.network-policy.result", &result))
             .unwrap(),
         result
     );
@@ -590,21 +637,27 @@ fn network_policy_replace_pins_its_payload_and_requires_a_new_revision() {
     for revision in [0, 1] {
         assert!(matches!(
             replace.decode(message_at(
-                2,
+                3,
                 "control.network-policy.result",
                 &NetworkPolicyResult { revision }
             )),
             Err(ControlClientError::InvalidResponse { .. })
         ));
     }
-    // The reply is defined by generation two only.
-    assert!(matches!(
-        replace.decode(message_at(1, "control.network-policy.result", &result)),
-        Err(ControlClientError::InvalidResponse { .. })
-    ));
+    // The operation is defined by generation three and later.
+    for generation in [1, 2] {
+        assert!(matches!(
+            replace.decode(message_at(
+                generation,
+                "control.network-policy.result",
+                &result
+            )),
+            Err(ControlClientError::InvalidResponse { .. })
+        ));
+    }
 
     let refusal = ControlError::rejected("invalid_network_policy", "safe diagnostic");
-    match replace.decode(message_at(2, "control.error", &refusal)) {
+    match replace.decode(message_at(3, "control.error", &refusal)) {
         Err(ControlClientError::Peer { error, .. }) => {
             assert_eq!(error.code, "invalid_network_policy")
         }

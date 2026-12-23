@@ -1,9 +1,10 @@
 import {
   MAX_FRAME_SIZE, WireError, readArray, readBool, readRecord, readText, readUint, required,
 } from "@microsandbox/protocol-client";
+import type { NetworkPolicy } from "@microsandbox/types";
 
 export const MIN_CONTROL_GENERATION = 1;
-export const CONTROL_GENERATION = 2;
+export const CONTROL_GENERATION = 3;
 /** Hello and welcome envelopes keep their generation-one bootstrap encoding. */
 export const CONTROL_HANDSHAKE_GENERATION = 1;
 export const CONTROL_PROTOCOL = "msb.control";
@@ -18,6 +19,9 @@ export const CONTROL_GENERATION_TWO_MESSAGES = [
   "control.branch.create", "control.branch.result", "control.pause", "control.resume",
   "control.pause.state", "control.root-disk.grow", "control.root-disk.state",
   "control.disk.compact", "control.disk.compact.result",
+] as const;
+/** Application messages introduced by framed control generation three. */
+export const CONTROL_GENERATION_THREE_MESSAGES = [
   "control.network-policy.replace", "control.network-policy.result",
 ] as const;
 
@@ -30,10 +34,19 @@ export type ControlWelcome = {
 };
 export type Capabilities = { root_disk_grow?: boolean; cpu_resize: boolean; memory_resize: boolean; secrets_update: boolean };
 export type RuntimeCapabilities = Capabilities & {
+  configuration_capture?: boolean;
+  configuration_block_capacity?: boolean;
+  configuration_exec_limits?: boolean;
+  configuration_freeze_resources?: boolean;
+  configuration_storage?: boolean;
   guest_flush_policy?: boolean; optional_disk_integrity?: boolean; branch_create?: boolean;
   branch_memfd?: boolean; pause_resume?: boolean; disk_compact?: boolean;
   disk_compact_owned?: boolean; checkpoint_create?: boolean; disk_checkpoint_create?: boolean;
-  network_policy_update?: boolean;
+};
+/** Generation-three additive capability record, kept separate from the released generations. */
+export type RuntimeCapabilitiesGenerationThree = RuntimeCapabilities & {
+  network_policy_update: boolean;
+  placeholder_passthrough_update: boolean;
 };
 /** Every memory observation is bigint, including zero and small values. */
 export type MemoryState = { boot_mib: bigint; target_mib: bigint; current_mib: bigint; max_mib: bigint };
@@ -52,17 +65,26 @@ export type SecretsResult =
   | { outcome: "failed"; applied_count: number; failed_index: number; error: ControlError };
 export type GuestFlush = "auto" | "required" | "skip";
 export type CheckpointCaptureIntent = "full_snapshot" | "park" | "transparent_transfer";
+/** Digest-only reference to private capture evidence; never portable configuration. */
+export type ConfigurationCaptureReceipt = { sha256: string };
 export type CheckpointCreate = {
+  retain_configuration_block_capacity?: boolean;
+  retain_configuration_exec_limits?: boolean;
+  retain_configuration_freeze_resources?: boolean;
+  retain_configuration_storage?: boolean;
+  retain_configuration?: boolean;
   guest_flush?: GuestFlush; record_integrity: boolean; checkpoint_id: string;
   intent: CheckpointCaptureIntent;
 };
 export type CheckpointState = {
+  configuration?: ConfigurationCaptureReceipt;
   checkpoint_id: string; checkpoint_root: string; path: string; memory_mode: string;
   memory_logical_bytes: bigint; memory_emitted_bytes: bigint;
 };
 export type CheckpointResult = { checkpoint?: CheckpointState; recovery_error?: string };
-export type DiskCheckpointCreate = { guest_flush?: GuestFlush; checkpoint_id: string };
+export type DiskCheckpointCreate = { retain_configuration_block_capacity?: boolean; retain_configuration_exec_limits?: boolean; retain_configuration_freeze_resources?: boolean; retain_configuration_storage?: boolean; retain_configuration?: boolean; guest_flush?: GuestFlush; checkpoint_id: string };
 export type DiskCheckpointState = {
+  configuration?: ConfigurationCaptureReceipt;
   checkpoint_id: string; path: string; disk: unknown; owned_volumes: readonly unknown[];
 };
 export type BranchCreate = {
@@ -78,6 +100,13 @@ export type RootDiskState = {
 };
 /** Tenant policy revision in force after a successful replacement; 1 is the launch policy. */
 export type NetworkPolicyResult = { revision: bigint };
+/** Host allowlist pattern encoded as the shared external-tagged enum. */
+export type HostPattern = { exact: string } | { wildcard: string } | "any";
+/** Replace the running sandbox's complete tenant policy and optional passthrough hosts. */
+export type NetworkPolicyReplace = {
+  policy: NetworkPolicy;
+  placeholder_passthrough_hosts?: readonly HostPattern[];
+};
 export type DiskCompactionTarget =
   | { kind: "all" }
   | { kind: "root" }
@@ -163,6 +192,11 @@ export function decodeRuntimeCapabilities(bytes: Uint8Array): RuntimeCapabilitie
   const fields = readRecord(bytes);
   const optional = (name: string): boolean => fields.has(name) ? readBool(required(fields, name)) : false;
   return {
+    configuration_capture: optional("configuration_capture"),
+    configuration_block_capacity: optional("configuration_block_capacity"),
+    configuration_exec_limits: optional("configuration_exec_limits"),
+    configuration_freeze_resources: optional("configuration_freeze_resources"),
+    configuration_storage: optional("configuration_storage"),
     root_disk_grow: optional("root_disk_grow"), guest_flush_policy: optional("guest_flush_policy"),
     optional_disk_integrity: optional("optional_disk_integrity"), branch_create: optional("branch_create"),
     branch_memfd: optional("branch_memfd"), pause_resume: optional("pause_resume"),
@@ -170,7 +204,15 @@ export function decodeRuntimeCapabilities(bytes: Uint8Array): RuntimeCapabilitie
     cpu_resize: readBool(required(fields, "cpu_resize")), memory_resize: readBool(required(fields, "memory_resize")),
     secrets_update: readBool(required(fields, "secrets_update")), checkpoint_create: optional("checkpoint_create"),
     disk_checkpoint_create: optional("disk_checkpoint_create"),
+  };
+}
+export function decodeRuntimeCapabilitiesGenerationThree(bytes: Uint8Array): RuntimeCapabilitiesGenerationThree {
+  const fields = readRecord(bytes);
+  const optional = (name: string): boolean => fields.has(name) ? readBool(required(fields, name)) : false;
+  return {
+    ...decodeRuntimeCapabilities(bytes),
     network_policy_update: optional("network_policy_update"),
+    placeholder_passthrough_update: optional("placeholder_passthrough_update"),
   };
 }
 export function decodeMemoryState(bytes: Uint8Array): MemoryState {
@@ -219,6 +261,7 @@ export function decodeCheckpointResult(bytes: Uint8Array): CheckpointResult {
   if (fields.has("checkpoint")) {
     const checkpoint = readRecord(required(fields, "checkpoint"));
     result.checkpoint = {
+      ...(checkpoint.has("configuration") ? { configuration: { sha256: text(readRecord(required(checkpoint, "configuration")), "sha256") } } : {}),
       checkpoint_id: text(checkpoint, "checkpoint_id"), checkpoint_root: text(checkpoint, "checkpoint_root"),
       path: text(checkpoint, "path"), memory_mode: text(checkpoint, "memory_mode"),
       memory_logical_bytes: readUint(required(checkpoint, "memory_logical_bytes"), 64),
@@ -237,6 +280,7 @@ export function decodeDiskCheckpointState(bytes: Uint8Array, decoded?: unknown):
     throw new WireError("invalid_record");
   }
   return {
+    ...(fields.has("configuration") ? { configuration: { sha256: text(readRecord(required(fields, "configuration")), "sha256") } } : {}),
     checkpoint_id: text(fields, "checkpoint_id"), path: text(fields, "path"),
     disk: value.disk, owned_volumes: value.owned_volumes ?? [],
   };

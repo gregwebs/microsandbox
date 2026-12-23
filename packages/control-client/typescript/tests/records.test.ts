@@ -6,12 +6,14 @@ import {
 import {
   CompactDisks, ControlClientError, CreateBranch, CreateCheckpoint, CreateDiskCheckpoint,
   GetCapabilities, GetCpuState, GetMemoryState, GetPauseState, GetRuntimeCapabilities,
-  GrowRootDisk, PauseRuntime, ReplaceNetworkPolicy, ResumeRuntime, SetCpuTarget, SetMemoryTarget,
-  UpdateSecrets, MiB, GiB, KiB, decodeCapabilities, decodeControlError, decodeCpuState,
-  decodeHello, decodeMemoryState, decodeNetworkPolicyResult, decodeSecretsResult,
+  GetRuntimeCapabilitiesGenerationThree, GrowRootDisk, PauseRuntime, ReplaceNetworkPolicy,
+  ResumeRuntime, SetCpuTarget, SetMemoryTarget, UpdateSecrets, MiB, GiB, KiB,
+  decodeCapabilities, decodeControlError, decodeCpuState, decodeHello, decodeMemoryState,
+  decodeNetworkPolicyResult, decodeRuntimeCapabilitiesGenerationThree, decodeSecretsResult,
   decodeSecretsUpdate, decodeWelcome,
 } from "../src/index.js";
 import type { NetworkPolicy } from "@microsandbox/types";
+import type { NetworkPolicyReplace } from "../src/index.js";
 
 const fixtures = JSON.parse(readFileSync(new URL("../../../protocol-fixtures/control-v1.json", import.meta.url), "utf8")) as {
   cases: Array<{ name: string; type: string; frame_hex: string; payload_hex: string }>;
@@ -195,9 +197,9 @@ const probePolicy = {
   }],
 } satisfies NetworkPolicy;
 
-it("replaces the tenant policy and pins the same golden bytes as the Rust client", () => {
+it("replaces the tenant policy on generation three and pins the same golden bytes as the Rust client", () => {
   const request = new ReplaceNetworkPolicy(probePolicy);
-  expect(request.minGeneration).toBe(2);
+  expect(request.minGeneration).toBe(3);
   expect(request.message().type).toBe("control.network-policy.replace");
   // Byte-identical to the protocol crate's pinned request payload.
   expect(Buffer.from(request.message().payload).toString("hex")).toBe(
@@ -205,14 +207,58 @@ it("replaces the tenant policy and pins the same golden bytes as the Rust client
   );
   // The protocol crate's pinned reply payload decodes to the same revision.
   expect(decodeNetworkPolicyResult(Buffer.from("a1687265766973696f6e02", "hex"))).toEqual({ revision: 2n });
-  expect(request.decode(frame("control.network-policy.result", { revision: 2 }, 1, 2))).toEqual({ revision: 2n });
+  expect(request.decode(frame("control.network-policy.result", { revision: 2 }, 1, 3))).toEqual({ revision: 2n });
   // A replacement can never report the launch revision.
   for (const revision of [0, 1]) {
-    expect(() => request.decode(frame("control.network-policy.result", { revision }, 1, 2))).toThrow(ControlClientError);
+    expect(() => request.decode(frame("control.network-policy.result", { revision }, 1, 3))).toThrow(ControlClientError);
   }
-  expect(request.decode(frame("control.network-policy.result", { revision: 0xffffffffffffffffn }, 1, 2)))
+  expect(request.decode(frame("control.network-policy.result", { revision: 0xffffffffffffffffn }, 1, 3)))
     .toEqual({ revision: 0xffffffffffffffffn });
-  expect(() => request.decode(frame("control.network-policy.result", { revision: 2 }, 1, 1))).toThrow(ControlClientError);
-  try { request.decode(frame("control.error", { code: "invalid_network_policy", message: "refused", effect: "none" }, 1, 2)); throw new Error("expected rejection"); }
+  for (const generation of [1, 2]) {
+    expect(() => request.decode(frame("control.network-policy.result", { revision: 2 }, 1, generation))).toThrow(ControlClientError);
+  }
+  try { request.decode(frame("control.error", { code: "invalid_network_policy", message: "refused", effect: "none" }, 1, 3)); throw new Error("expected rejection"); }
   catch (error) { expect(error).toMatchObject({ code: "peer", peerError: { code: "invalid_network_policy" } }); }
+});
+it("snapshots placeholder passthrough hosts and decodes generation-three capabilities", () => {
+  const hosts = [{ exact: "api.example" }, { wildcard: "*.example" }];
+  const replacement: NetworkPolicyReplace = {
+    policy: probePolicy,
+    placeholder_passthrough_hosts: hosts,
+  };
+  const request = new ReplaceNetworkPolicy(replacement);
+  hosts.splice(0);
+  const inbound = new CborEnvelopeCodec().decode({
+    id: 7, flags: 1, body: encodeEnvelope({ v: 3, t: "control.network-policy.replace", p: request.message().payload }),
+  }).decodePayload() as { placeholder_passthrough_hosts: unknown[] };
+  expect(inbound.placeholder_passthrough_hosts).toEqual([
+    { exact: "api.example" }, { wildcard: "*.example" },
+  ]);
+  expect(() => new ReplaceNetworkPolicy({
+    policy: probePolicy, placeholder_passthrough_hosts: [{ exact: "bad\ud800" }],
+  })).toThrow(WireError);
+  expect(() => new ReplaceNetworkPolicy({
+    policy: probePolicy, placeholder_passthrough_hosts: [{ unknown: "api.example" } as never],
+  })).toThrow(WireError);
+
+  const capabilities = {
+    cpu_resize: true, memory_resize: false, secrets_update: true,
+    network_policy_update: true, placeholder_passthrough_update: true,
+  };
+  expect(new GetRuntimeCapabilitiesGenerationThree().minGeneration).toBe(3);
+  expect(new GetRuntimeCapabilitiesGenerationThree().decode(
+    frame("control.capabilities.result", capabilities, 1, 3),
+  )).toMatchObject({
+    network_policy_update: true, placeholder_passthrough_update: true,
+  });
+  expect(() => new GetRuntimeCapabilitiesGenerationThree().decode(
+    frame("control.capabilities.result", { ...capabilities, placeholder_passthrough_update: "yes" }, 1, 3),
+  )).toThrow(ControlClientError);
+  expect(() => new GetRuntimeCapabilitiesGenerationThree().decode(
+    frame("control.capabilities.result", capabilities, 1, 2),
+  )).toThrow(ControlClientError);
+  expect(decodeRuntimeCapabilitiesGenerationThree(encodeRecord({
+    cpu_resize: true, memory_resize: true, secrets_update: true,
+    network_policy_update: false, placeholder_passthrough_update: true,
+  }))).toMatchObject({ network_policy_update: false, placeholder_passthrough_update: true });
 });

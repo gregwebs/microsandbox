@@ -2,7 +2,7 @@
 
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicI32, Ordering},
     },
     time::Duration,
@@ -16,7 +16,7 @@ use microsandbox_protocol::{
 
 use microsandbox_types::EnvVar;
 
-use crate::{MicrosandboxResult, agent::AgentClient};
+use crate::{MicrosandboxResult, agent::AgentConnection};
 
 use super::io::{self, EventReceiver, InputWindow};
 
@@ -55,6 +55,7 @@ pub struct ExecOptions {
 /// Builder for [`ExecOptions`].
 #[derive(Default)]
 pub struct ExecOptionsBuilder {
+    inherited_argv: bool,
     options: ExecOptions,
 }
 
@@ -110,11 +111,19 @@ pub struct ExecHandle {
     /// Stdin sink (only if `StdinMode::Pipe` was used).
     stdin: Option<ExecSink>,
 
-    /// Bridge reference for sending signals/stdin.
-    client: Arc<AgentClient>,
+    /// Shared connection slot for sending signals/stdin. While the session is
+    /// running, the handle, its control clones, and its stdin sink keep the
+    /// connection open together. Once the guest reports a terminal event, the
+    /// event pump clears the slot after marking the connection finished so a
+    /// pooled connection returns immediately — even in GC-managed bindings
+    /// that keep handles alive after completion.
+    client: SessionConnection,
 
     /// Client-owned deadline state, shared with the independent event pump.
     timeout: Option<Arc<StreamTimeout>>,
+
+    /// Confirmed terminal outcome only; output and observer failures are not retained.
+    completion: Option<ExecCompletion>,
 
     /// Guest-reported terminating signal, published by the event mapper before it
     /// delivers `Exited`. `0` means no reported signal; independent of `timeout`
@@ -131,14 +140,38 @@ struct StreamTimeout {
     failure: Mutex<Option<String>>,
 }
 
+/// Reproducible terminal result, independent of the consumed event stream.
+enum ExecCompletion {
+    Exited(ExitStatus),
+    TimedOut(Duration),
+    Failed(ExecFailed),
+}
+
 /// Cloneable control handle for a streaming exec session.
 #[derive(Clone)]
 pub struct ExecControl {
     /// Correlation ID for this session.
     id: u32,
 
-    /// Bridge reference for sending control messages.
-    client: Arc<AgentClient>,
+    /// Shared connection slot cleared when the session reaches a terminal state.
+    client: SessionConnection,
+}
+
+/// Shared holder for an exec session's agent connection.
+///
+/// Clearing the inner `Option` on terminal exit releases a pooled connection
+/// deterministically without waiting for every handle or FFI wrapper to drop,
+/// and prevents late control or stdin calls from writing onto a recycled socket.
+#[derive(Clone)]
+struct SessionConnection {
+    slot: Arc<Mutex<Option<Arc<AgentConnection>>>>,
+}
+
+/// Non-owning view held by the session's background event pump so abandoning
+/// every caller handle still closes the underlying connection.
+#[derive(Clone)]
+struct WeakSessionConnection {
+    slot: Weak<Mutex<Option<Arc<AgentConnection>>>>,
 }
 
 /// Events emitted by a streaming exec session.
@@ -182,7 +215,7 @@ pub enum ExecEvent {
 /// Sink for writing to a running process's stdin.
 pub struct ExecSink {
     id: u32,
-    client: Arc<AgentClient>,
+    client: SessionConnection,
     /// Guest-advertised stdin allowance; absent for legacy buffering.
     window: Option<Arc<io::InputWindow>>,
     /// Serializes writes and EOF; true once EOF is committed to the transport queue.
@@ -194,10 +227,14 @@ pub struct ExecSink {
 //--------------------------------------------------------------------------------------------------
 
 impl ExecOptionsBuilder {
-    /// Prepend arguments resolved by a higher-level execution helper.
-    pub(crate) fn prepend_args(mut self, args: impl IntoIterator<Item = String>) -> Self {
-        self.options.args.splice(0..0, args);
+    /// Mark a program or arguments resolved from sandbox defaults by a higher-level client.
+    pub fn with_inherited_command(mut self, inherited: bool) -> Self {
+        self.inherited_argv = inherited;
         self
+    }
+
+    pub(crate) fn explicit_argv(&self) -> bool {
+        !self.inherited_argv
     }
 
     /// Append a command-line argument (e.g., `"-la"` or `"/tmp"`).
@@ -294,13 +331,31 @@ impl ExecOptionsBuilder {
         self
     }
 
+    /// Append multiple resource limits. An empty iterator leaves the existing
+    /// limits unchanged. See [`rlimit`](Self::rlimit).
+    pub fn rlimits(mut self, limits: impl IntoIterator<Item = Rlimit>) -> Self {
+        self.options.rlimits.extend(limits);
+        self
+    }
+
     /// Finalize the options. Called automatically when using the closure form.
     ///
-    /// Returns an error if any rlimit entry has `soft > hard`.
+    /// Returns an error if any rlimit entry has `soft > hard`, or if any env
+    /// entry has an empty key, a key containing `=` or NUL, or a value
+    /// containing NUL. Empty values and values containing `=` are accepted.
     pub fn build(self) -> MicrosandboxResult<ExecOptions> {
         validate_rlimits(&self.options.rlimits)?;
+        validate_exec_env(&self.options.env)?;
         Ok(self.options)
     }
+}
+
+/// Validates every per-exec environment variable pair.
+pub(crate) fn validate_exec_env(env: &[EnvVar]) -> MicrosandboxResult<()> {
+    for var in env {
+        crate::sandbox::init::validate_env_pair("exec env", &var.key, &var.value)?;
+    }
+    Ok(())
 }
 
 /// Validates that every rlimit has `soft <= hard`.
@@ -345,13 +400,71 @@ impl ExecOutput {
     }
 }
 
+impl ExecCompletion {
+    fn result(&self) -> MicrosandboxResult<ExitStatus> {
+        match self {
+            Self::Exited(status) => Ok(*status),
+            Self::TimedOut(duration) => Err(crate::MicrosandboxError::ExecTimeout(*duration)),
+            Self::Failed(failure) => Err(crate::MicrosandboxError::ExecFailed(failure.clone())),
+        }
+    }
+}
+
+impl SessionConnection {
+    fn from_arc(connection: Arc<AgentConnection>) -> Self {
+        Self {
+            slot: Arc::new(Mutex::new(Some(connection))),
+        }
+    }
+
+    fn get(&self) -> Option<Arc<AgentConnection>> {
+        self.slot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn downgrade(&self) -> WeakSessionConnection {
+        WeakSessionConnection {
+            slot: Arc::downgrade(&self.slot),
+        }
+    }
+}
+
+impl WeakSessionConnection {
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self { slot: Weak::new() }
+    }
+
+    fn upgrade(&self) -> Option<Arc<AgentConnection>> {
+        let slot = self.slot.upgrade()?;
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn take(&self) -> Option<Arc<AgentConnection>> {
+        let slot = self.slot.upgrade()?;
+        slot.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take()
+    }
+
+    fn take_and_finish(&self) -> Option<Arc<AgentConnection>> {
+        let connection = self.take()?;
+        connection.finish();
+        Some(connection)
+    }
+}
+
 impl ExecHandle {
     /// Create a new exec handle.
     fn new(
         id: u32,
         events: EventReceiver,
         stdin: Option<ExecSink>,
-        client: Arc<AgentClient>,
+        client: SessionConnection,
         timeout: Option<Arc<StreamTimeout>>,
         exit_signal: Arc<AtomicI32>,
     ) -> Self {
@@ -361,8 +474,13 @@ impl ExecHandle {
             stdin,
             client,
             timeout,
+            completion: None,
             exit_signal,
         }
+    }
+
+    pub(crate) fn retain_runtime(&mut self, runtime: Arc<crate::sandbox::state::RuntimeSession>) {
+        self.events.retain_runtime(runtime);
     }
 
     /// Get the execution session ID.
@@ -393,7 +511,7 @@ impl ExecHandle {
     pub fn control(&self) -> ExecControl {
         ExecControl {
             id: self.id,
-            client: Arc::clone(&self.client),
+            client: self.client.clone(),
         }
     }
 
@@ -403,7 +521,7 @@ impl ExecHandle {
         (
             ExecControl {
                 id: self.id,
-                client: Arc::clone(&self.client),
+                client: self.client.clone(),
             },
             self.stdin,
             self.events,
@@ -416,7 +534,29 @@ impl ExecHandle {
     /// while no events are polled. This raw event API reports the actual exit event;
     /// [`Self::wait`] and [`Self::collect`] report `ExecTimeout` after a timed-out exit.
     pub async fn recv(&mut self) -> Option<ExecEvent> {
-        self.events.recv().await
+        let event = self.events.recv().await?;
+        // Record before exposing the event, with no intervening await. Cancelling a
+        // caller cannot erase an outcome whose terminal event we already consumed.
+        if self.completion.is_none() {
+            self.completion = match &event {
+                ExecEvent::Exited { code } => {
+                    let expired = self
+                        .timeout
+                        .as_ref()
+                        .filter(|timeout| timeout.expired.load(Ordering::Acquire));
+                    Some(match expired {
+                        Some(timeout) => ExecCompletion::TimedOut(timeout.duration),
+                        None => ExecCompletion::Exited(ExitStatus {
+                            code: *code,
+                            success: *code == 0,
+                        }),
+                    })
+                }
+                ExecEvent::Failed(failure) => Some(ExecCompletion::Failed(failure.clone())),
+                _ => None,
+            };
+        }
+        Some(event)
     }
 
     /// Take the stdin sink (if `StdinMode::Pipe` was used).
@@ -431,35 +571,30 @@ impl ExecHandle {
     /// Returns `ExecTimeout` after the process exits following its configured deadline.
     /// Cancelling this wait does not cancel the deadline. Failure to deliver termination
     /// is reported separately, without claiming that the process exited.
+    /// Once observed through `wait`, `collect`, or `recv`, the terminal outcome is
+    /// retained: later waits return it without rerunning the command or replaying output.
     pub async fn wait(&mut self) -> MicrosandboxResult<ExitStatus> {
-        while let Some(event) = self.events.recv().await {
-            match event {
-                ExecEvent::Exited { code } => {
-                    self.check_timeout()?;
-                    return Ok(ExitStatus {
-                        code,
-                        success: code == 0,
-                    });
-                }
-                ExecEvent::Failed(payload) => {
-                    return Err(crate::MicrosandboxError::ExecFailed(payload));
-                }
-                _ => {}
+        loop {
+            if let Some(completion) = &self.completion {
+                return completion.result();
+            }
+            if self.recv().await.is_none() {
+                // EOF or lost observation does not confirm command completion.
+                return Err(self.incomplete_error());
             }
         }
-
-        Err(self.incomplete_error())
     }
 
     /// Wait for completion and collect all stdout/stderr.
     ///
     /// Uses the same timeout and termination-confirmation behavior as [`Self::wait`].
+    /// Records completion for later waits, but does not retain or replay output.
     pub async fn collect(&mut self) -> MicrosandboxResult<ExecOutput> {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let mut exit_code: Option<i32> = None;
 
-        while let Some(event) = self.events.recv().await {
+        while let Some(event) = self.recv().await {
             match event {
                 ExecEvent::Started { pid: _ } => {}
                 ExecEvent::Stdout(data) => {
@@ -537,11 +672,25 @@ impl ExecControl {
     /// Send a Unix signal (e.g., `libc::SIGTERM`, `libc::SIGINT`) to the
     /// running process inside the guest.
     pub async fn signal(&self, signal: i32) -> MicrosandboxResult<()> {
+        if !self.try_signal(signal).await? {
+            return Err(crate::MicrosandboxError::Runtime(
+                "exec session already ended".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Best-effort signal delivery that returns `Ok(false)` when the exec
+    /// session has already ended and released its connection.
+    pub(crate) async fn try_signal(&self, signal: i32) -> MicrosandboxResult<bool> {
+        let Some(client) = self.client.get() else {
+            return Ok(false);
+        };
         let payload = ExecSignal { signal };
-        self.client
+        client
             .send(self.id, MessageType::ExecSignal, &payload)
             .await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Send SIGKILL to the running process.
@@ -551,17 +700,31 @@ impl ExecControl {
 
     /// Resize the PTY for this session.
     pub async fn resize(&self, rows: u16, cols: u16) -> MicrosandboxResult<()> {
+        if !self.try_resize(rows, cols).await? {
+            return Err(crate::MicrosandboxError::Runtime(
+                "exec session already ended".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Best-effort PTY resize that returns `Ok(false)` when the exec session
+    /// has already ended and released its connection.
+    pub(crate) async fn try_resize(&self, rows: u16, cols: u16) -> MicrosandboxResult<bool> {
+        let Some(client) = self.client.get() else {
+            return Ok(false);
+        };
         let payload = ExecResize { rows, cols };
-        self.client
+        client
             .send(self.id, MessageType::ExecResize, &payload)
             .await?;
-        Ok(())
+        Ok(true)
     }
 }
 
 impl ExecSink {
     /// Create a new stdin sink.
-    fn new(id: u32, client: Arc<AgentClient>, window: Option<Arc<InputWindow>>) -> Self {
+    fn new(id: u32, client: SessionConnection, window: Option<Arc<InputWindow>>) -> Self {
         Self {
             id,
             client,
@@ -591,12 +754,17 @@ impl ExecSink {
             window.wait_started().await?;
         }
 
+        let client = self
+            .client
+            .get()
+            .ok_or_else(|| crate::MicrosandboxError::Runtime("execution stdin closed".into()))?;
+
         if let Some(window) = &self.window {
-            window.send(&self.client, self.id, data).await?;
+            window.send(&client, self.id, data).await?;
             return Ok(());
         }
 
-        self.client
+        client
             .send(
                 self.id,
                 MessageType::ExecStdin,
@@ -616,12 +784,20 @@ impl ExecSink {
         if *closed {
             return Ok(());
         }
+        if self.client.get().is_none() {
+            *closed = true;
+            return Ok(());
+        }
         if let Some(window) = &self.window {
             window.wait_started().await?;
         }
+        let Some(client) = self.client.get() else {
+            *closed = true;
+            return Ok(());
+        };
 
         // An empty frame is the protocol's EOF marker.
-        self.client
+        client
             .send_and_commit(
                 self.id,
                 MessageType::ExecStdin,
@@ -641,9 +817,15 @@ pub(crate) mod agent {
     //! Local exec dispatch keyed by `(sandbox_name, cmd, opts)`.
     //!
     //! Opens a fresh agent UDS each call (option A in the parity plan).
+    //!
+    //! On cloud, a remote context may give a call an idle connection kept open after an earlier
+    //! call finished. The call still has that connection to itself.
 
     use std::{
-        sync::{Arc, Weak},
+        sync::{
+            Arc,
+            atomic::{AtomicI32, Ordering},
+        },
         time::Duration,
     };
 
@@ -657,23 +839,26 @@ pub(crate) mod agent {
     };
     use tokio::{
         sync::{mpsc, watch},
+        task::JoinHandle,
         time::Instant,
     };
 
+    #[cfg(feature = "ssh")]
+    use crate::agent::AgentClient;
     use crate::{
         MicrosandboxError, MicrosandboxResult,
-        agent::AgentClient,
-        sandbox::{SandboxConfig, build_exec_request, fs::agent::connect_agent},
+        agent::{AGENT_CONNECT_TIMEOUT, AgentConnection},
+        sandbox::SandboxConfig,
     };
 
     use super::{
-        ExecEvent, ExecHandle, ExecOptions, ExecOutput, ExecSink, ExitStatus, StdinMode,
-        StreamTimeout,
+        ExecEvent, ExecHandle, ExecOptions, ExecOutput, ExecSink, ExitStatus, SessionConnection,
+        StdinMode, StreamTimeout, WeakSessionConnection,
         io::{self, EventReceiver},
     };
 
     pub(crate) async fn exec_stream(
-        backend: &dyn crate::backend::Backend,
+        backend: &dyn crate::context::Context,
         name: &str,
         config: &SandboxConfig,
         cmd: String,
@@ -682,8 +867,15 @@ pub(crate) mod agent {
         exec_stream_with_pty_size(backend, name, config, cmd, opts, 24, 80).await
     }
 
+    pub(crate) struct ExecSessionSpec {
+        pub(crate) cmd: String,
+        pub(crate) opts: ExecOptions,
+        pub(crate) size: (u16, u16),
+        pub(crate) explicit_argv: bool,
+    }
+
     pub(crate) async fn exec_stream_with_pty_size(
-        backend: &dyn crate::backend::Backend,
+        backend: &dyn crate::context::Context,
         name: &str,
         config: &SandboxConfig,
         cmd: String,
@@ -691,7 +883,55 @@ pub(crate) mod agent {
         rows: u16,
         cols: u16,
     ) -> MicrosandboxResult<ExecHandle> {
-        let client = Arc::new(connect_agent(backend, name).await?);
+        let client = backend.dial_agent(name, AGENT_CONNECT_TIMEOUT).await?;
+        exec_stream_on_connection(
+            AgentConnection::fresh(client),
+            name,
+            config,
+            ExecSessionSpec {
+                cmd,
+                opts,
+                size: (rows, cols),
+                explicit_argv: true,
+            },
+        )
+        .await
+    }
+
+    #[cfg(feature = "ssh")]
+    pub(crate) async fn exec_stream_on_client(
+        client: Arc<AgentClient>,
+        name: &str,
+        config: &SandboxConfig,
+        spec: ExecSessionSpec,
+    ) -> MicrosandboxResult<ExecHandle> {
+        exec_stream_on_connection(AgentConnection::shared(client), name, config, spec).await
+    }
+
+    pub(crate) async fn exec_stream_on_connection(
+        connection: AgentConnection,
+        name: &str,
+        config: &SandboxConfig,
+        spec: ExecSessionSpec,
+    ) -> MicrosandboxResult<ExecHandle> {
+        start_session(connection, name, config, spec).await
+    }
+
+    async fn start_session(
+        connection: AgentConnection,
+        name: &str,
+        config: &SandboxConfig,
+        spec: ExecSessionSpec,
+    ) -> MicrosandboxResult<ExecHandle> {
+        let ExecSessionSpec {
+            cmd,
+            opts,
+            size,
+            explicit_argv,
+        } = spec;
+        super::validate_exec_env(&opts.env)?;
+        let client = Arc::new(connection);
+        let (rows, cols) = size;
         let policy = client.ready()?.exec_limits;
 
         if let Some(policy) = policy {
@@ -748,16 +988,26 @@ pub(crate) mod agent {
             "exec_stream"
         );
 
-        let req = build_exec_request(
-            config, cmd, args, cwd, user, &env, &rlimits, tty, rows, cols,
-        );
+        let req = crate::sandbox::build_exec_request_from_spec(crate::sandbox::ExecRequestSpec {
+            config,
+            cmd,
+            args,
+            cwd,
+            user,
+            env: &env,
+            rlimits: &rlimits,
+            tty,
+            rows,
+            cols,
+        });
         let input_window = policy.filter(|_| controlled).map(|policy| {
             io::InputWindow::new(policy.input_limit, policy.stdin_chunk_size as usize)
         });
-        let (id, rx) = client.stream(MessageType::ExecRequest, &req).await?;
+        let (id, rx) = client.stream_exec(&req, &env, explicit_argv).await?;
+        let session = SessionConnection::from_arc(client);
 
         let stdin = match &stdin_mode {
-            StdinMode::Pipe => Some(ExecSink::new(id, Arc::clone(&client), input_window.clone())),
+            StdinMode::Pipe => Some(ExecSink::new(id, session.clone(), input_window.clone())),
             _ => None,
         };
 
@@ -768,15 +1018,16 @@ pub(crate) mod agent {
             StdinMode::Bytes(data) => Some(data),
             _ => None,
         };
-        if let Some(data) = finite_input {
-            let sink = ExecSink::new(id, Arc::clone(&client), input_window.clone());
+        let feeder = finite_input.map(|data| {
+            let sink = ExecSink::new(id, session.clone(), input_window.clone());
+
             tokio::spawn(async move {
                 if !data.is_empty() {
                     let _ = sink.write(data).await;
                 }
                 let _ = sink.close().await;
-            });
-        }
+            })
+        });
 
         // One signal slot per exec: 0 means "no reported signal", so a fresh
         // allocation per handle is what keeps identity from leaking across
@@ -790,10 +1041,11 @@ pub(crate) mod agent {
             rx,
             event_tx,
             deadline.zip(timeout.clone()),
-            Arc::downgrade(&client),
+            session.downgrade(),
             id,
             acknowledgements,
             input_window,
+            feeder,
             Arc::clone(&exit_signal),
         ));
 
@@ -801,14 +1053,14 @@ pub(crate) mod agent {
             id,
             event_rx,
             stdin,
-            client,
+            session,
             timeout,
             exit_signal,
         ))
     }
 
     pub(crate) async fn exec(
-        backend: &dyn crate::backend::Backend,
+        backend: &dyn crate::context::Context,
         name: &str,
         config: &SandboxConfig,
         cmd: String,
@@ -817,8 +1069,14 @@ pub(crate) mod agent {
         // Buffered exec keeps its existing deadline and error contract. Do not start a
         // second timer in its underlying streaming session.
         let timeout_duration = opts.timeout.take();
-        let mut handle = exec_stream(backend, name, config, cmd, opts).await?;
+        let handle = exec_stream(backend, name, config, cmd, opts).await?;
+        collect_buffered(handle, timeout_duration).await
+    }
 
+    pub(crate) async fn collect_buffered(
+        mut handle: ExecHandle,
+        timeout_duration: Option<Duration>,
+    ) -> MicrosandboxResult<ExecOutput> {
         match timeout_duration {
             Some(duration) => match tokio::time::timeout(duration, handle.collect()).await {
                 Ok(result) => result,
@@ -836,6 +1094,10 @@ pub(crate) mod agent {
 
     /// Background task that converts raw protocol messages into [`ExecEvent`]s.
     ///
+    /// `feeder` is the task writing input the caller supplied up front, when there was any. It
+    /// holds the session's connection, so on a connection that goes back to a pool the pump
+    /// stops it once the guest ends the session.
+    ///
     /// Each parameter is one piece of per-exec state this task owns for the life
     /// of the session, and the tests construct them individually to prove a single
     /// seam (the deadline, the acknowledgement path, the shared signal slot), so
@@ -845,11 +1107,12 @@ pub(crate) mod agent {
         mut rx: mpsc::Receiver<Message>,
         tx: mpsc::UnboundedSender<ExecEvent>,
         timeout: Option<(Instant, Arc<StreamTimeout>)>,
-        client: Weak<AgentClient>,
+        client: WeakSessionConnection,
         id: u32,
         acknowledgements: Option<io::OutputAcknowledgements>,
         input_window: Option<Arc<io::InputWindow>>,
-        exit_signal: Arc<super::AtomicI32>,
+        feeder: Option<JoinHandle<()>>,
+        exit_signal: Arc<AtomicI32>,
     ) {
         let policy = client
             .upgrade()
@@ -882,6 +1145,7 @@ pub(crate) mod agent {
         };
 
         let worker = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(acknowledgement));
+        let acknowledging = worker.abort_handle();
         let acknowledgement = async move { worker.await.map_err(|error| error.to_string())? };
         tokio::pin!(acknowledgement);
 
@@ -902,7 +1166,9 @@ pub(crate) mod agent {
             .await
         };
         let mut monitor = Some(Box::pin(monitor));
+        let mut acknowledgement_completed = false;
         let mut reader_closed = false;
+        let mut ended = None;
         loop {
             let msg = tokio::select! {
                 // Preserve completion while a retained stdin/control handle owns the connection.
@@ -912,6 +1178,7 @@ pub(crate) mod agent {
                 },
 
                 result = &mut acknowledgement => {
+                    acknowledgement_completed = true;
                     if let Err(error) = result
                         && !tx.is_closed()
                     {
@@ -974,20 +1241,19 @@ pub(crate) mod agent {
                     Err(_) => continue,
                 },
                 MessageType::ExecExited => {
-                    if let Ok(exited) = msg.payload::<ExecExited>() {
+                    ended = msg.payload::<ExecExited>().ok().map(|exited| {
                         // Publish identity before the terminal event so any observer of
                         // `Exited` can already read it. A normal or pre-signal payload
                         // stores 0 explicitly: the accessor must never report an older
-                        // exec's signal for this one.
-                        exit_signal.store(exited.signal.unwrap_or(0), super::Ordering::Release);
-                        let _ = tx.send(ExecEvent::Exited { code: exited.code });
-                    }
+                        // exec's signal for this one. `ended` delays delivery until after
+                        // connection cleanup, preserving that ordering.
+                        exit_signal.store(exited.signal.unwrap_or(0), Ordering::Release);
+                        ExecEvent::Exited { code: exited.code }
+                    });
                     break;
                 }
                 MessageType::ExecFailed => {
-                    if let Ok(failed) = msg.payload::<ExecFailed>() {
-                        let _ = tx.send(ExecEvent::Failed(failed));
-                    }
+                    ended = msg.payload::<ExecFailed>().ok().map(ExecEvent::Failed);
                     break;
                 }
                 MessageType::ExecStdinError => {
@@ -1037,6 +1303,31 @@ pub(crate) mod agent {
             }
         }
 
+        // Drop any pending deadline future and stop helper tasks before taking the
+        // shared connection slot so no background task holds an extra strong reference.
+        drop(monitor);
+        if !acknowledgement_completed {
+            acknowledging.abort();
+            let _ = acknowledgement.await;
+        }
+        if let Some(feeder) = feeder {
+            feeder.abort();
+            let _ = feeder.await;
+        }
+
+        if let Some(event) = ended {
+            // Release the shared connection slot before notifying the caller, so a pooled
+            // connection returns immediately even when GC-managed bindings retain
+            // ExecHandle, ExecControl, or ExecSink after the command ends.
+            if let Some(connection) = client.take_and_finish() {
+                drop(connection);
+            }
+
+            let _ = tx.send(event);
+        } else {
+            drop(client.take());
+        }
+
         if let Some(window) = input_window {
             window.close();
         }
@@ -1080,17 +1371,22 @@ pub(crate) mod agent {
         use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
         use super::*;
+        use crate::{
+            agent::AgentClient,
+            sandbox::exec::{ExecOptionsBuilder, Rlimit, RlimitResource},
+            test_support::{expect_closed, expect_silence, pooled_agent_connection},
+        };
         use microsandbox_protocol::{codec, core::Ready, message::PROTOCOL_VERSION};
 
         const TEST_INPUT_LIMIT: u32 = 64 * 1024;
 
-        async fn flow_test_client() -> (Arc<AgentClient>, tokio::io::DuplexStream) {
+        async fn flow_test_client() -> (Arc<AgentConnection>, tokio::io::DuplexStream) {
             flow_test_client_with_version(PROTOCOL_VERSION).await
         }
 
         async fn flow_test_client_with_version(
             version: u8,
-        ) -> (Arc<AgentClient>, tokio::io::DuplexStream) {
+        ) -> (Arc<AgentConnection>, tokio::io::DuplexStream) {
             use tokio::io::AsyncWriteExt;
 
             let (host, mut peer) = tokio::io::duplex(1024);
@@ -1105,7 +1401,219 @@ pub(crate) mod agent {
                 peer
             };
             let (client, peer) = tokio::join!(connect, handshake);
-            (Arc::new(client.unwrap()), peer)
+            (Arc::new(AgentConnection::fresh(client.unwrap())), peer)
+        }
+
+        async fn completion_handle(
+            timeout: Option<Arc<StreamTimeout>>,
+        ) -> (
+            ExecHandle,
+            mpsc::UnboundedSender<ExecEvent>,
+            tokio::io::DuplexStream,
+        ) {
+            let (client, peer) = flow_test_client().await;
+            let (sender, receiver) = mpsc::unbounded_channel();
+            let (events, _) = EventReceiver::new(receiver, false);
+            (
+                ExecHandle::new(
+                    77,
+                    events,
+                    None,
+                    SessionConnection::from_arc(client),
+                    timeout,
+                    Arc::new(AtomicI32::new(0)),
+                ),
+                sender,
+                peer,
+            )
+        }
+
+        #[test]
+        fn rlimits_appends_in_order_and_build_rejects_inverted_range() {
+            let options = ExecOptionsBuilder::default()
+                .rlimits([
+                    Rlimit {
+                        resource: RlimitResource::Nofile,
+                        soft: 64,
+                        hard: 128,
+                    },
+                    Rlimit {
+                        resource: RlimitResource::Core,
+                        soft: 0,
+                        hard: 0,
+                    },
+                ])
+                .build()
+                .unwrap();
+
+            assert_eq!(options.rlimits.len(), 2);
+            assert_eq!(options.rlimits[0].resource, RlimitResource::Nofile);
+            assert_eq!(options.rlimits[0].soft, 64);
+            assert_eq!(options.rlimits[0].hard, 128);
+            assert_eq!(options.rlimits[1].resource, RlimitResource::Core);
+            assert_eq!(options.rlimits[1].soft, 0);
+            assert_eq!(options.rlimits[1].hard, 0);
+
+            let inverted = ExecOptionsBuilder::default()
+                .rlimits([Rlimit {
+                    resource: RlimitResource::Nofile,
+                    soft: 9,
+                    hard: 8,
+                }])
+                .build();
+            assert!(inverted.is_err());
+        }
+
+        #[tokio::test]
+        async fn completion_wait_is_repeatable_including_nonzero_exit() {
+            for code in [0, 17] {
+                let (mut handle, sender, _peer) = completion_handle(None).await;
+                sender
+                    .send(ExecEvent::Stdout(Bytes::from_static(b"discarded")))
+                    .unwrap();
+                sender.send(ExecEvent::Exited { code }).unwrap();
+                let first = handle.wait().await.unwrap();
+                // Keep the sender open: subsequent waits must not await another event.
+                let second = tokio::time::timeout(Duration::from_secs(1), handle.wait())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(first.code, code);
+                assert_eq!(second.code, first.code);
+                assert_eq!(second.success, code == 0);
+                drop(sender);
+                assert!(handle.recv().await.is_none());
+            }
+        }
+
+        #[tokio::test]
+        async fn completion_collect_then_wait_preserves_bytes_without_replay() {
+            let (mut handle, sender, _peer) = completion_handle(None).await;
+            sender
+                .send(ExecEvent::Stdout(Bytes::from_static(b"\xff\0out")))
+                .unwrap();
+            sender
+                .send(ExecEvent::Stderr(Bytes::from_static(b"\xfe\0err")))
+                .unwrap();
+            sender.send(ExecEvent::Exited { code: 3 }).unwrap();
+            drop(sender);
+            let output = handle.collect().await.unwrap();
+            assert_eq!(output.stdout_bytes().as_ref(), b"\xff\0out");
+            assert_eq!(output.stderr_bytes().as_ref(), b"\xfe\0err");
+            assert_eq!(handle.wait().await.unwrap().code, output.status().code);
+            assert!(handle.recv().await.is_none());
+        }
+
+        #[tokio::test]
+        async fn completion_received_exit_is_available_to_wait() {
+            let (mut handle, sender, _peer) = completion_handle(None).await;
+            sender.send(ExecEvent::Exited { code: 4 }).unwrap();
+            assert!(matches!(
+                handle.recv().await,
+                Some(ExecEvent::Exited { code: 4 })
+            ));
+            assert_eq!(handle.wait().await.unwrap().code, 4);
+            assert_eq!(handle.wait().await.unwrap().code, 4);
+        }
+
+        #[tokio::test]
+        async fn completion_failure_is_retained_through_each_observer() {
+            for observer in 0..3 {
+                let (mut handle, sender, _peer) = completion_handle(None).await;
+                sender
+                    .send(ExecEvent::Failed(ExecFailed {
+                        kind: ExecFailureKind::NotFound,
+                        errno: Some(2),
+                        errno_name: Some("ENOENT".to_owned()),
+                        message: "command missing".to_owned(),
+                        stage: Some("spawn".to_owned()),
+                    }))
+                    .unwrap();
+                match observer {
+                    0 => {
+                        assert!(handle.wait().await.is_err());
+                    }
+                    1 => {
+                        assert!(handle.collect().await.is_err());
+                    }
+                    _ => {
+                        assert!(matches!(handle.recv().await, Some(ExecEvent::Failed(_))));
+                    }
+                }
+                for _ in 0..2 {
+                    let MicrosandboxError::ExecFailed(failure) = handle.wait().await.unwrap_err()
+                    else {
+                        panic!("expected retained execution failure");
+                    };
+                    assert_eq!(failure.kind, ExecFailureKind::NotFound);
+                    assert_eq!(failure.errno, Some(2));
+                    assert_eq!(failure.errno_name.as_deref(), Some("ENOENT"));
+                    assert_eq!(failure.message, "command missing");
+                    assert_eq!(failure.stage.as_deref(), Some("spawn"));
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn completion_confirmed_timeout_is_retained() {
+            for observer in 0..3 {
+                let timeout = Arc::new(state());
+                timeout.expired.store(true, Ordering::Release);
+                let (mut handle, sender, _peer) = completion_handle(Some(timeout)).await;
+                sender.send(ExecEvent::Exited { code: 143 }).unwrap();
+                match observer {
+                    0 => {
+                        assert!(handle.wait().await.is_err());
+                    }
+                    1 => {
+                        assert!(handle.collect().await.is_err());
+                    }
+                    _ => {
+                        assert!(matches!(
+                            handle.recv().await,
+                            Some(ExecEvent::Exited { code: 143 })
+                        ));
+                    }
+                }
+                for _ in 0..2 {
+                    assert!(
+                        matches!(handle.wait().await, Err(MicrosandboxError::ExecTimeout(duration)) if duration == Duration::from_secs(1))
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn completion_cancelled_observer_does_not_finish_execution() {
+            let (mut handle, sender, _peer) = completion_handle(None).await;
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), handle.wait())
+                    .await
+                    .is_err()
+            );
+            assert!(handle.completion.is_none());
+            sender.send(ExecEvent::Exited { code: 0 }).unwrap();
+            assert!(handle.wait().await.unwrap().success);
+        }
+
+        #[tokio::test]
+        async fn completion_lost_transport_or_signal_failure_is_not_terminal() {
+            for signal_failed in [false, true] {
+                let timeout = Arc::new(state());
+                if signal_failed {
+                    timeout.expired.store(true, Ordering::Release);
+                    *timeout.failure.lock().unwrap() = Some("signal delivery failed".to_owned());
+                }
+                let (mut handle, sender, _peer) = completion_handle(Some(timeout)).await;
+                drop(sender);
+                for _ in 0..2 {
+                    assert!(matches!(
+                        handle.wait().await,
+                        Err(MicrosandboxError::Runtime(_))
+                    ));
+                    assert!(handle.completion.is_none());
+                }
+            }
         }
 
         #[tokio::test]
@@ -1118,7 +1626,11 @@ pub(crate) mod agent {
                 let (client, mut peer) = flow_test_client().await;
                 let window = super::super::io::InputWindow::new(TEST_INPUT_LIMIT, chunk_size);
                 window.mark_started();
-                let sink = ExecSink::new(77, client.clone(), Some(window.clone()));
+                let sink = ExecSink::new(
+                    77,
+                    SessionConnection::from_arc(client.clone()),
+                    Some(window.clone()),
+                );
                 let total = 2 * TEST_INPUT_LIMIT as usize + 3;
                 let writer = async {
                     sink.write(vec![7; total]).await.unwrap();
@@ -1192,7 +1704,7 @@ pub(crate) mod agent {
                     window.mark_started();
                     window
                 });
-                let sink = ExecSink::new(77, client, window);
+                let sink = ExecSink::new(77, SessionConnection::from_arc(client), window);
 
                 sink.write(b"aaaaa").await.unwrap();
                 sink.write(b"").await.unwrap();
@@ -1228,7 +1740,11 @@ pub(crate) mod agent {
                 if started {
                     window.mark_started();
                 }
-                let sink = ExecSink::new(77, client, Some(window.clone()));
+                let sink = ExecSink::new(
+                    77,
+                    SessionConnection::from_arc(client),
+                    Some(window.clone()),
+                );
                 let writer = async {
                     assert!(sink.write(vec![1; 256 * 1024]).await.is_err());
                 };
@@ -1260,7 +1776,7 @@ pub(crate) mod agent {
                     window.mark_started();
                     window
                 });
-                let sink = ExecSink::new(77, client.clone(), window);
+                let sink = ExecSink::new(77, SessionConnection::from_arc(client.clone()), window);
                 let mut close = Box::pin(sink.close());
                 // Queue EOF without yielding to the socket writer, then cancel its caller while
                 // the accepted frame still waits for physical delivery.
@@ -1412,19 +1928,21 @@ pub(crate) mod agent {
                 let (tx, events) = mpsc::unbounded_channel();
                 let (events, acknowledgements) =
                     super::super::io::EventReceiver::new(events, controlled);
+                let session = SessionConnection::from_arc(client);
                 let exit_signal = Arc::new(AtomicI32::new(0));
                 let pump = tokio::spawn(event_mapper_task(
                     rx,
                     tx,
                     Some((Instant::now() + Duration::from_secs(10), Arc::new(state()))),
-                    Arc::downgrade(&client),
+                    session.downgrade(),
                     id,
                     acknowledgements,
+                    None,
                     None,
                     Arc::clone(&exit_signal),
                 ));
                 let handle =
-                    ExecHandle::new(id, events, None, client, None, Arc::clone(&exit_signal));
+                    ExecHandle::new(id, events, None, session, None, Arc::clone(&exit_signal));
                 let control = handle.control();
 
                 let started =
@@ -1583,8 +2101,9 @@ pub(crate) mod agent {
                 rx,
                 events_tx,
                 Some((Instant::now() + Duration::from_secs(1), state.clone())),
-                Weak::new(),
+                WeakSessionConnection::empty(),
                 1,
+                None,
                 None,
                 None,
                 Arc::new(AtomicI32::new(0)),
@@ -1613,6 +2132,7 @@ pub(crate) mod agent {
 
         async fn mapped_exec(id: u32) -> MappedExec {
             let (client, peer) = flow_test_client().await;
+            let session = SessionConnection::from_arc(client);
             let (events_tx, events_rx) = mpsc::unbounded_channel();
             let (events, acknowledgements) = super::super::io::EventReceiver::new(events_rx, false);
             let (frames, frame_rx) = mpsc::channel(4);
@@ -1622,14 +2142,15 @@ pub(crate) mod agent {
                 frame_rx,
                 events_tx,
                 None,
-                Weak::new(),
+                WeakSessionConnection::empty(),
                 id,
                 acknowledgements,
+                None,
                 None,
                 Arc::clone(&exit_signal),
             ));
             MappedExec {
-                handle: ExecHandle::new(id, events, None, client, None, Arc::clone(&exit_signal)),
+                handle: ExecHandle::new(id, events, None, session, None, Arc::clone(&exit_signal)),
                 frames,
                 exit_signal,
                 _peer: peer,
@@ -1849,8 +2370,9 @@ pub(crate) mod agent {
                 rx,
                 events_tx,
                 Some((Instant::now(), state.clone())),
-                Weak::new(),
+                WeakSessionConnection::empty(),
                 1,
+                None,
                 None,
                 None,
                 Arc::new(AtomicI32::new(0)),
@@ -1871,6 +2393,235 @@ pub(crate) mod agent {
                     .contains("process exit is unconfirmed")
             );
         }
+
+        /// Start a command with piped stdin, so the request is all the session sends by itself.
+        async fn start_piped(connection: AgentConnection, cmd: &str) -> ExecHandle {
+            let opts = ExecOptions {
+                stdin: StdinMode::Pipe,
+                ..Default::default()
+            };
+            let config = SandboxConfig::default();
+
+            start_session(
+                connection,
+                "sandbox",
+                &config,
+                ExecSessionSpec {
+                    cmd: cmd.to_owned(),
+                    opts,
+                    size: (24, 80),
+                    explicit_argv: true,
+                },
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn expect_request(peer: &mut tokio::io::DuplexStream) -> Message {
+            let message = tokio::time::timeout(Duration::from_secs(2), codec::read_message(peer))
+                .await
+                .expect("the request arrives")
+                .unwrap();
+            assert_eq!(message.t, MessageType::ExecRequest);
+
+            message
+        }
+
+        async fn guest_started(peer: &mut tokio::io::DuplexStream, id: u32) {
+            let started =
+                Message::with_payload(MessageType::ExecStarted, id, &ExecStarted { pid: 7 })
+                    .unwrap();
+            codec::write_message(peer, &started).await.unwrap();
+        }
+
+        async fn guest_exited(peer: &mut tokio::io::DuplexStream, id: u32) {
+            let exited = Message::with_payload(
+                MessageType::ExecExited,
+                id,
+                &ExecExited {
+                    code: 0,
+                    signal: None,
+                },
+            )
+            .unwrap();
+            codec::write_message(peer, &exited).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn finished_session_hands_its_connection_back_immediately() {
+            let (connection, mut peer, pool) = pooled_agent_connection().await;
+            let mut handle = start_piped(connection, "true").await;
+            let control = handle.control();
+            let stdin = handle.take_stdin().unwrap();
+            let request = expect_request(&mut peer).await;
+            guest_started(&mut peer, request.id).await;
+            guest_exited(&mut peer, request.id).await;
+
+            let output = handle.collect().await.unwrap();
+
+            assert!(output.status().success);
+            assert_eq!(
+                pool.count(),
+                1,
+                "connection must return to the pool on exit without waiting for handles to drop"
+            );
+            assert!(control.signal(9).await.is_err());
+            assert!(control.resize(24, 80).await.is_err());
+            assert!(!control.try_signal(9).await.unwrap());
+            assert!(!control.try_resize(24, 80).await.unwrap());
+            assert!(stdin.write(b"late").await.is_err());
+            assert!(stdin.close().await.is_ok());
+            drop((handle, control, stdin));
+            expect_silence(&mut peer).await;
+        }
+
+        #[tokio::test]
+        async fn acknowledgement_failure_cleans_up_connection_and_closes_stdin() {
+            let (connection, peer, pool) = pooled_agent_connection().await;
+            let session = SessionConnection::from_arc(Arc::new(connection));
+            let window = super::super::io::InputWindow::new(TEST_INPUT_LIMIT, 16 * 1024);
+            let (_tx, rx) = mpsc::channel(1);
+            let (events_tx, events_rx) = mpsc::unbounded_channel();
+            let (mut events, acknowledgements) = EventReceiver::new(events_rx, true);
+
+            let pump = tokio::spawn(event_mapper_task(
+                rx,
+                events_tx.clone(),
+                None,
+                session.downgrade(),
+                1,
+                acknowledgements,
+                Some(window.clone()),
+                None,
+                Arc::new(AtomicI32::new(0)),
+            ));
+
+            // Close the guest transport so sending ExecOutputAck fails in the acknowledgement task.
+            drop(peer);
+            events_tx
+                .send(ExecEvent::Stdout(Bytes::from_static(b"output")))
+                .unwrap();
+            assert!(matches!(events.recv().await, Some(ExecEvent::Stdout(_))));
+
+            tokio::time::timeout(Duration::from_secs(2), pump)
+                .await
+                .expect("event pump must exit cleanly after acknowledgement failure")
+                .expect("event pump must not panic during cleanup");
+
+            assert!(session.get().is_none(), "failed session must release slot");
+            assert_eq!(pool.count(), 0, "failed session must not return to pool");
+            assert!(
+                window.wait_started().await.is_err(),
+                "stdin window must close on acknowledgement failure"
+            );
+            drop(session);
+        }
+
+        #[tokio::test]
+        async fn retained_control_keeps_running_session_alive_until_exit() {
+            let (connection, mut peer, pool) = pooled_agent_connection().await;
+            let handle = start_piped(connection, "sleep").await;
+            let control = handle.control();
+            let request = expect_request(&mut peer).await;
+            guest_started(&mut peer, request.id).await;
+
+            drop(handle);
+            assert_eq!(
+                pool.count(),
+                0,
+                "a running session with a retained control handle keeps its connection open"
+            );
+
+            control.signal(15).await.unwrap();
+            let signal =
+                tokio::time::timeout(Duration::from_secs(2), codec::read_message(&mut peer))
+                    .await
+                    .expect("signal reaches the guest while session is running")
+                    .unwrap();
+            assert_eq!(signal.t, MessageType::ExecSignal);
+            assert_eq!(signal.payload::<ExecSignal>().unwrap().signal, 15);
+
+            guest_exited(&mut peer, request.id).await;
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while pool.count() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("pooled connection returns once the running session exits");
+
+            assert!(control.signal(9).await.is_err());
+            drop(control);
+            expect_silence(&mut peer).await;
+        }
+
+        #[tokio::test]
+        async fn abandoned_session_closes_its_connection() {
+            let (connection, mut peer, pool) = pooled_agent_connection().await;
+            let handle = start_piped(connection, "sleep").await;
+            let request = expect_request(&mut peer).await;
+            guest_started(&mut peer, request.id).await;
+
+            drop(handle);
+            let next = tokio::time::timeout(Duration::from_secs(2), codec::read_message(&mut peer))
+                .await
+                .expect("the far end sees the connection close");
+
+            // Closing is the whole signal: no kill is sent in-band first.
+            assert!(next.is_err());
+            assert_eq!(pool.count(), 0);
+        }
+
+        #[tokio::test]
+        async fn session_that_never_started_hands_its_connection_back() {
+            let (connection, mut peer, pool) = pooled_agent_connection().await;
+            let mut handle = start_piped(connection, "missing").await;
+            let request = expect_request(&mut peer).await;
+            let refusal = ExecFailed {
+                kind: ExecFailureKind::Other,
+                errno: None,
+                errno_name: None,
+                message: "no such file".into(),
+                stage: None,
+            };
+            let failed =
+                Message::with_payload(MessageType::ExecFailed, request.id, &refusal).unwrap();
+            codec::write_message(&mut peer, &failed).await.unwrap();
+
+            let event = handle.recv().await;
+
+            assert!(matches!(event, Some(ExecEvent::Failed(_))));
+            assert_eq!(pool.count(), 1);
+            drop(handle);
+        }
+
+        #[tokio::test]
+        async fn cancelled_start_closes_its_connection() {
+            let (connection, mut peer, pool) = pooled_agent_connection().await;
+            let config = SandboxConfig::default();
+            let opts = ExecOptions {
+                stdin: StdinMode::Pipe,
+                ..Default::default()
+            };
+            let mut starting = Box::pin(start_session(
+                connection,
+                "sandbox",
+                &config,
+                ExecSessionSpec {
+                    cmd: "sleep".to_owned(),
+                    opts,
+                    size: (24, 80),
+                    explicit_argv: true,
+                },
+            ));
+
+            // The caller gives up while the request is still on its way out.
+            assert!(futures::poll!(starting.as_mut()).is_pending());
+            drop(starting);
+
+            expect_closed(&mut peer).await;
+            assert_eq!(pool.count(), 0);
+        }
     }
 }
 
@@ -1879,3 +2630,60 @@ pub(crate) mod agent {
 //--------------------------------------------------------------------------------------------------
 
 pub use microsandbox_types::{Rlimit, RlimitResource};
+
+//--------------------------------------------------------------------------------------------------
+// Tests
+//--------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::{ExecOptions, ExecOptionsBuilder, validate_exec_env};
+    use crate::sandbox::EnvVar;
+
+    #[test]
+    fn build_rejects_invalid_exec_env_pairs() {
+        assert!(ExecOptionsBuilder::default().env("", "x").build().is_err());
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("A=B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("A\0B", "x")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("K", "a\0b")
+                .build()
+                .is_err()
+        );
+        assert!(
+            ExecOptionsBuilder::default()
+                .envs([("OK", "1"), ("BAD=KEY", "2")])
+                .build()
+                .is_err()
+        );
+        assert!(ExecOptionsBuilder::default().env("K", "").build().is_ok());
+        assert!(
+            ExecOptionsBuilder::default()
+                .env("K", "v=x")
+                .build()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn validate_exec_env_rejects_direct_options_bypass() {
+        let mut opts = ExecOptions::default();
+        opts.env.push(EnvVar::new("A=B", "x"));
+        assert!(validate_exec_env(&opts.env).is_err());
+
+        let mut nul_key = ExecOptions::default();
+        nul_key.env.push(EnvVar::new("A\0B", "x"));
+        assert!(validate_exec_env(&nul_key.env).is_err());
+    }
+}

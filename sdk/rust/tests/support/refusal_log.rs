@@ -1,9 +1,9 @@
 //! Reads the runtime's `network.log` through the SDK's live `Network` log stream.
 //!
-//! Two test binaries need the same reader — `network_refusal_e2e.rs` and
-//! `tls_intercept.rs` — and a test target cannot import another one, so each
-//! includes this file with `#[path = "support/refusal_log.rs"] mod refusal_log;`.
-//! It adds no dependency and no production code.
+//! The consolidated integration test binary includes this file once from
+//! `integration/main.rs` and both `network_refusal_e2e.rs` and `tls_intercept.rs`
+//! import `crate::refusal_log::RefusalLog`. It adds no dependency and no
+//! production code.
 //!
 //! Every wait here is bounded by a caller-chosen deadline — [`RECORD_DEADLINE`]
 //! is the specification's 5 s live bound — and fails with the records it did

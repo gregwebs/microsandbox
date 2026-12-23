@@ -6,7 +6,7 @@ use ciborium::Value;
 use microsandbox_protocol::{
     codec::{self, MAX_FRAME_SIZE},
     control::*,
-    message::{Message, MessageType},
+    message::{Message, MessageType, PROTOCOL_VERSION},
     wire::{self, Envelope, WireError},
 };
 use microsandbox_types::{
@@ -51,7 +51,7 @@ fn probe_policy() -> NetworkPolicy {
 /// One `control.network-policy.replace` payload shaped exactly as `fields` describes.
 fn policy_envelope(policy: Value) -> Envelope {
     Envelope {
-        v: 2,
+        v: 3,
         t: "control.network-policy.replace".into(),
         p: bytes(&Value::Map(vec![field("policy", policy)])),
     }
@@ -334,28 +334,37 @@ fn generation_one_bytes_match_cross_language_fixtures() {
 
 #[test]
 fn neutral_envelope_preserves_existing_agent_encoding() {
-    let original = Message::with_payload(
-        MessageType::ExecStdin,
-        42,
-        &microsandbox_protocol::exec::ExecStdin {
-            data: b"input\0\xff".to_vec(),
-        },
-    )
-    .unwrap();
-    let neutral = Envelope {
-        v: original.v,
-        t: original.t.as_str().into(),
-        p: original.p.clone(),
-    };
-    let mut agent_bytes = Vec::new();
-    codec::encode_to_buf(&original, &mut agent_bytes).unwrap();
-    let mut neutral_bytes = Vec::new();
-    codec::encode_raw_to_buf(
-        &neutral.frame(original.id, original.flags).unwrap(),
-        &mut neutral_bytes,
-    )
-    .unwrap();
-    assert_eq!(agent_bytes, neutral_bytes);
+    // Agent resource observations deliberately introduce generation 11. The neutral envelope
+    // must still preserve every previous generation's framing and payload byte-for-byte.
+    for generation in 1..=PROTOCOL_VERSION {
+        let mut original = Message::with_payload(
+            MessageType::ExecStdin,
+            42,
+            &microsandbox_protocol::exec::ExecStdin {
+                data: b"input\0\xff".to_vec(),
+            },
+        )
+        .unwrap();
+        original.v = generation;
+        let neutral = Envelope {
+            v: original.v,
+            t: original.t.as_str().into(),
+            p: original.p.clone(),
+        };
+        let mut agent_bytes = Vec::new();
+        codec::encode_to_buf(&original, &mut agent_bytes).unwrap();
+        let mut neutral_bytes = Vec::new();
+        codec::encode_raw_to_buf(
+            &neutral.frame(original.id, original.flags).unwrap(),
+            &mut neutral_bytes,
+        )
+        .unwrap();
+        assert_eq!(agent_bytes, neutral_bytes, "agent generation {generation}");
+    }
+    assert_eq!(
+        CONTROL_GENERATION, 3,
+        "agent observations must not bump control generation"
+    );
 }
 
 #[test]
@@ -486,7 +495,7 @@ fn handshake_limits_and_generation_are_validated_in_both_directions() {
             welcome.max_frame_size,
             welcome.max_in_flight
         ),
-        (2, 8192, 4)
+        (3, 8192, 4)
     );
     welcome.validate_for(&hello).unwrap();
     let mut bad = welcome.clone();
@@ -498,7 +507,7 @@ fn handshake_limits_and_generation_are_validated_in_both_directions() {
     bad = welcome;
     bad.generation = 8;
     assert!(bad.validate_for(&hello).is_err());
-    hello.min_generation = 3;
+    hello.min_generation = 4;
     assert_eq!(
         ControlWelcome::negotiate(&hello, 64).unwrap_err().code,
         "unsupported_generation"
@@ -619,12 +628,25 @@ fn generation_two_inventory_and_requests_are_additive() {
             .iter()
             .all(|name| control_message_min_generation(name) == Some(2))
     );
+    let mut gen3 = CONTROL_GENERATION_THREE_MESSAGES.to_vec();
+    gen3.sort_unstable();
+    gen3.dedup();
+    assert_eq!(gen3.len(), CONTROL_GENERATION_THREE_MESSAGES.len());
+    assert!(
+        gen3.iter()
+            .all(|name| control_message_min_generation(name) == Some(3))
+    );
 
     let requests = [
         Envelope::new(
             2,
             "control.checkpoint.create",
             &CheckpointCreate {
+                retain_configuration: None,
+                retain_configuration_block_capacity: None,
+                retain_configuration_exec_limits: None,
+                retain_configuration_freeze_resources: None,
+                retain_configuration_storage: None,
                 guest_flush: None,
                 record_integrity: true,
                 checkpoint_id: "full-1".into(),
@@ -636,6 +658,11 @@ fn generation_two_inventory_and_requests_are_additive() {
             2,
             "control.disk.checkpoint.create",
             &DiskCheckpointCreate {
+                retain_configuration: None,
+                retain_configuration_block_capacity: None,
+                retain_configuration_exec_limits: None,
+                retain_configuration_freeze_resources: None,
+                retain_configuration_storage: None,
                 guest_flush: None,
                 checkpoint_id: "disk-1".into(),
             },
@@ -676,14 +703,6 @@ fn generation_two_inventory_and_requests_are_additive() {
             },
         )
         .unwrap(),
-        Envelope::new(
-            2,
-            "control.network-policy.replace",
-            &NetworkPolicyReplace {
-                policy: probe_policy(),
-            },
-        )
-        .unwrap(),
     ];
     for request in requests {
         assert!(ControlOperation::from_envelope(&request, 2).is_ok());
@@ -691,6 +710,19 @@ fn generation_two_inventory_and_requests_are_additive() {
         generation_one.v = 1;
         assert!(ControlOperation::from_envelope(&generation_one, 1).is_err());
     }
+    let network = Envelope::new(
+        3,
+        "control.network-policy.replace",
+        &NetworkPolicyReplace {
+            policy: probe_policy(),
+            placeholder_passthrough_hosts: None,
+        },
+    )
+    .unwrap();
+    assert!(ControlOperation::from_envelope(&network, 3).is_ok());
+    let mut generation_two = network.clone();
+    generation_two.v = 2;
+    assert!(ControlOperation::from_envelope(&generation_two, 2).is_err());
 }
 
 #[test]
@@ -718,28 +750,29 @@ fn generation_two_rejects_duplicate_nested_compaction_selectors() {
 fn network_policy_replace_payload_bytes_are_pinned() {
     let replace = NetworkPolicyReplace {
         policy: probe_policy(),
+        placeholder_passthrough_hosts: None,
     };
-    let request = Envelope::new(2, "control.network-policy.replace", &replace).unwrap();
+    let request = Envelope::new(3, "control.network-policy.replace", &replace).unwrap();
     assert_eq!(
         hex(&request.p),
         "a166706f6c696379a36e64656661756c745f6567726573736464656e796f64656661756c745f696e677265737365616c6c6f776572756c657381a569646972656374696f6e666567726573736b64657374696e6174696f6ea166646f6d61696e6d70726f62652e6578616d706c656970726f746f636f6c73816374637065706f72747381a26573746172741901bb63656e641901bb66616374696f6e65616c6c6f77"
     );
     assert_eq!(
         hex(&request.encode().unwrap()),
-        "a36176026174781e636f6e74726f6c2e6e6574776f726b2d706f6c6963792e7265706c616365617058a2a166706f6c696379a36e64656661756c745f6567726573736464656e796f64656661756c745f696e677265737365616c6c6f776572756c657381a569646972656374696f6e666567726573736b64657374696e6174696f6ea166646f6d61696e6d70726f62652e6578616d706c656970726f746f636f6c73816374637065706f72747381a26573746172741901bb63656e641901bb66616374696f6e65616c6c6f77"
+        "a36176036174781e636f6e74726f6c2e6e6574776f726b2d706f6c6963792e7265706c616365617058a2a166706f6c696379a36e64656661756c745f6567726573736464656e796f64656661756c745f696e677265737365616c6c6f776572756c657381a569646972656374696f6e666567726573736b64657374696e6174696f6ea166646f6d61696e6d70726f62652e6578616d706c656970726f746f636f6c73816374637065706f72747381a26573746172741901bb63656e641901bb66616374696f6e65616c6c6f77"
     );
 
     let result = NetworkPolicyResult { revision: 2 };
-    let reply = Envelope::new(2, "control.network-policy.result", &result).unwrap();
+    let reply = Envelope::new(3, "control.network-policy.result", &result).unwrap();
     assert_eq!(hex(&reply.p), "a1687265766973696f6e02");
     assert_eq!(
         hex(&reply.encode().unwrap()),
-        "a36176026174781d636f6e74726f6c2e6e6574776f726b2d706f6c6963792e726573756c7461704ba1687265766973696f6e02"
+        "a36176036174781d636f6e74726f6c2e6e6574776f726b2d706f6c6963792e726573756c7461704ba1687265766973696f6e02"
     );
 
     // The pinned request payload decodes back to the same operation.
     let ControlOperation::NetworkPolicyReplace(decoded) =
-        ControlOperation::from_envelope(&request, 2).unwrap()
+        ControlOperation::from_envelope(&request, 3).unwrap()
     else {
         panic!("expected a network-policy replacement");
     };
@@ -785,7 +818,7 @@ fn network_policy_replace_rejects_duplicate_known_record_keys() {
         )]),
     ] {
         assert_eq!(
-            ControlOperation::from_envelope(&policy_envelope(policy), 2).unwrap_err(),
+            ControlOperation::from_envelope(&policy_envelope(policy), 3).unwrap_err(),
             WireError::DuplicateKey
         );
     }
@@ -812,7 +845,7 @@ fn network_policy_replace_leaves_unknown_field_values_opaque() {
         field("future_policy_field", extension.clone()),
     ]);
 
-    let operation = ControlOperation::from_envelope(&policy_envelope(policy), 2).unwrap();
+    let operation = ControlOperation::from_envelope(&policy_envelope(policy), 3).unwrap();
     let ControlOperation::NetworkPolicyReplace(replace) = operation else {
         panic!("expected a network-policy replacement");
     };
@@ -820,7 +853,7 @@ fn network_policy_replace_leaves_unknown_field_values_opaque() {
 }
 
 #[test]
-fn runtime_capabilities_omit_the_policy_flag_when_false() {
+fn runtime_capabilities_separate_generation_three_flags() {
     let absent = wire::decode_value(&wire::encode(&RuntimeCapabilities::default()).unwrap())
         .expect("capabilities are a record");
     let Value::Map(fields) = absent else {
@@ -829,13 +862,29 @@ fn runtime_capabilities_omit_the_policy_flag_when_false() {
     assert!(
         fields
             .iter()
-            .all(|(key, _)| key.as_text() != Some("network_policy_update")),
-        "a false flag must not change the bytes older readers already accept"
+            .all(|(key, _)| key.as_text() != Some("network_policy_update")
+                && key.as_text() != Some("placeholder_passthrough_update")),
+        "gen-2 bytes remain frozen"
     );
 
-    let present = RuntimeCapabilities {
+    let empty =
+        wire::decode_value(&wire::encode(&RuntimeCapabilitiesGenerationThree::default()).unwrap())
+            .unwrap();
+    let Value::Map(fields) = empty else {
+        panic!("expected a record")
+    };
+    assert!(
+        fields
+            .iter()
+            .all(|(key, _)| key.as_text() != Some("network_policy_update")
+                && key.as_text() != Some("placeholder_passthrough_update")),
+        "false generation-three flags are omitted"
+    );
+
+    let present = RuntimeCapabilitiesGenerationThree {
+        base: RuntimeCapabilities::default(),
         network_policy_update: true,
-        ..Default::default()
+        placeholder_passthrough_update: true,
     };
     let encoded = wire::decode_value(&wire::encode(&present).unwrap()).unwrap();
     let Value::Map(fields) = encoded else {
@@ -844,18 +893,11 @@ fn runtime_capabilities_omit_the_policy_flag_when_false() {
     assert!(fields.iter().any(|(key, value)| {
         key.as_text() == Some("network_policy_update") && matches!(value, Value::Bool(true))
     }));
+    assert!(fields.iter().any(|(key, value)| {
+        key.as_text() == Some("placeholder_passthrough_update")
+            && matches!(value, Value::Bool(true))
+    }));
 
-    // The frozen generation-one record keeps its four fields only.
-    let generation_one = present.generation_one();
+    let generation_one = present.base.generation_one();
     assert_eq!(generation_one, Capabilities::default());
-    let frozen = wire::decode_value(&wire::encode(&generation_one).unwrap()).unwrap();
-    let Value::Map(fields) = frozen else {
-        panic!("expected a record")
-    };
-    assert!(
-        fields
-            .iter()
-            .all(|(key, _)| key.as_text() != Some("network_policy_update")),
-        "the generation-one projection has no policy flag"
-    );
 }

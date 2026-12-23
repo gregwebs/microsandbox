@@ -34,6 +34,24 @@ pub struct Capabilities {
 /// with a struct literal keep compiling. This additive record is returned to generation-two peers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeCapabilities {
+    /// Operation-bound resize tracking; resource observation support is reported separately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resize_operations: bool,
+    /// Captures can retain configuration under runtime mutation authority.
+    #[serde(default)]
+    pub configuration_capture: bool,
+    /// Negotiated private capture of guest-visible block capacity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configuration_block_capacity: bool,
+    /// Optional private receipt evidence for effective guest execution limits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configuration_exec_limits: bool,
+    /// Negotiated observation of guest capacity at the checkpoint freeze.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configuration_freeze_resources: bool,
+    /// Optional private receipt evidence for mounted filesystem kind and quota.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configuration_storage: bool,
     /// Runtime supports online root-disk growth over its extended control API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root_disk_grow: bool,
@@ -70,9 +88,20 @@ pub struct RuntimeCapabilities {
     /// Live disk-only capture is available.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disk_checkpoint_create: bool,
+}
+
+/// Generation-three additive capability record, kept separate from the released gen-2 struct.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeCapabilitiesGenerationThree {
+    /// Generation-two capabilities, flattened on the wire.
+    #[serde(flatten)]
+    pub base: RuntimeCapabilities,
     /// The running tenant network policy can be replaced.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub network_policy_update: bool,
+    /// Live placeholder passthrough hosts can be updated with the policy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placeholder_passthrough_update: bool,
 }
 
 /// Purpose of a full checkpoint capture.
@@ -90,6 +119,21 @@ pub enum CheckpointCaptureIntent {
 /// Create one same-epoch full checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointCreate {
+    /// Retain host-private configuration evidence for this exact capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_configuration: Option<bool>,
+    /// Negotiated private capture of guest-visible block capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_configuration_block_capacity: Option<bool>,
+    /// Request execution-limit evidence only after capability negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_configuration_exec_limits: Option<bool>,
+    /// Negotiated observation of guest capacity at the checkpoint freeze.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_configuration_freeze_resources: Option<bool>,
+    /// Request storage evidence only after capability negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_configuration_storage: Option<bool>,
     /// Optional writeback policy; omission preserves released behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_flush: Option<microsandbox_types::GuestFlush>,
@@ -102,9 +146,20 @@ pub struct CheckpointCreate {
     pub intent: CheckpointCaptureIntent,
 }
 
+/// Digest of a host-private configuration receipt stored outside the portable checkpoint tree.
+/// The independently selected source sandbox and checkpoint ID determine its location.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigurationCaptureReceipt {
+    /// SHA-256 of the complete private receipt bytes.
+    pub sha256: String,
+}
+
 /// Published full-checkpoint state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointState {
+    /// Optional private receipt; absence never establishes configuration evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<ConfigurationCaptureReceipt>,
     /// Stable checkpoint identity.
     pub checkpoint_id: String,
     /// Content-addressed composite root.
@@ -133,6 +188,21 @@ pub struct CheckpointResult {
 /// Seal the owned root disk without capturing RAM or execution state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskCheckpointCreate {
+    /// Retain host-private configuration evidence for this exact capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_configuration: Option<bool>,
+    /// Negotiated private capture of guest-visible block capacity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_configuration_block_capacity: Option<bool>,
+    /// Request execution-limit evidence only after capability negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_configuration_exec_limits: Option<bool>,
+    /// Negotiated observation of guest capacity at the checkpoint freeze.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_configuration_freeze_resources: Option<bool>,
+    /// Request storage evidence only after capability negotiation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_configuration_storage: Option<bool>,
     /// Optional writeback policy; omission preserves released behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_flush: Option<microsandbox_types::GuestFlush>,
@@ -143,6 +213,9 @@ pub struct DiskCheckpointCreate {
 /// Complete disk-only capture result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskCheckpointState {
+    /// Optional private receipt; absence never establishes configuration evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<ConfigurationCaptureReceipt>,
     /// Capture identity echoed from the request.
     pub checkpoint_id: String,
     /// Runtime-owned closure containing the sealed manifests and layers.
@@ -234,11 +307,14 @@ pub struct DiskCompact {
     pub dry_run: bool,
 }
 
-/// Replace the running sandbox's whole tenant network policy.
+/// Replace the running sandbox's whole tenant network policy and optional passthrough hosts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkPolicyReplace {
     /// Complete replacement; the runtime accepts it only if it would decode at boot.
     pub policy: microsandbox_types::NetworkPolicy,
+    /// Optional complete replacement for live placeholder passthrough hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_passthrough_hosts: Option<Vec<microsandbox_types::HostPattern>>,
 }
 
 /// Tenant policy revision in force after a successful replacement.

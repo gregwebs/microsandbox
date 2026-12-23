@@ -9,35 +9,33 @@ See [Volumes](/sandboxes/volumes) for usage examples.
 
 ## Local filesystem paths
 
-Local operations stay inside the selected volume directory. Symlinked volume roots and links that ultimately resolve inside that directory remain supported. Each operation pins its root so replacing the root path cannot redirect an operation already in progress.
+Local operations stay inside the selected volume directory. Symlinked roots and links that resolve inside it remain supported, and each operation pins its root so replacing the root path cannot redirect it.
 
-Go previously cleaned `..` components before filesystem lookup. Paths where a symlink followed by `..` would select a different destination now return an error. Use the destination explicitly:
-
-```go
-// link -> nested/deep; config and nested/config are different files.
-err = fs.Write(ctx, "link/../config", data) // Error: ambiguous destination.
-err = fs.Write(ctx, "config", data)         // Select the original Go destination.
-err = fs.Write(ctx, "nested/config", data)  // Explicitly select the other file.
-```
-
-Ordinary contained `..` paths remain supported. `RemoveAll(ctx, ".")` and `RemoveAll(ctx, "")` delete the local volume directory and its contents. If the root itself is a symlink, they unlink that root link and preserve its target, matching Go's previous behavior. Descendant links never cause deletion outside the volume.
+Paths where a symlink followed by `..` would select a different destination return an error; ordinary contained `..` paths remain supported. `RemoveAll(ctx, ".")` and `RemoveAll(ctx, "")` delete the local volume directory and its contents. If the root is a symlink, they unlink that root link and preserve its target, matching Go's previous behavior. Descendant links never cause deletion outside the volume.
 
 ## Functions
 
 #### <span className="msb-recv"></span><span className="msb-hn">GetDefaultVolume()</span>
 
-<Tooltip tip="Available only on microsandbox cloud; the local backend has no default volume."><span className="msb-badge-cloud">Cloud-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Available only on our managed cloud; the local backend has no default volume."><span className="msb-badge-cloud">Cloud-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```go
-func GetDefaultVolume(ctx context.Context) (*VolumeHandle, error)
+func GetDefaultVolume(ctx context.Context) (*Volume, error)
 ```
 
-Get the Cloud account's always-present default volume. It has no user-assigned name, cannot be removed, and supports direct filesystem operations through `FS()`. The local backend returns `ErrUnsupportedOperation`; it never substitutes a directory from the caller's machine.
+Get your managed cloud organization's always-present default volume. It has no user-assigned name, cannot be removed, and supports direct filesystem operations through `FS()`. The local backend returns `ErrUnsupportedOperation`; it never substitutes a directory from the caller's machine.
 
 <Accordion title="Example">
 
 ```go
-volume, err := m.GetDefaultVolume(ctx)
+remote, err := m.RemoteContextFromEnv()
+if err != nil {
+    return err
+}
+volume, err := remote.Volumes().GetDefault(ctx)
+if err != nil {
+    return err
+}
 err = volume.FS().WriteString(ctx, "customers/acme.json", `{"active":true}`)
 contents, err := volume.FS().ReadString(ctx, "customers/acme.json")
 ```
@@ -46,7 +44,7 @@ contents, err := volume.FS().ReadString(ctx, "customers/acme.json")
 
 #### <span className="msb-recv"></span><span className="msb-hn">CreateVolume()</span>
 
-<Tooltip tip="Microsandbox cloud creates directory volumes only; size is unavailable and quota must be a nonzero whole number of GiB."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="our managed cloud creates directory volumes only; size is unavailable and quota must be a nonzero whole number of GiB."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```go
 func CreateVolume(ctx context.Context, name string, opts ...VolumeOption) (*Volume, error)
@@ -94,7 +92,7 @@ Create a named volume and return a populated [`*Volume`](#volume) with its name 
 #### <span className="msb-recv"></span><span className="msb-hn">GetVolume()</span>
 
 ```go
-func GetVolume(ctx context.Context, name string) (*VolumeHandle, error)
+func GetVolume(ctx context.Context, name string) (*Volume, error)
 ```
 
 <Accordion title="Example">
@@ -125,7 +123,7 @@ Look up a volume by name and return its metadata. Returns `ErrVolumeNotFound` if
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#volumehandle">*VolumeHandle</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#volume">*Volume</a></div>
     <div className="msb-param-desc">Metadata reference for the volume.</div>
   </div>
 </div>
@@ -133,7 +131,7 @@ Look up a volume by name and return its metadata. Returns `ErrVolumeNotFound` if
 #### <span className="msb-recv"></span><span className="msb-hn">ListVolumes()</span>
 
 ```go
-func ListVolumes(ctx context.Context) ([]*VolumeHandle, error)
+func ListVolumes(ctx context.Context) ([]*Volume, error)
 ```
 
 <Accordion title="Example">
@@ -162,7 +160,7 @@ Return metadata for every named volume on the host.
 
 <div className="msb-params">
   <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#volumehandle">[]*VolumeHandle</a></div>
+    <div className="msb-param-key"><a className="msb-type" href="#volume">[]*Volume</a></div>
     <div className="msb-param-desc">All volume metadata handles.</div>
   </div>
 </div>
@@ -198,9 +196,27 @@ Delete a volume by name. All sandboxes referencing the volume must be stopped fi
 
 ## Volume
 
-<p className="msb-backref">Returned by <a href="#createvolume">CreateVolume()</a></p>
+A named persistent volume returned by creation, lookup, and listing. Identity accessors perform no I/O; `Info` fetches a current provider observation.
 
-A named persistent volume.
+#### <span className="msb-recv">v.</span><span className="msb-hn">Info()</span>
+
+```go
+func (v *Volume) Info(ctx context.Context) (*VolumeInfo, error)
+```
+
+The observation includes identity, kind, quota, optional usage/capacity, labels, and creation time. Compare `info.Kind` with `VolumeKindDir` or `VolumeKindDisk`. Unknown measurements remain `nil`. A failed lookup returns an error without falling back to captured values.
+
+<Accordion title="Example">
+
+```go
+observation, err := vol.Info(ctx)
+if err != nil {
+    return err
+}
+fmt.Println(observation.Name, observation.UsedBytes)
+```
+
+</Accordion>
 
 #### <span className="msb-recv">v.</span><span className="msb-hn">Name()</span>
 
@@ -246,146 +262,21 @@ Return a [`*VolumeFs`](#volumefs) for direct file operations. Local calls use th
   </div>
 </div>
 
-#### <span className="msb-recv">v.</span><span className="msb-hn">Remove()</span>
+#### <span className="msb-recv">v.</span><span className="msb-hn">Destroy()</span>
 
 ```go
-func (v *Volume) Remove(ctx context.Context) error
+func (v *Volume) Destroy(ctx context.Context) error
 ```
 
 <Accordion title="Example">
 
 ```go
-err := vol.Remove(ctx)
+err := vol.Destroy(ctx)
 ```
 
 </Accordion>
 
-Delete this volume. All sandboxes using it must be stopped. Equivalent to [`RemoveVolume(ctx, v.Name())`](#removevolume).
-
-## VolumeHandle
-
-Metadata reference for a named volume. Obtain via [`GetVolume`](#getvolume) or [`ListVolumes`](#listvolumes).
-
-<p className="msb-backref">Returned by <a href="#getvolume">GetVolume()</a> · <a href="#listvolumes">ListVolumes()</a></p>
-
-
-A `VolumeHandle` is the metadata reference returned by [`GetVolume`](#getvolume) and [`ListVolumes`](#listvolumes).
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">Name()</span>
-
-```go
-func (h *VolumeHandle) Name() string
-```
-
-Return the volume name.
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">Path()</span>
-
-<Tooltip tip="Only local volume handles expose a path on the computer running the SDK."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
-
-```go
-func (h *VolumeHandle) Path() string
-```
-
-Return the host filesystem path of the volume's data directory.
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">Kind()</span>
-
-```go
-func (h *VolumeHandle) Kind() VolumeKind
-```
-
-Return the volume storage kind. See [`VolumeKind`](#volumekind).
-
-<p className="msb-label">Returns</p>
-
-<div className="msb-params">
-  <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#volumekind">VolumeKind</a></div>
-    <div className="msb-param-desc">Storage backing for the volume.</div>
-  </div>
-</div>
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">QuotaMiB()</span>
-
-```go
-func (h *VolumeHandle) QuotaMiB() *uint32
-```
-
-Return the quota in MiB, or `nil` if unlimited.
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">UsedBytes()</span>
-
-```go
-func (h *VolumeHandle) UsedBytes() uint64
-```
-
-Return the amount of space used by the volume, in bytes.
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">CapacityBytes()</span>
-
-```go
-func (h *VolumeHandle) CapacityBytes() *uint64
-```
-
-Return the disk capacity in bytes for disk volumes, or `nil` for directory volumes.
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">DiskFormat()</span>
-
-```go
-func (h *VolumeHandle) DiskFormat() *string
-```
-
-Return the disk image format for disk volumes, or `nil` for directory volumes.
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">DiskFstype()</span>
-
-```go
-func (h *VolumeHandle) DiskFstype() *string
-```
-
-Return the inner filesystem type for disk volumes, or `nil` for directory volumes.
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">Labels()</span>
-
-```go
-func (h *VolumeHandle) Labels() map[string]string
-```
-
-Return the labels attached to this volume.
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">CreatedAt()</span>
-
-```go
-func (h *VolumeHandle) CreatedAt() time.Time
-```
-
-Return the creation timestamp, or the zero `time.Time` value if unknown.
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">FS()</span>
-
-```go
-func (h *VolumeHandle) FS() *VolumeFs
-```
-
-Return a [`*VolumeFs`](#volumefs) for direct host-side file operations on this volume.
-
-<p className="msb-label">Returns</p>
-
-<div className="msb-params">
-  <div className="msb-param">
-    <div className="msb-param-key"><a className="msb-type" href="#volumefs">*VolumeFs</a></div>
-    <div className="msb-param-desc">Filesystem accessor rooted at the volume directory.</div>
-  </div>
-</div>
-
-#### <span className="msb-recv">h.</span><span className="msb-hn">Remove()</span>
-
-```go
-func (h *VolumeHandle) Remove(ctx context.Context) error
-```
-
-Delete this volume. All sandboxes using it must be stopped. Equivalent to [`RemoveVolume(ctx, h.Name())`](#removevolume).
+Delete this captured volume identity. A replacement with the same name is rejected. Use `RemoveVolume(ctx, name)` to explicitly select a volume by name.
 
 ## VolumeFs
 
@@ -396,8 +287,6 @@ Removing a final symlink unlinks the link itself. `Remove(ctx, ".")` and `Remove
 Local OS failures retain `*os.PathError` and their native error number, so `errors.Is` checks against `syscall.Errno` and the standard `os` error predicates continue to work.
 
 Local operations require the matching updated native SDK library; older libraries return `ErrUnsupportedOperation` with an upgrade instruction.
-
-<p className="msb-backref">Returned by <a href="#v-fs">Volume.FS()</a> · <a href="#h-fs">VolumeHandle.FS()</a></p>
 
 Host-side filesystem operations for a named volume.
 
@@ -480,7 +369,7 @@ func (fs *VolumeFs) Mkdir(ctx context.Context, relPath string) error
 
 Create a directory and all missing parents (mode `0o755`).
 
-#### <span className="msb-recv">vfs.</span><span className="msb-hn">Remove()</span>
+#### <span className="msb-recv">vfs.</span><span className="msb-hn">Destroy()</span>
 
 ```go
 func (fs *VolumeFs) Remove(ctx context.Context, relPath string) error
@@ -519,7 +408,7 @@ Functional options passed to [`CreateVolume`](#createvolume), plus the [`Mount`]
 
 #### <span className="msb-recv"></span><span className="msb-hn">WithVolumeKind()</span>
 
-<Tooltip tip="Disk-kind volumes are not available on microsandbox cloud; use a directory-backed named volume."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Disk-kind volumes are not available on our managed cloud; use a directory-backed named volume."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```go
 func WithVolumeKind(kind VolumeKind) VolumeOption
@@ -538,7 +427,7 @@ Select the [`VolumeKind`](#volumekind). Defaults to `VolumeKindDir`.
 
 #### <span className="msb-recv"></span><span className="msb-hn">WithVolumeSize()</span>
 
-<Tooltip tip="Disk-kind volumes are not available on microsandbox cloud; use a directory-backed named volume."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="Disk-kind volumes are not available on our managed cloud; use a directory-backed named volume."><span className="msb-badge-local">Local-only <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```go
 func WithVolumeSize(mebibytes uint32) VolumeOption
@@ -557,7 +446,7 @@ Set disk volume capacity in MiB. Required when the kind is [`VolumeKindDisk`](#v
 
 #### <span className="msb-recv"></span><span className="msb-hn">WithVolumeQuota()</span>
 
-<Tooltip tip="On microsandbox cloud, quota must be a nonzero whole number of GiB."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="On our managed cloud, quota must be a nonzero whole number of GiB."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```go
 func WithVolumeQuota(mebibytes uint32) VolumeOption
@@ -595,7 +484,9 @@ Attach key-value labels to the volume. When called repeatedly, the maps merge; l
 
 #### <span className="msb-recv">Mount.</span><span className="msb-hn">Bind()</span>
 
-<Tooltip tip="On microsandbox cloud, the host path resolves against your organization's host volume, not the computer running the SDK."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Note>
+On our managed cloud, these paths refer to files in your organization’s host volume, rather than files on your computer.
+</Note>
 
 ```go
 func (mountFactory) Bind(hostPath string, opts MountOptions) MountConfig
@@ -658,7 +549,7 @@ Mount an existing named persistent volume. The volume must already exist (create
 
 #### <span className="msb-recv">Mount.</span><span className="msb-hn">NamedWith()</span>
 
-<Tooltip tip="On microsandbox cloud, create the named volume before mounting; create-on-mount, disk-kind, and size are unavailable."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Tooltip tip="On our managed cloud, create the named volume before mounting; create-on-mount, disk-kind, and size are unavailable."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
 
 ```go
 func (mountFactory) NamedWith(name string, opts MountOptions, namedOpts NamedVolumeOptions) MountConfig
@@ -671,11 +562,11 @@ sb, err := m.CreateSandbox(ctx, "worker",
     m.WithImage("python"),
     m.WithMounts(map[string]m.MountConfig{
         "/cache": m.Mount.NamedWith("pip-cache", m.MountOptions{}, m.NamedVolumeOptions{
-            Mode: "ensure-exists",
+            Mode: m.NamedVolumeEnsureExists,
         }),
         "/var/lib/docker": m.Mount.NamedWith("docker-data", m.MountOptions{}, m.NamedVolumeOptions{
-            Mode:    "ensure-exists",
-            Kind:    "disk",
+            Mode:    m.NamedVolumeEnsureExists,
+            Kind:    m.VolumeKindDisk,
             SizeMiB: 20 * 1024,
         }),
     }),
@@ -732,7 +623,9 @@ Mount an ephemeral in-memory filesystem. Contents are discarded when the sandbox
 
 #### <span className="msb-recv">Mount.</span><span className="msb-hn">Disk()</span>
 
-<Tooltip tip="On microsandbox cloud, the disk-image path resolves against your organization's host volume, not the computer running the SDK or CLI."><span className="msb-badge-limited">Limited on cloud <Icon icon="circle-info" size={11} /></span></Tooltip>
+<Note>
+On our managed cloud, these paths refer to files in your organization’s host volume, rather than files on your computer.
+</Note>
 
 ```go
 func (mountFactory) Disk(hostPath string, opts DiskOptions) MountConfig
@@ -779,8 +672,6 @@ Use `Mount.Owned(OwnedVolumeOptions)` for local storage allocated for one sandbo
 
 Mount configuration produced by the [`Mount`](#options) factory.
 
-<p className="msb-backref">Returned by <a href="#mount-bind">Mount.Bind()</a> · <a href="#mount-named">Mount.Named()</a> · <a href="#mount-namedwith">Mount.NamedWith()</a> · <a href="#mount-tmpfs">Mount.Tmpfs()</a> · <a href="#mount-disk">Mount.Disk()</a></p>
-
 #### <span className="msb-recv">mount.</span><span className="msb-hn">Bind</span>
 
 `string`
@@ -795,13 +686,13 @@ Volume name for named mounts
 
 #### <span className="msb-recv">mount.</span><span className="msb-hn">NamedMode</span>
 
-`string`
+`NamedVolumeMode`
 
 Provisioning mode for named mounts. See [`NamedVolumeOptions.Mode`](#namedvolumeoptions).
 
 #### <span className="msb-recv">mount.</span><span className="msb-hn">NamedKind</span>
 
-`string`
+`VolumeKind`
 
 Storage kind for provisioned named mounts. See [`VolumeKind`](#volumekind).
 
@@ -905,7 +796,7 @@ var ErrPathEscape = errors.New("microsandbox: path escapes volume root")
 
 Returned by every [`VolumeFs`](#volumefs) method when `relPath` is absolute, contains a `..` sequence that resolves outside the volume root, or traverses a symlink outside the volume's directory.
 
-<p className="msb-backref">Returned by <a href="#volumefs">VolumeFs</a> methods</p>
+<Accordion title="Example">
 
 ```go
 if _, err := vfs.Read(ctx, "../etc/passwd"); errors.Is(err, m.ErrPathEscape) {
@@ -913,18 +804,11 @@ if _, err := vfs.Read(ctx, "../etc/passwd"); errors.Is(err, m.ErrPathEscape) {
 }
 ```
 
+</Accordion>
+
 ### VolumeConfig
 
-The config struct populated by [`VolumeOption`](#volumeoption) functions. Most callers go through `CreateVolume(ctx, name, opts...)`; `VolumeConfig` is exported for callers that prefer to construct one directly.
-
-<p className="msb-backref">Mutated by <a href="#volumeoption">VolumeOption</a></p>
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `QuotaMiB` | `uint32` | Maximum storage size in MiB (zero = unlimited) |
-| `Kind` | [`VolumeKind`](#volumekind) | Volume kind (`VolumeKindDir` by default) |
-| `SizeMiB` | `uint32` | Disk capacity in MiB for `VolumeKindDisk` |
-| `Labels` | `map[string]string` | Metadata labels |
+The config struct populated by [`VolumeOption`](#volumeoption) functions. Set fields through [`WithVolumeKind`](#withvolumekind), [`WithVolumeSize`](#withvolumesize), [`WithVolumeQuota`](#withvolumequota), and [`WithVolumeLabels`](#withvolumelabels) in [Options](#options); `VolumeConfig` is exported for parity with the other SDKs and most callers do not construct it directly.
 
 ### VolumeOption
 
@@ -934,8 +818,6 @@ type VolumeOption func(*VolumeConfig)
 
 A functional option for [`CreateVolume`](#createvolume). Constructed by the [`WithVolume*`](#options) helpers.
 
-<p className="msb-backref">Used by <a href="#createvolume">CreateVolume()</a></p>
-
 ### VolumeKind
 
 ```go
@@ -944,12 +826,21 @@ type VolumeKind string
 
 Describes the storage backing for a named volume.
 
-<p className="msb-backref">Used by <a href="#volumeconfig">VolumeConfig</a> · <a href="#withvolumekind">WithVolumeKind()</a> · <a href="#h-kind">VolumeHandle.Kind()</a></p>
+#### <span className="msb-hn">VolumeKindDir</span>
 
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `VolumeKindDir` | `"dir"` | Directory-backed named volume |
-| `VolumeKindDisk` | `"disk"` | Raw ext4 disk-backed named volume |
+```go
+const VolumeKindDir VolumeKind = "dir"
+```
+
+Directory-backed named volume
+
+#### <span className="msb-hn">VolumeKindDisk</span>
+
+```go
+const VolumeKindDisk VolumeKind = "disk"
+```
+
+Raw ext4 disk-backed named volume
 
 ### MountKind
 
@@ -957,88 +848,180 @@ Describes the storage backing for a named volume.
 type MountKind uint8
 ```
 
-Discriminates between the four mount flavours. Inspect via `mount.Kind()`.
+Discriminates between the five mount flavours. Inspect via `mount.Kind()`.
 
-<p className="msb-backref">Returned by <a href="#mountconfig">MountConfig.Kind()</a></p>
+#### <span className="msb-hn">MountKindBind</span>
 
-| Constant | Description |
-|----------|-------------|
-| `MountKindBind` | Host bind mount |
-| `MountKindNamed` | Named persistent volume |
-| `MountKindTmpfs` | In-memory tmpfs |
-| `MountKindDisk` | Host disk image |
+Host bind mount
+
+#### <span className="msb-hn">MountKindNamed</span>
+
+Named persistent volume
+
+#### <span className="msb-hn">MountKindTmpfs</span>
+
+In-memory tmpfs
+
+#### <span className="msb-hn">MountKindDisk</span>
+
+Host disk image
+
+#### <span className="msb-hn">MountKindOwned</span>
+
+Storage removed with its sandbox
 
 ### MountOptions
 
 Tuning struct for [`Mount.Bind`](#mount-bind), [`Mount.Named`](#mount-named), and [`Mount.NamedWith`](#mount-namedwith). `StatVirtualization`, `HostPermissions`, and `Owner` are virtiofs-only; owner is rejected for disk-backed named volumes and when stat virtualization is off. Zero policy values preserve the conservative defaults (strict, private), while a nil owner keeps the runtime fallback identity.
 
-<p className="msb-backref">Used by <a href="#mount-bind">Mount.Bind()</a> · <a href="#mount-named">Mount.Named()</a> · <a href="#mount-namedwith">Mount.NamedWith()</a></p>
+<p className="msb-label">Fields</p>
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `Readonly` | `bool` | Mount as read-only; virtiofs-backed mounts also reject writes in the host filesystem server |
-| `Noexec` | `bool` | Prevent direct execution from the mount |
-| `Nosuid` | `bool` | Ignore setuid and setgid privilege elevation from files on the mount |
-| `Nodev` | `bool` | Ignore device files on the mount |
-| `QuotaMiB` | `uint32` | Guest-write quota in MiB, bounding growth beyond the host directory's existing contents; zero keeps the protective default (bind mounts only; named volumes use [`NamedVolumeOptions.QuotaMiB`](#namedvolumeoptions)) |
-| `StatVirtualization` | `StatVirtualization` | Per-mount stat-virtualization policy (virtiofs only) |
-| `HostPermissions` | `HostPermissions` | Per-mount host-permission propagation policy (virtiofs only) |
-| `Owner` | `*MountOwner` | Paired guest uid/gid fallback for host files without a per-file override; nil keeps the runtime fallback |
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Readonly</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Mount as read-only; virtiofs-backed mounts also reject writes in the host filesystem server</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Noexec</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Prevent direct execution from the mount</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Nosuid</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore setuid and setgid privilege elevation from files on the mount</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Nodev</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore device files on the mount</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>QuotaMiB</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Guest-write quota in MiB, bounding growth beyond the host directory's existing contents; zero keeps the protective default (bind mounts only; named volumes use <a className="msb-type" href="#namedvolumeoptions">NamedVolumeOptions.QuotaMiB</a>)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>StatVirtualization</code><span className="msb-type">StatVirtualization</span></div>
+    <div className="msb-param-desc">Per-mount stat-virtualization policy (virtiofs only)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>HostPermissions</code><span className="msb-type">HostPermissions</span></div>
+    <div className="msb-param-desc">Per-mount host-permission propagation policy (virtiofs only)</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Owner</code><a className="msb-type" href="#mountowner">*MountOwner</a></div>
+    <div className="msb-param-desc">Paired guest uid/gid fallback for host files without a per-file override; nil keeps the runtime fallback</div>
+  </div>
+</div>
 
 ### MountOwner
 
 An inseparable guest ownership pair used by [`MountOptions.Owner`](#mountoptions). UID and GID may include zero; using a pointer to `MountOwner` keeps an unset owner distinct from root.
 
+<Accordion title="Example">
+
 ```go
 Owner: &m.MountOwner{UID: 1000, GID: 1000}
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `UID` | `uint32` | Guest user ID |
-| `GID` | `uint32` | Guest group ID |
+</Accordion>
+
+<p className="msb-label">Fields</p>
+
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>UID</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Guest user ID</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>GID</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Guest group ID</div>
+  </div>
+</div>
 
 ### NamedVolumeOptions
 
 Tunes sandbox-time named volume provisioning for [`Mount.NamedWith`](#mount-namedwith).
 
-<p className="msb-backref">Used by <a href="#mount-namedwith">Mount.NamedWith()</a></p>
+<p className="msb-label">Fields</p>
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `Mode` | `string` | `"existing"`, `"create"`, or `"ensure-exists"`; empty means `"existing"` |
-| `Kind` | `string` | `"dir"` or `"disk"`; empty means `"dir"` |
-| `SizeMiB` | `uint32` | Disk capacity in MiB; required when creating or ensuring a missing disk volume |
-| `QuotaMiB` | `uint32` | Directory volume quota in MiB |
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Mode</code><span className="msb-type">NamedVolumeMode</span></div>
+    <div className="msb-param-desc"><code>NamedVolumeExisting</code> (default), <code>NamedVolumeCreate</code>, or <code>NamedVolumeEnsureExists</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Kind</code><a className="msb-type" href="#volumekind">VolumeKind</a></div>
+    <div className="msb-param-desc"><code>VolumeKindDir</code> (default) or <code>VolumeKindDisk</code></div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>SizeMiB</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Disk capacity in MiB; required when creating or ensuring a missing disk volume</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>QuotaMiB</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Directory volume quota in MiB</div>
+  </div>
+</div>
 
 ### TmpfsOptions
 
 Tuning struct for [`Mount.Tmpfs`](#mount-tmpfs).
 
-<p className="msb-backref">Used by <a href="#mount-tmpfs">Mount.Tmpfs()</a></p>
+<p className="msb-label">Fields</p>
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `SizeMiB` | `uint32` | Maximum size in MiB |
-| `Readonly` | `bool` | Mount as read-only |
-| `Noexec` | `bool` | Prevent direct execution from the mount |
-| `Nosuid` | `bool` | Ignore setuid and setgid privilege elevation from files on the mount |
-| `Nodev` | `bool` | Ignore device files on the mount |
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>SizeMiB</code><span className="msb-type">uint32</span></div>
+    <div className="msb-param-desc">Maximum size in MiB</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Readonly</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Mount as read-only</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Noexec</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Prevent direct execution from the mount</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Nosuid</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore setuid and setgid privilege elevation from files on the mount</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Nodev</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore device files on the mount</div>
+  </div>
+</div>
 
 ### DiskOptions
 
 Tuning struct for [`Mount.Disk`](#mount-disk).
 
-<p className="msb-backref">Used by <a href="#mount-disk">Mount.Disk()</a></p>
+<p className="msb-label">Fields</p>
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `Format` | `string` | Format hint (`"raw"`, `"qcow2"`, `"vmdk"`). Optional; the runtime can usually probe |
-| `Fstype` | `string` | Inner filesystem type (e.g. `"ext4"`, `"xfs"`). Optional; omitted means auto-detect |
-| `Readonly` | `bool` | Mount as read-only |
-| `Noexec` | `bool` | Prevent direct execution from the mount |
-| `Nosuid` | `bool` | Ignore setuid and setgid privilege elevation from files on the mount |
-| `Nodev` | `bool` | Ignore device files on the mount |
+<div className="msb-params">
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Format</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Format hint (<code>"raw"</code>, <code>"qcow2"</code>, <code>"vmdk"</code>). Optional; the runtime can usually probe</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Fstype</code><span className="msb-type">string</span></div>
+    <div className="msb-param-desc">Inner filesystem type (e.g. <code>"ext4"</code>, <code>"xfs"</code>). Optional; omitted means auto-detect</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Readonly</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Mount as read-only</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Noexec</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Prevent direct execution from the mount</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Nosuid</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore setuid and setgid privilege elevation from files on the mount</div>
+  </div>
+  <div className="msb-param">
+    <div className="msb-param-key"><code>Nodev</code><span className="msb-type">bool</span></div>
+    <div className="msb-param-desc">Ignore device files on the mount</div>
+  </div>
+</div>
 
 ### OwnedVolumeOptions
 

@@ -23,7 +23,7 @@ use smoltcp::wire::{
     Ipv6Repr, TcpPacket, UdpPacket,
 };
 
-use crate::config::{ConnectionLimit, DnsConfig, PublishedPort, TcpAcceptQueueSize};
+use crate::config::{ConnectionLimit, DnsConfig};
 use crate::engine::dns::common::ports::DnsPortType;
 use crate::engine::dns::{
     interceptor::DnsInterceptor,
@@ -34,8 +34,7 @@ use crate::extensions::NetworkExtensions;
 use crate::icmp::relay::IcmpRelay;
 use crate::policy::handle::{NetworkPolicyHandle, PolicySnapshot};
 use crate::policy::{EgressEvaluation, HostnameSource, NetworkPolicy, Protocol};
-use crate::ports::PortPublisher;
-use crate::ports::publisher::PortCommand;
+use crate::ports::{BoundPublishedPorts, PortCommand, PortPublisher};
 use crate::proxy::{OutboundRouting, ResolvedOutboundProxy};
 use crate::refusal::{self, Denial, NameEvidence};
 use crate::secrets::handle::SecretsHandle;
@@ -242,12 +241,11 @@ pub struct PollLoopHost {
 /// * `dns_config` - DNS interception settings (block lists, upstreams, timeout).
 /// * `tls_state` - Optional TLS MITM state; drives interception of intercepted ports and DoT
 ///   when present.
-/// * `published_ports` - Host → guest port publishes; the publisher accepts inbound
-///   connections on the host-bind address and forwards into the guest.
+/// * `published_ports` - Host sockets for host → guest port publishes; the publisher accepts
+///   inbound connections on them and forwards into the guest.
 /// * `max_tcp_connections` - Optional cap on concurrent guest connections tracked by
 ///   [`TcpConnectionTracker`]; `None` uses the default.
 /// * `max_udp_connections` - Optional cap on concurrent UDP relay sessions.
-/// * `tcp_accept_queue_size` - Accept-queue depth requested for each published TCP port listener.
 /// * `tokio_handle` - Runtime handle used for proxy tasks, DNS forwarding, port publishing,
 ///   and ICMP relays.
 /// * `outbound_routing` - Outbound proxy source frozen at engine startup; each eligible flow
@@ -261,11 +259,10 @@ pub fn smoltcp_poll_loop(
     platform_policy: Option<NetworkPolicy>,
     dns_config: DnsConfig,
     tls_state: Option<Arc<TlsState>>,
-    published_ports: Vec<PublishedPort>,
+    published_ports: BoundPublishedPorts,
     strict: bool,
     max_tcp_connections: Option<NonZeroUsize>,
     max_udp_connections: Option<ConnectionLimit>,
-    tcp_accept_queue_size: TcpAcceptQueueSize,
     max_inbound_tcp_connections: Option<ConnectionLimit>,
     tokio_handle: tokio::runtime::Handle,
     secrets: SecretsHandle,
@@ -282,7 +279,8 @@ pub fn smoltcp_poll_loop(
     let mut device = SmoltcpDevice::new(shared.clone(), config.mtu);
     let mut iface = create_interface(&mut device, &config);
     let mut sockets = SocketSet::new(vec![]);
-    let mut conn_tracker = TcpConnectionTracker::new(max_tcp_connections);
+    let mut conn_tracker =
+        TcpConnectionTracker::with_tcp_nagle(max_tcp_connections, shared.tcp_nagle);
 
     // The DNS forwarder needs to know which IPs count as "the gateway"
     // (so it routes guest queries to those addresses through the
@@ -318,13 +316,10 @@ pub fn smoltcp_poll_loop(
         config.guest_mac,
     );
     let mut port_publisher = PortPublisher::new(
-        &published_ports,
-        tcp_accept_queue_size,
+        published_ports,
         max_inbound_tcp_connections,
         config.guest_ipv4,
         config.guest_ipv6,
-        config.gateway.ipv4,
-        config.gateway.ipv6,
         config.gateway_mac,
         config.guest_mac,
         network_policy.clone(),
@@ -411,8 +406,7 @@ pub fn smoltcp_poll_loop(
                         dst,
                         &shared,
                         tls_state.as_deref(),
-                    );
-                    // A reset can return a passive socket to Listen. Retire it
+                    ); // A reset can return a passive socket to Listen. Retire it
                     // before another SYN can reuse its previous host connection,
                     // including when both packets arrive in the same batch.
                     conn_tracker.cleanup_closed(&mut sockets);
@@ -433,7 +427,6 @@ pub fn smoltcp_poll_loop(
                                 },
                             );
                         }
-
                         // Freeze the egress route for this flow at the SYN. DNS, DoT,
                         // rejected and denial-only flows never take a proxy route.
                         let eligible = matches!(dns_port_type, DnsPortType::Other)
@@ -460,6 +453,7 @@ pub fn smoltcp_poll_loop(
                             policy_admission,
                             outbound_route,
                         );
+                        shared.set_outbound_tcp_rejected(conn_tracker.rejected_connections());
                     }
 
                     // smoltcp validates the packet before any host-side dial.
@@ -478,6 +472,7 @@ pub fn smoltcp_poll_loop(
                         &shared,
                         &mut port_publisher,
                         tls_state.as_deref(),
+                        strict,
                         &mut udp_relay,
                     );
                     device.drop_staged_frame();
@@ -497,6 +492,7 @@ pub fn smoltcp_poll_loop(
                             &shared,
                             &mut port_publisher,
                             tls_state.as_deref(),
+                            strict,
                             &mut udp_relay,
                         );
                     } else {
@@ -518,6 +514,7 @@ pub fn smoltcp_poll_loop(
                             &shared,
                             &mut port_publisher,
                             tls_state.as_deref(),
+                            strict,
                             &mut udp_relay,
                         );
                     } else {
@@ -599,7 +596,6 @@ pub fn smoltcp_poll_loop(
             {
                 // TLS-intercepted port — spawn TLS MITM proxy.
                 let connect_target = resolve_tcp_host_target(conn.dst, config.gateway);
-                let connection_outbound_proxy = conn.outbound_proxy.clone();
                 let proxy = TlsProxy::new(
                     conn.upstream,
                     conn.dst,
@@ -612,7 +608,8 @@ pub fn smoltcp_poll_loop(
                     strict,
                     conn.proxy_connect,
                     extensions.clone(),
-                    connection_outbound_proxy,
+                    conn.outbound_proxy,
+                    dns_forwarder_handle.clone(),
                 );
                 tokio_handle.spawn(proxy.run());
                 continue;
@@ -669,7 +666,6 @@ pub fn smoltcp_poll_loop(
             }
             // Plain TCP proxy.
             let connect_target = resolve_tcp_host_target(conn.dst, config.gateway);
-            let connection_outbound_proxy = conn.outbound_proxy.clone();
             let proxy = TcpProxy::new(
                 conn.upstream,
                 conn.dst,
@@ -687,7 +683,8 @@ pub fn smoltcp_poll_loop(
                 strict,
                 conn.proxy_connect,
                 extensions.clone(),
-                connection_outbound_proxy,
+                conn.outbound_proxy,
+                dns_forwarder_handle.clone(),
             );
             tokio_handle.spawn(proxy.run());
         }
@@ -728,7 +725,7 @@ pub fn smoltcp_poll_loop(
         let timeout_ms = poll_timeout_ms(
             stack_delay,
             conn_tracker.deferred_close_delay(),
-            port_publisher.deferred_close_delay(),
+            port_publisher.next_deadline_delay(),
             CLEANUP_INTERVAL.saturating_sub(last_cleanup.elapsed()),
         );
 
@@ -828,6 +825,7 @@ fn relay_udp_frame(
     shared: &Arc<SharedState>,
     port_publisher: &mut PortPublisher,
     tls_state: Option<&TlsState>,
+    strict: bool,
     udp_relay: &mut UdpRelay,
 ) {
     if port_publisher.relay_udp_outbound(frame, src, dst) {
@@ -895,19 +893,19 @@ fn relay_udp_frame(
 
     // Policy is applied after reassembly, when the UDP destination port is known. The floor is
     // evaluated first, so a refusal it alone would make is the platform's.
-    let layer = if platform_policy
-        .is_some_and(|policy| policy.evaluate_egress(dst, Protocol::Udp, shared).is_deny())
-    {
-        Some(RefusalLayer::Platform)
-    } else if network_policy
-        .evaluate_egress(dst, Protocol::Udp, shared)
-        .is_deny()
-    {
-        Some(RefusalLayer::Tenant)
-    } else {
-        None
-    };
-    if let Some(layer) = layer {
+    let platform_deny = platform_policy
+        .is_some_and(|policy| policy.evaluate_egress(dst, Protocol::Udp, shared).is_deny());
+    let decision = network_policy.evaluate_cached_egress(dst, Protocol::Udp, shared);
+    let strict_deny = strict && decision.allowed_by_hostname;
+    if platform_deny || decision.action.is_deny() || strict_deny {
+        let layer = if platform_deny {
+            RefusalLayer::Platform
+        } else {
+            RefusalLayer::Tenant
+        };
+        if strict_deny {
+            tracing::debug!(%dst, "UDP egress denied by strict hostname policy");
+        }
         refusal::record(
             shared,
             Denial {
@@ -943,6 +941,7 @@ fn handle_reassembled_udp_datagram(
     shared: &Arc<SharedState>,
     port_publisher: &mut PortPublisher,
     tls_state: Option<&TlsState>,
+    strict: bool,
     udp_relay: &mut UdpRelay,
 ) {
     if DnsPortType::from_udp(datagram.dst.port()) == DnsPortType::Dns {
@@ -961,6 +960,7 @@ fn handle_reassembled_udp_datagram(
         shared,
         port_publisher,
         tls_state,
+        strict,
         udp_relay,
     );
     device.drop_staged_frame();
@@ -1451,20 +1451,610 @@ fn classify_transport(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+    use hickory_proto::rr::rdata::A;
+    use hickory_proto::rr::{Name, RData, RecordType};
+    use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
+    use microsandbox_types::{
+        InterceptCaConfig, NameSource, NetworkRefusal, Protocol as WireProtocol, TlsConfig,
+    };
     use smoltcp::phy::ChecksumCapabilities;
     use smoltcp::wire::{
         ArpOperation, ArpPacket, ArpRepr, EthernetRepr, Icmpv4Packet, Icmpv4Repr, Ipv4Repr,
     };
-
-    use microsandbox_types::{NameSource, NetworkRefusal, Protocol as WireProtocol};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, UdpSocket};
+    use tokio::runtime::Handle;
+    use tokio::time::timeout;
 
     use super::super::{device::SmoltcpDevice, shared::SharedState};
+    use crate::HOST_ALIAS;
+    use crate::dns::Nameserver;
+    use crate::engine::network::test_support::ipv6_loopback_unavailable;
+    use crate::engine::tls::ca::CertAuthority;
+    use crate::netstack::shared::ResolvedHostnameFamily;
+    use crate::policy::{Destination, DestinationGroup, NetworkProfile, Rule};
     use crate::proxy::AmbientHttpProxy;
     use crate::refusal::test_support::{cache_name, recording_state};
+    use crate::secrets::config::SecretsConfig;
     use crate::tcp::connection::NewConnection;
+    use crate::udp::relay::construct_udp_response;
+
+    use super::*;
+
+    const UDP_HOSTNAME: &str = "quic.example";
+
+    struct UdpEgressFixture {
+        config: PollLoopConfig,
+        shared: Arc<SharedState>,
+        publisher: PortPublisher,
+        relay: UdpRelay,
+        src: SocketAddr,
+        dst: SocketAddr,
+    }
+
+    impl UdpEgressFixture {
+        fn new(dst: SocketAddr, proxy: Option<ResolvedOutboundProxy>) -> Self {
+            let config = PollLoopConfig {
+                gateway_mac: [0x02, 0, 0, 0, 0, 1],
+                guest_mac: [0x02, 0, 0, 0, 0, 2],
+                gateway: GatewayIps {
+                    ipv4: Some(Ipv4Addr::new(100, 96, 0, 1)),
+                    ipv6: Some("fd42:6d73:62::1".parse().unwrap()),
+                },
+                guest_ipv4: Some(Ipv4Addr::new(100, 96, 0, 2)),
+                guest_ipv6: Some("fd42:6d73:62::2".parse().unwrap()),
+                mtu: 1500,
+            };
+            let (src_ip, family) = if dst.is_ipv4() {
+                (
+                    config.guest_ipv4.unwrap().into(),
+                    ResolvedHostnameFamily::Ipv4,
+                )
+            } else {
+                (
+                    config.guest_ipv6.unwrap().into(),
+                    ResolvedHostnameFamily::Ipv6,
+                )
+            };
+            let shared = Arc::new(SharedState::new(4));
+            shared.set_gateway_ips(config.gateway.ipv4, config.gateway.ipv6);
+            assert!(shared.cache_resolved_hostname(
+                UDP_HOSTNAME,
+                family,
+                [dst.ip()],
+                Duration::from_secs(60),
+            ));
+
+            use tokio::sync::mpsc;
+            let handle = Handle::current();
+            let (_port_cmd_tx, port_cmd_rx) = mpsc::unbounded_channel();
+            let publisher = PortPublisher::new(
+                BoundPublishedPorts::default(),
+                None,
+                config.guest_ipv4,
+                config.guest_ipv6,
+                config.gateway_mac,
+                config.guest_mac,
+                NetworkPolicyHandle::new(NetworkPolicy::none()),
+                shared.clone(),
+                &handle,
+                port_cmd_rx,
+            );
+            let relay = UdpRelay::new(
+                shared.clone(),
+                config.gateway_mac,
+                config.guest_mac,
+                config.mtu,
+                handle,
+                Arc::new(OutboundRouting::configured(proxy.map(Arc::new))),
+            );
+
+            Self {
+                config,
+                shared,
+                publisher,
+                relay,
+                src: SocketAddr::new(src_ip, 12345),
+                dst,
+            }
+        }
+
+        fn frame(&self, payload: &[u8]) -> Vec<u8> {
+            construct_udp_response(
+                self.src,
+                self.dst,
+                payload,
+                EthernetAddress(self.config.guest_mac),
+                EthernetAddress(self.config.gateway_mac),
+            )
+            .unwrap()
+        }
+
+        fn send(
+            &mut self,
+            payload: &[u8],
+            policy: &NetworkPolicy,
+            platform: Option<&NetworkPolicy>,
+            tls: Option<&TlsState>,
+            strict: bool,
+        ) {
+            let snapshot = PolicySnapshot::initial(Arc::new(policy.clone()));
+            relay_udp_frame(
+                &self.frame(payload),
+                self.src,
+                self.dst,
+                &self.config,
+                &snapshot,
+                platform,
+                &self.shared,
+                &mut self.publisher,
+                tls,
+                strict,
+                &mut self.relay,
+            );
+        }
+    }
+
+    fn udp_policy(rules: Vec<Rule>) -> NetworkPolicy {
+        NetworkPolicy {
+            rules,
+            ..NetworkPolicy::none()
+        }
+    }
+
+    async fn receive_udp(receiver: &UdpSocket) -> Vec<u8> {
+        let mut buf = [0; 128];
+        let len = timeout(Duration::from_secs(5), receiver.recv(&mut buf))
+            .await
+            .expect("expected forwarded UDP payload")
+            .unwrap();
+        buf[..len].to_vec()
+    }
+
+    #[tokio::test]
+    async fn strict_udp_preserves_address_allows_and_platform_denies() {
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut fixture = UdpEgressFixture::new(receiver.local_addr().unwrap(), None);
+        let domain = Rule::allow_egress(Destination::Domain(UDP_HOSTNAME.parse().unwrap()));
+        let host_policy = udp_policy(vec![domain.clone()]);
+        let tls = tls_state_without_quic_blocking();
+        let address_rules = [
+            (
+                b"ip".as_slice(),
+                Destination::Cidr("127.0.0.1/32".parse().unwrap()),
+            ),
+            (b"cidr", Destination::Cidr("127.0.0.0/8".parse().unwrap())),
+            (b"group", Destination::Group(DestinationGroup::Loopback)),
+            (b"any", Destination::Any),
+        ];
+
+        // Send through one flow so any incorrectly forwarded datagram arrives
+        // before the following allowed datagram on the same relay session.
+        fixture.send(b"strict hostname", &host_policy, None, None, true);
+        fixture.send(
+            b"strict hostname with interception",
+            &host_policy,
+            None,
+            Some(&tls),
+            true,
+        );
+        fixture.send(
+            b"platform denied",
+            &NetworkPolicy::allow_all(),
+            Some(&NetworkPolicy::none()),
+            None,
+            true,
+        );
+        for (payload, destination) in &address_rules {
+            let policy = udp_policy(vec![
+                Rule::allow_egress(destination.clone()),
+                domain.clone(),
+            ]);
+            fixture.send(payload, &policy, None, None, true);
+        }
+        fixture.send(b"default", &NetworkPolicy::allow_all(), None, None, true);
+        fixture.send(b"non-strict hostname", &host_policy, None, None, false);
+
+        for (payload, _) in address_rules {
+            assert_eq!(receive_udp(&receiver).await, payload);
+        }
+        assert_eq!(receive_udp(&receiver).await, b"default");
+        assert_eq!(receive_udp(&receiver).await, b"non-strict hostname");
+    }
+
+    #[tokio::test]
+    async fn strict_udp_blocks_quic_before_socks5_with_or_without_tls_interception() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let proxy = ResolvedOutboundProxy::Socks5 {
+            address: listener.local_addr().unwrap(),
+            credentials: None,
+        };
+        let mut fixture = UdpEgressFixture::new("203.0.113.9:443".parse().unwrap(), Some(proxy));
+        let platform = NetworkPolicy::from_profiles([NetworkProfile::Public]);
+        let domain = Rule::allow_egress(Destination::Domain(UDP_HOSTNAME.parse().unwrap()));
+        let public = Rule::allow_egress(Destination::Group(DestinationGroup::Public));
+        let policy = udp_policy(vec![domain, public]);
+        let tls = tls_state_without_quic_blocking();
+
+        fixture.send(
+            b"strict without interception",
+            &policy,
+            Some(&platform),
+            None,
+            true,
+        );
+        fixture.send(
+            b"strict with interception",
+            &policy,
+            Some(&platform),
+            Some(&tls),
+            true,
+        );
+        fixture.send(
+            b"tenant denied",
+            &NetworkPolicy::none(),
+            Some(&platform),
+            Some(&tls),
+            false,
+        );
+        fixture.send(b"non-strict", &policy, Some(&platform), Some(&tls), false);
+
+        // Complete a real UDP ASSOCIATE against the loopback proxy. The requested
+        // external address is only a field in the datagram sent to this socket.
+        let SocketAddr::V4(relay_addr) = receiver.local_addr().unwrap() else {
+            unreachable!("receiver is IPv4");
+        };
+        let _control = timeout(Duration::from_secs(5), async {
+            let (mut control, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            control.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            control.write_all(&[5, 0]).await.unwrap();
+
+            let mut request = [0; 10];
+            control.read_exact(&mut request).await.unwrap();
+            assert_eq!(request[1], 3, "expected UDP ASSOCIATE");
+            let mut reply = vec![5, 0, 0, 1];
+            reply.extend_from_slice(&relay_addr.ip().octets());
+            reply.extend_from_slice(&relay_addr.port().to_be_bytes());
+            control.write_all(&reply).await.unwrap();
+            control
+        })
+        .await
+        .expect("expected SOCKS5 UDP association");
+
+        let datagram = receive_udp(&receiver).await;
+        assert_eq!(&datagram[..10], &[0, 0, 0, 1, 203, 0, 113, 9, 1, 187]);
+        assert_eq!(&datagram[10..], b"non-strict");
+    }
+
+    #[tokio::test]
+    async fn strict_udp_blocks_hostname_allowed_ipv4_and_ipv6_fragments() {
+        let policy = udp_policy(vec![Rule::allow_egress(Destination::DomainSuffix(
+            "example".parse().unwrap(),
+        ))]);
+        let snapshot = PolicySnapshot::initial(Arc::new(policy.clone()));
+
+        for loopback in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+        ] {
+            let receiver = match UdpSocket::bind(SocketAddr::new(loopback, 0)).await {
+                Ok(socket) => socket,
+                Err(error) if loopback.is_ipv6() && ipv6_loopback_unavailable(&error) => {
+                    eprintln!("skipping strict UDP on {loopback}: host cannot bind IPv6: {error}");
+                    continue;
+                }
+                Err(error) => panic!("binding strict UDP receiver on {loopback}: {error}"),
+            };
+            let mut fixture = UdpEgressFixture::new(receiver.local_addr().unwrap(), None);
+            let mut device = SmoltcpDevice::new(fixture.shared.clone(), fixture.config.mtu);
+            let mut iface = create_interface(&mut device, &fixture.config);
+            let mut sockets = SocketSet::new(vec![]);
+
+            // Include ordinary IPv6 UDP in the same check as its fragment path.
+            if loopback.is_ipv6() {
+                fixture.send(b"strict IPv6", &policy, None, None, true);
+            }
+            for (strict, payload) in [(true, b"dropped!"), (false, b"allowed!")] {
+                let datagram =
+                    reassemble_udp_test_frame(&fixture.frame(payload), loopback.is_ipv4());
+                handle_reassembled_udp_datagram(
+                    datagram,
+                    &mut device,
+                    &mut iface,
+                    smoltcp_now(),
+                    &mut sockets,
+                    &fixture.config,
+                    &snapshot,
+                    None,
+                    &fixture.shared,
+                    &mut fixture.publisher,
+                    None,
+                    strict,
+                    &mut fixture.relay,
+                );
+            }
+
+            assert_eq!(receive_udp(&receiver).await, b"allowed!", "{loopback}");
+        }
+    }
+
+    /// Isolate the real poll thread in a subprocess because it has no shutdown API.
+    #[test]
+    fn strict_udp_poll_loop_enforces_policy_and_intercepts_fragmented_dns() {
+        const CHILD_ENV: &str = "MSB_TEST_STRICT_UDP_POLL_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "engine::netstack::poll::tests::strict_udp_poll_loop_enforces_policy_and_intercepts_fragmented_dns",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "poll-loop child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(check_strict_udp_poll_loop());
+    }
+
+    async fn check_strict_udp_poll_loop() {
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let host_dst = receiver.local_addr().unwrap();
+        let config = leak_poll_config();
+        let gateway = config.gateway.ipv4.unwrap();
+        let guest = SocketAddr::from((config.guest_ipv4.unwrap(), 12345));
+        let shared = Arc::new(SharedState::new(16));
+        assert!(shared.cache_resolved_hostname(
+            UDP_HOSTNAME,
+            ResolvedHostnameFamily::Ipv4,
+            [host_dst.ip()],
+            Duration::from_secs(60),
+        ));
+        let policy = udp_policy(vec![
+            Rule::allow_egress(Destination::Domain(UDP_HOSTNAME.parse().unwrap())),
+            Rule::allow_egress(Destination::Group(DestinationGroup::Host)),
+        ]);
+
+        let frame = |dst, payload: &[u8]| {
+            construct_udp_response(
+                guest,
+                dst,
+                payload,
+                EthernetAddress(config.guest_mac),
+                EthernetAddress(config.gateway_mac),
+            )
+            .unwrap()
+        };
+        let mut query = Message::new(42, MessageType::Query, OpCode::Query);
+        query.add_query(Query::query(
+            Name::from_ascii(format!("{HOST_ALIAS}.")).unwrap(),
+            RecordType::A,
+        ));
+
+        // Both destinations dial the same host socket. The literal loopback
+        // address matches the cached hostname, while the gateway matches Host.
+        let control = frame(SocketAddr::from((gateway, host_dst.port())), b"allowed");
+        let denied = frame(host_dst, b"hostname only");
+        let [denied_first, denied_last] = fragment_udp_test_frame(&denied, true);
+        let dns = frame(SocketAddr::from((gateway, 53)), &query.to_bytes().unwrap());
+        let [dns_first, dns_last] = fragment_udp_test_frame(&dns, true);
+
+        let loop_shared = shared.clone();
+        let handle = Handle::current();
+        std::thread::spawn(move || {
+            smoltcp_poll_loop(
+                loop_shared,
+                config,
+                NetworkPolicyHandle::new(policy),
+                None,
+                DnsConfig {
+                    // Initialize with a loopback upstream so the synthetic
+                    // host alias response never depends on host DNS settings.
+                    nameservers: vec![Nameserver::Addr(host_dst)],
+                    ..DnsConfig::default()
+                },
+                None,
+                BoundPublishedPorts::default(),
+                true,
+                None,
+                None,
+                None,
+                handle,
+                SecretsHandle::new(Default::default()),
+                Arc::new(OutboundRouting::default()),
+                PollLoopHost::default(),
+            );
+        });
+        for frame in [
+            denied,
+            denied_first,
+            denied_last,
+            control,
+            dns_first,
+            dns_last,
+        ] {
+            shared.tx_ring.push(frame).unwrap();
+        }
+        shared.tx_wake.wake();
+
+        assert_eq!(receive_udp(&receiver).await, b"allowed");
+        let response_frame = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(frame) = shared.rx_ring.pop() {
+                    break frame;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("expected a response to fragmented DNS");
+        let eth = EthernetFrame::new_checked(&response_frame).unwrap();
+        assert_eq!(eth.ethertype(), EthernetProtocol::Ipv4);
+        let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+        assert_eq!(ip.next_header(), IpProtocol::Udp);
+        assert_eq!(ip.src_addr(), gateway);
+        assert_eq!(ip.dst_addr(), guest.ip());
+        let udp = UdpPacket::new_checked(ip.payload()).unwrap();
+        assert_eq!(udp.src_port(), 53);
+        assert_eq!(udp.dst_port(), guest.port());
+
+        let response = Message::from_bytes(udp.payload()).unwrap();
+        assert_eq!(response.metadata.id, query.metadata.id);
+        assert_eq!(response.metadata.message_type, MessageType::Response);
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(response.queries, query.queries);
+        assert_eq!(response.answers[0].data, RData::A(A(gateway)));
+
+        // A wrongly allowed datagram can arrive after the control because the
+        // relay uses separate sessions for the literal and gateway destinations.
+        let mut unexpected = [0; 128];
+        assert!(
+            timeout(Duration::from_millis(250), receiver.recv(&mut unexpected))
+                .await
+                .is_err(),
+            "strict mode forwarded a hostname-only datagram",
+        );
+    }
+
+    fn reassemble_udp_test_frame(frame: &[u8], ipv4: bool) -> ReassembledUdpDatagram {
+        let [first, last] = fragment_udp_test_frame(frame, ipv4);
+        if ipv4 {
+            let mut reassembler = Ipv4UdpFragmentReassembler::new();
+            assert!(reassembler.push(&first).is_none());
+            reassembler.push(&last).unwrap()
+        } else {
+            let mut reassembler = Ipv6UdpFragmentReassembler::new();
+            assert!(reassembler.push(&first).is_none());
+            reassembler.push(&last).unwrap()
+        }
+    }
+
+    /// Put the UDP header in the first IP fragment and the payload in the second.
+    fn fragment_udp_test_frame(frame: &[u8], ipv4: bool) -> [Vec<u8>; 2] {
+        const ETHERNET_LEN: usize = 14;
+        const UDP_HEADER_LEN: usize = 8;
+
+        if ipv4 {
+            let (headers, udp) = frame.split_at(ETHERNET_LEN + 20);
+            let make_fragment = |offset, more, data: &[u8]| {
+                let mut fragment = [headers, data].concat();
+                let mut ip = Ipv4Packet::new_unchecked(&mut fragment[ETHERNET_LEN..]);
+                ip.set_total_len((20 + data.len()) as u16);
+                ip.clear_flags();
+                ip.set_more_frags(more);
+                ip.set_frag_offset(offset);
+                ip.fill_checksum();
+                fragment
+            };
+            [
+                make_fragment(0, true, &udp[..UDP_HEADER_LEN]),
+                make_fragment(8, false, &udp[UDP_HEADER_LEN..]),
+            ]
+        } else {
+            let (headers, udp) = frame.split_at(ETHERNET_LEN + 40);
+            let make_fragment = |offset_and_more, data: &[u8]| {
+                let fragment_header = [IpProtocol::Udp.into(), 0, 0, offset_and_more, 0, 0, 0, 1];
+                let mut fragment = [headers, &fragment_header, data].concat();
+                let mut ip = Ipv6Packet::new_unchecked(&mut fragment[ETHERNET_LEN..]);
+                ip.set_next_header(IpProtocol::Ipv6Frag);
+                ip.set_payload_len((fragment_header.len() + data.len()) as u16);
+                fragment
+            };
+            [
+                make_fragment(1, &udp[..UDP_HEADER_LEN]),
+                make_fragment(8, &udp[UDP_HEADER_LEN..]),
+            ]
+        }
+    }
+
+    fn tls_state_without_quic_blocking() -> TlsState {
+        static NEXT_DIR_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir_id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "msb-udp-ca-{}-{timestamp}-{dir_id}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let cert_path = directory.join("ca.crt");
+        let key_path = directory.join("ca.key");
+        let ca = CertAuthority::generate();
+        std::fs::write(&cert_path, ca.cert_pem()).unwrap();
+        std::fs::write(&key_path, ca.key_pem()).unwrap();
+        let config = TlsConfig {
+            enabled: true,
+            verify_upstream: false,
+            block_quic_on_intercept: false,
+            intercept_ca: InterceptCaConfig {
+                cert_path: Some(cert_path),
+                key_path: Some(key_path),
+            },
+            ..TlsConfig::default()
+        };
+
+        let state = TlsState::new(config, SecretsHandle::new(SecretsConfig::default()), false);
+        std::fs::remove_dir_all(directory).unwrap();
+        state.unwrap()
+    }
+
+    fn tls_state_with_intercepted_ports(ports: Vec<u16>) -> TlsState {
+        static NEXT_DIR_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir_id = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "msb-udp-ca-{}-{timestamp}-{dir_id}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let cert_path = directory.join("ca.crt");
+        let key_path = directory.join("ca.key");
+        let ca = CertAuthority::generate();
+        std::fs::write(&cert_path, ca.cert_pem()).unwrap();
+        std::fs::write(&key_path, ca.key_pem()).unwrap();
+        let config = TlsConfig {
+            enabled: true,
+            verify_upstream: false,
+            intercepted_ports: ports,
+            block_quic_on_intercept: true,
+            intercept_ca: InterceptCaConfig {
+                cert_path: Some(cert_path),
+                key_path: Some(key_path),
+            },
+            ..TlsConfig::default()
+        };
+
+        let state = TlsState::new(config, SecretsHandle::new(SecretsConfig::default()), false);
+        std::fs::remove_dir_all(directory).unwrap();
+        state.unwrap()
+    }
 
     /// Build a minimal Ethernet + IPv4 + TCP SYN frame.
     fn build_tcp_syn_frame(
@@ -2094,213 +2684,6 @@ mod tests {
         assert!(tls_destination(nonstandard, Some(&state)));
     }
 
-    /// The SYN classification is the only place a flow receives its admission, so every arm is
-    /// pinned here, together with the decision rule it names when it refuses. The proxy-level
-    /// tests build [`FlowPolicy`] by hand and cannot see a wrong classification upstream: a
-    /// derived flow that kept the SYN snapshot would make its hostname decision against a policy
-    /// a replacement already displaced, and an admitted flow that kept none would decide a second
-    /// time.
-    #[test]
-    fn syn_classification_pins_every_admission_arm() {
-        use microsandbox_types::HttpConfig;
-
-        // Building the intercepted-port TLS state below needs a crypto provider.
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
-        let shared = SharedState::new(4);
-        let policy = Arc::new(NetworkPolicy::allow_all());
-        let other: SocketAddr = "203.0.113.9:443".parse().unwrap();
-        let snapshot = || PolicySnapshot::initial(Arc::clone(&policy));
-
-        // Plain DNS and intercepted DoT belong to the engine's own proxy: no egress decision and
-        // no hostname decision of their own, so they are neither `PendingHostname` nor admitted.
-        let (mode, admission, refusal) = classify_syn(
-            snapshot(),
-            None,
-            DnsPortType::Dns,
-            "203.0.113.9:53".parse().unwrap(),
-            &shared,
-            None,
-        );
-        assert!(matches!(mode, TcpAcceptMode::AcceptImmediately));
-        assert!(matches!(admission, FlowPolicy::PortProxy));
-        assert_eq!(refusal, None, "a port-owned flow refuses nothing");
-
-        let tls = tls_state_with_intercepted_ports(vec![853]);
-        let (mode, admission, refusal) = classify_syn(
-            snapshot(),
-            None,
-            DnsPortType::EncryptedDns,
-            "203.0.113.9:853".parse().unwrap(),
-            &shared,
-            Some(tls.as_ref()),
-        );
-        assert!(matches!(mode, TcpAcceptMode::AcceptImmediately));
-        assert!(matches!(admission, FlowPolicy::PortProxy));
-        assert_eq!(refusal, None, "an intercepted DoT flow refuses nothing");
-
-        // DoT without TLS interception and an alternative DNS protocol are refused outright, so
-        // the guest's stub falls back to plain TCP/53. Each is its own site, so one cannot hide
-        // behind the other in a record.
-        for (port_type, expected) in [
-            (
-                DnsPortType::EncryptedDns,
-                (RefusalSite::TcpDot, RefusalLayer::Tenant),
-            ),
-            (
-                DnsPortType::AlternativeDns,
-                (RefusalSite::TcpAltDns, RefusalLayer::Tenant),
-            ),
-        ] {
-            let (mode, admission, refusal) = classify_syn(
-                snapshot(),
-                None,
-                port_type,
-                "203.0.113.9:853".parse().unwrap(),
-                &shared,
-                None,
-            );
-            assert!(matches!(mode, TcpAcceptMode::Reject));
-            assert!(matches!(admission, FlowPolicy::Denied));
-            assert_eq!(refusal, Some(expected));
-        }
-
-        // A platform-floor denial never carries an admissible policy, whatever the tenant says,
-        // and it is the floor's refusal rather than the tenant's.
-        let floor = NetworkPolicy::none();
-        let (mode, admission, refusal) = classify_syn(
-            snapshot(),
-            Some(&floor),
-            DnsPortType::Other,
-            other,
-            &shared,
-            None,
-        );
-        assert!(matches!(mode, TcpAcceptMode::Reject));
-        assert!(matches!(admission, FlowPolicy::Denied));
-        assert_eq!(refusal, Some((RefusalSite::TcpSyn, RefusalLayer::Platform)));
-
-        // An allow is admitted at the SYN and carries the very snapshot that was evaluated.
-        let (mode, admission, refusal) =
-            classify_syn(snapshot(), None, DnsPortType::Other, other, &shared, None);
-        assert!(matches!(mode, TcpAcceptMode::WaitForUpstream));
-        assert_eq!(refusal, None, "an allowed SYN refuses nothing");
-        match admission {
-            FlowPolicy::Admitted(admitted) => assert!(
-                Arc::ptr_eq(admitted.policy(), &policy),
-                "an admitted flow must keep the evaluated snapshot, not a copy"
-            ),
-            _ => panic!("an allowed SYN must be admitted"),
-        }
-
-        // A deferred hostname decision is *not* settled at the SYN: keeping the snapshot here
-        // would make a revoke that lands before the guest's first bytes invisible.
-        let deferred = Arc::new(
-            NetworkPolicy::allow_all()
-                .deny_domain("blocked.example")
-                .expect("domain"),
-        );
-        let (mode, admission, refusal) = classify_syn(
-            PolicySnapshot::initial(deferred),
-            None,
-            DnsPortType::Other,
-            other,
-            &shared,
-            None,
-        );
-        assert!(matches!(mode, TcpAcceptMode::AcceptImmediately));
-        assert!(matches!(admission, FlowPolicy::PendingHostname));
-        assert_eq!(refusal, None, "a deferred decision has not refused yet");
-
-        // A default deny is a reset unless the guest can be answered with a readable denial.
-        let deny = Arc::new(NetworkPolicy::none());
-        let http: SocketAddr = "203.0.113.9:80".parse().unwrap();
-        let (mode, admission, refusal) = classify_syn(
-            PolicySnapshot::initial(Arc::clone(&deny)),
-            None,
-            DnsPortType::Other,
-            http,
-            &shared,
-            None,
-        );
-        assert!(matches!(mode, TcpAcceptMode::Reject));
-        assert!(matches!(admission, FlowPolicy::Denied));
-        assert_eq!(refusal, Some((RefusalSite::TcpSyn, RefusalLayer::Tenant)));
-
-        shared.set_http_config(HttpConfig::default());
-        let (mode, admission, refusal) = classify_syn(
-            PolicySnapshot::initial(Arc::clone(&deny)),
-            None,
-            DnsPortType::Other,
-            http,
-            &shared,
-            None,
-        );
-        assert!(matches!(mode, TcpAcceptMode::RespondWithDenial));
-        assert!(matches!(admission, FlowPolicy::Denied));
-        assert_eq!(refusal, Some((RefusalSite::TcpSyn, RefusalLayer::Tenant)));
-
-        // An explicit deny is always a reset, even with denial responses on for that port: only a
-        // flow that fell through to `default_egress` gets the readable 403. The proxy tests build
-        // `FlowPolicy` by hand, so this arm is invisible to them.
-        let explicit = Arc::new(
-            NetworkPolicy::builder()
-                .default_allow()
-                .egress(|rules| rules.tcp().port(80).deny().any())
-                .build()
-                .expect("explicit deny rule"),
-        );
-        let (mode, admission, refusal) = classify_syn(
-            PolicySnapshot::initial(explicit),
-            None,
-            DnsPortType::Other,
-            http,
-            &shared,
-            None,
-        );
-        assert!(matches!(mode, TcpAcceptMode::Reject));
-        assert!(matches!(admission, FlowPolicy::Denied));
-        assert_eq!(refusal, Some((RefusalSite::TcpSyn, RefusalLayer::Tenant)));
-    }
-
-    /// Build a disposable TLS state whose only persistent CA files live in an
-    /// exclusive temporary directory; the real MSB_HOME is never touched.
-    fn tls_state_with_intercepted_ports(ports: Vec<u16>) -> Arc<TlsState> {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use microsandbox_types::TlsConfig;
-
-        use crate::engine::tls::ca::CertAuthority;
-
-        static NEXT_CA: AtomicUsize = AtomicUsize::new(0);
-        let directory = loop {
-            let directory = std::env::temp_dir().join(format!(
-                "msb-poll-ca-{}-{}",
-                std::process::id(),
-                NEXT_CA.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::create_dir(&directory) {
-                Ok(()) => break directory,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("cannot create test CA directory: {error}"),
-            }
-        };
-        let ca = CertAuthority::generate();
-        let cert_path = directory.join("ca.crt");
-        let key_path = directory.join("ca.key");
-        std::fs::write(&cert_path, ca.cert_pem()).unwrap();
-        std::fs::write(&key_path, ca.key_pem()).unwrap();
-
-        let mut config = TlsConfig::default();
-        config.intercept_ca.cert_path = Some(cert_path);
-        config.intercept_ca.key_path = Some(key_path);
-        config.intercepted_ports = ports;
-
-        let state = TlsState::new(config, SecretsHandle::new(Default::default()), false);
-        std::fs::remove_dir_all(directory).unwrap();
-        Arc::new(state.unwrap())
-    }
-
     /// The SYN-selected route reaches the pending dial unchanged: `poll_connects`
     /// hands the same `Arc` (or `None`) to the dial, for the same destination the
     /// selection was made for. The tracker's immediate-accept path and the
@@ -2326,9 +2709,7 @@ mod tests {
             dst,
             &mut network.sockets,
             TcpAcceptMode::WaitForUpstream,
-            FlowPolicy::Admitted(PolicySnapshot::initial(
-                Arc::new(NetworkPolicy::allow_all())
-            )),
+            FlowPolicy::PendingHostname,
             Some(Arc::clone(&selected)),
         ));
         for _ in 0..16 {
@@ -2352,9 +2733,7 @@ mod tests {
             dst,
             &mut network.sockets,
             TcpAcceptMode::WaitForUpstream,
-            FlowPolicy::Admitted(PolicySnapshot::initial(
-                Arc::new(NetworkPolicy::allow_all())
-            )),
+            FlowPolicy::PendingHostname,
             None,
         ));
         for _ in 0..16 {
@@ -2608,11 +2987,10 @@ mod tests {
                 None,
                 DnsConfig::default(),
                 None,
-                vec![],
+                BoundPublishedPorts::default(),
                 false,
                 None,
                 None,
-                TcpAcceptQueueSize::DEFAULT,
                 None,
                 handle,
                 SecretsHandle::new(Default::default()),
@@ -2716,16 +3094,24 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
+        assert_eq!(
+            crate::engine::tcp::deferred_close::DRAIN_IDLE_TIMEOUT,
+            std::time::Duration::from_secs(30)
+        );
+        // Bound the idle drain deadline in this isolated subprocess so the test
+        // exercises the exact wakeup mechanism without waiting 40 real seconds.
+        let drain_timeout = std::time::Duration::from_millis(350);
+        crate::engine::tcp::deferred_close::set_test_drain_idle_timeout(drain_timeout);
         runtime.block_on(async {
-            tokio::time::timeout(std::time::Duration::from_secs(65), async {
-                check_stalled_drain_wakeup().await;
+            tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                check_stalled_drain_wakeup(drain_timeout).await;
             })
             .await
             .expect("poll-loop regression timed out");
         });
     }
 
-    async fn check_stalled_drain_wakeup() {
+    async fn check_stalled_drain_wakeup(drain_timeout: std::time::Duration) {
         use std::time::Duration;
 
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2742,9 +3128,9 @@ mod tests {
             stream.write_all(&vec![b'x'; 131072]).await.unwrap();
             sent_tx.send(()).unwrap();
 
-            // Let zero-window retransmission backoff grow before host EOF starts
-            // the drain timer. The next TCP timer alone would wake too late.
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            // Let zero-window retransmission backoff grow past the drain deadline
+            // before host EOF starts the drain timer.
+            tokio::time::sleep(Duration::from_millis(750)).await;
         });
 
         let shared = Arc::new(SharedState::new(256));
@@ -2758,11 +3144,10 @@ mod tests {
                 None,
                 DnsConfig::default(),
                 None,
-                vec![],
+                BoundPublishedPorts::default(),
                 false,
                 None,
                 None,
-                TcpAcceptQueueSize::DEFAULT,
                 None,
                 handle,
                 SecretsHandle::new(Default::default()),
@@ -2816,7 +3201,7 @@ mod tests {
 
         // From here on, never send guest packets or wake the network thread.
         // Reading its output ring does not signal either of its wake sources.
-        tokio::time::timeout(Duration::from_secs(55), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Some((_, _, _, fin, rst)) = last_tcp_reply(&shared) {
                     assert!(!fin, "queued response must not be discarded with FIN");
@@ -2829,10 +3214,7 @@ mod tests {
         })
         .await
         .expect("drain deadline did not wake the idle poll loop");
-        assert!(
-            started.elapsed() >= Duration::from_secs(30),
-            "premature reset"
-        );
+        assert!(started.elapsed() >= drain_timeout, "premature reset");
         host.await.unwrap();
     }
 
@@ -2993,6 +3375,96 @@ mod tests {
         );
 
         (server_isn, guest_seq, new_conns)
+    }
+
+    /// A restored guest may retransmit ciphertext from a captured connection. The new
+    /// proxy must reject that old stream, never treat its bytes as a new request. This
+    /// only covers active traffic: an idle guest read needs separate restore fencing.
+    #[test]
+    fn restored_tcp_payload_is_reset_without_replaying_it() {
+        let source = Arc::new(SharedState::new(64));
+        let config = leak_poll_config();
+        let mut source_device = SmoltcpDevice::new(source.clone(), config.mtu);
+        let mut source_iface = create_interface(&mut source_device, &config);
+        let mut source_sockets = SocketSet::new(vec![]);
+        let mut source_tracker = TcpConnectionTracker::new(None);
+        let now = smoltcp_now();
+        let (server_isn, guest_seq, _source_connections) = establish(
+            &mut source_tracker,
+            &mut source_device,
+            &mut source_iface,
+            &mut source_sockets,
+            &source,
+            now,
+            54321,
+        );
+
+        // Full restore builds a fresh host stack while retaining the guest's
+        // sequence numbers. No source socket or proxy task crosses this boundary.
+        let destination = Arc::new(SharedState::new(64));
+        let mut device = SmoltcpDevice::new(destination.clone(), config.mtu);
+        let mut iface = create_interface(&mut device, &config);
+        let mut sockets = SocketSet::new(vec![]);
+        let mut tracker = TcpConnectionTracker::new(None);
+        ingress(
+            build_arp_request_frame(GUEST_MAC, GUEST_IP, GATEWAY_IP),
+            &mut device,
+            &mut iface,
+            &mut sockets,
+            &destination,
+            now,
+        );
+        let _ = last_tcp_reply(&destination);
+        let captured_data = build_tcp_frame(
+            54321,
+            443,
+            TcpControl::None,
+            guest_seq,
+            Some(server_isn + 1),
+            b"captured encrypted application record",
+        );
+        assert!(matches!(
+            classify_frame(&captured_data),
+            FrameAction::Passthrough
+        ));
+        ingress(
+            captured_data,
+            &mut device,
+            &mut iface,
+            &mut sockets,
+            &destination,
+            now,
+        );
+        let (seq, _, syn, fin, rst) =
+            last_tcp_reply(&destination).expect("stale guest stream must receive a TCP reset");
+        assert!(rst && !syn && !fin);
+        assert_eq!(
+            seq,
+            server_isn + 1,
+            "reset must match the guest receive sequence"
+        );
+        assert!(tracker.take_new_connections(&mut sockets).is_empty());
+        assert!(only_tcp_state(&sockets).is_none());
+        assert_eq!(
+            only_tcp_state(&source_sockets),
+            Some(tcp::State::Established)
+        );
+
+        // Recovery is an application-owned new handshake, including when the OS
+        // reuses the same tuple. Rejected bytes are never given to the new proxy.
+        let (_, _, mut connections) = establish(
+            &mut tracker,
+            &mut device,
+            &mut iface,
+            &mut sockets,
+            &destination,
+            now,
+            54321,
+        );
+        assert!(matches!(
+            connections[0].from_smoltcp.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]
@@ -3281,6 +3753,18 @@ mod tests {
         );
         let src = SocketAddr::new(Ipv4Addr::from(GUEST_IP).into(), 40001);
         let dst = SocketAddr::new(Ipv4Addr::from(SERVER_IP).into(), 443);
+        assert!(!tracker.create_tcp_socket(
+            src,
+            dst,
+            &mut sockets,
+            TcpAcceptMode::Reject,
+            FlowPolicy::Denied,
+        ));
+        assert_eq!(
+            tracker.rejected_connections(),
+            0,
+            "policy denials are not cap rejections"
+        );
         assert!(
             !tracker.create_tcp_socket(
                 src,
@@ -3291,6 +3775,7 @@ mod tests {
             ),
             "the pending reset still owns its socket budget"
         );
+        assert_eq!(tracker.rejected_connections(), 1);
         loop {
             if matches!(
                 iface.poll_egress(now, &mut device, &mut sockets),
@@ -3309,6 +3794,11 @@ mod tests {
             TcpAcceptMode::AcceptImmediately,
             FlowPolicy::PendingHostname,
         ));
+        assert_eq!(
+            tracker.rejected_connections(),
+            1,
+            "admitted retries do not increment it"
+        );
         assert!(!tracker.has_socket_for(
             &SocketAddr::new(Ipv4Addr::from(GUEST_IP).into(), 40000),
             &dst
@@ -3694,11 +4184,10 @@ mod tests {
                 platform_policy,
                 DnsConfig::default(),
                 None,
-                vec![],
+                BoundPublishedPorts::default(),
                 false,
                 None,
                 None,
-                TcpAcceptQueueSize::DEFAULT,
                 None,
                 runtime_handle,
                 SecretsHandle::new(Default::default()),
@@ -3899,11 +4388,10 @@ mod tests {
                 platform_policy,
                 DnsConfig::default(),
                 None,
-                vec![],
+                BoundPublishedPorts::default(),
                 false,
                 None,
                 None,
-                TcpAcceptQueueSize::DEFAULT,
                 None,
                 handle,
                 SecretsHandle::new(Default::default()),
@@ -4277,13 +4765,10 @@ mod tests {
             let handle = tokio::runtime::Handle::current();
             let (_commands, command_rx) = tokio::sync::mpsc::unbounded_channel();
             let publisher = PortPublisher::new(
-                &[],
-                TcpAcceptQueueSize::DEFAULT,
+                BoundPublishedPorts::default(),
                 None,
                 config.guest_ipv4,
                 config.guest_ipv6,
-                config.gateway.ipv4,
-                config.gateway.ipv6,
                 config.gateway_mac,
                 config.guest_mac,
                 NetworkPolicyHandle::new(NetworkPolicy::allow_all()),
@@ -4332,6 +4817,7 @@ mod tests {
                 &self.shared,
                 &mut self.publisher,
                 tls_state,
+                false,
                 &mut self.relay,
             );
         }

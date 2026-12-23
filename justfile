@@ -242,6 +242,14 @@ build-msb mode="debug": build-agentd
 [linux]
 build mode="debug": (build-msb mode) _ensure-libkrunfw
 
+# Build everything: agentd, libkrunfw, and msb.
+[macos]
+build mode="debug": (build-msb mode) _ensure-libkrunfw
+
+# Build everything: agentd, libkrunfw, and msb.
+[windows]
+build mode="debug": (build-msb mode) _ensure-libkrunfw
+
 # Check the msb CLI, the SDK, and the engine library test targets compile for a Windows target. Requires: rustup and zig.
 [linux]
 check-windows-target: _check-windows-target-unix
@@ -254,18 +262,10 @@ check-windows-target: _check-windows-target-unix
 _check-windows-target-unix:
     ./scripts/check-windows-target.sh
 
-# Build everything: agentd, libkrunfw, and msb.
-[macos]
-build mode="debug": (build-msb mode) _ensure-libkrunfw
-
-# Build everything: agentd, libkrunfw, and msb.
-[windows]
-build mode="debug": (build-msb mode) _ensure-libkrunfw
-
 # Run snapshot/archive/group and checkpoint logic tests without starting VMs.
 test-snapshot:
     cargo test -p microsandbox --lib snapshot::
-    cargo test -p microsandbox --test snapshot_artifact
+    cargo test -p microsandbox --test unit snapshot_artifact::
     cargo test -p microsandbox-runtime --lib checkpoint::
     cargo test -p microsandbox-cli --lib commands::snapshot::tests
     {{ if os_family() == "windows" { "python" } else { "python3" } }} -m unittest discover -s scripts/smoke/cli -p test_snapshot_branch.py

@@ -277,10 +277,8 @@ async fn secret_denials_answer_only_when_an_http_response_is_safe() {
                             .value("real-secret")
                             .placeholder("$KEY")
                             .allow("github.com")
-                            // The secrets the rows below put in a body must refuse
-                            // there to prove when a denial is safe to answer.
-                            .substitute_in_body(true)
-                            .build(),
+                            .build()
+                            .unwrap(),
                     ],
                     ..Default::default()
                 };
@@ -415,7 +413,7 @@ async fn secret_denials_answer_only_when_an_http_response_is_safe() {
 async fn file_backed_secret_denial_names_the_unreadable_credential() {
     let check = async {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("token");
+        let path = dir.path().canonicalize().unwrap().join("token");
         let secrets = || {
             Arc::new(SecretsConfig {
                 violation_action: SecretViolationAction::Block,
@@ -426,7 +424,8 @@ async fn file_backed_secret_denial_names_the_unreadable_credential() {
                         .placeholder("$KEY")
                         .allow("api.example.com")
                         .require_tls_identity(false)
-                        .build(),
+                        .build()
+                        .expect("valid secret"),
                 ],
                 ..Default::default()
             })

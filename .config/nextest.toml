@@ -19,5 +19,5 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # output in the lane's log, so the KVM PASS is auditable against its observations and not just
 # its verdict.
 [[profile.default.overrides]]
-filter = 'binary(=guest_memory_overcommit)'
+filter = 'test(guest_memory_overcommit::)'
 success-output = "final"

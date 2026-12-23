@@ -55,14 +55,14 @@ fn rust_ssh_compat_export_stays_available() {
 
 #[test]
 fn rust_identity_and_generated_patch_surface_is_backend_neutral() {
-    use microsandbox::sandbox::{DestroyOptions, RestartOptions, SandboxHandle, SandboxId};
+    use microsandbox::sandbox::{DestroyOptions, RestartOptions, SandboxId, SandboxRecord};
 
     let _: Option<SandboxId> = None;
-    let _ = SandboxHandle::id;
-    let _ = SandboxHandle::connect_or_start;
-    let _ = SandboxHandle::wait_for_status;
-    let _ = SandboxHandle::restart;
-    let _ = SandboxHandle::destroy;
+    let _ = SandboxRecord::id;
+    let _ = SandboxRecord::connect_or_start;
+    let _ = SandboxRecord::wait_for_status;
+    let _ = SandboxRecord::restart;
+    let _ = SandboxRecord::destroy;
     let _ = (RestartOptions::default(), DestroyOptions::default());
     let _ = microsandbox::SandboxConfigPatch::new().spec(
         microsandbox::SandboxSpecPatch::new()
@@ -70,9 +70,52 @@ fn rust_identity_and_generated_patch_surface_is_backend_neutral() {
     );
 }
 
+#[test]
+fn rust_service_surface_stays_available() {
+    use microsandbox::{
+        ChangeState, MicrosandboxError, Operation, Service, ServiceBuilder, ServiceError,
+        ServiceListBuilder, ServiceOps, ServicePage, ServiceTarget, ServiceUpdate,
+    };
+
+    let _ = Service::get;
+    let _ = Service::list;
+    let _ = Service::refresh;
+    let _ = Service::remove;
+    let _: ServiceBuilder = Service::builder("shop").target("web-1", 8080);
+    let _ = Service::enable;
+    let _ = Service::disable;
+    let _ = ServiceUpdate::default().target("web-1", 8080);
+    let _ = ServiceListBuilder::default()
+        .sandbox("web-1")
+        .cursor("c2hvcA")
+        .limit(20);
+    let _: Option<(ServicePage, ServiceTarget, &dyn ServiceOps)> = None;
+    let _ = [
+        Operation::ServiceCreate,
+        Operation::ServiceGet,
+        Operation::ServiceList,
+        Operation::ServiceUpdate,
+        Operation::ServiceEnable,
+        Operation::ServiceDisable,
+        Operation::ServiceRemove,
+    ];
+
+    let error = MicrosandboxError::Service {
+        slug: "shop".into(),
+        error: ServiceError::OutcomeUnknown,
+    };
+    assert_eq!(error.changed(), ChangeState::Unknown);
+    let reason = ServiceError::Other {
+        code: "new_service_refusal".into(),
+        status: 409,
+        message: "change refused".into(),
+    };
+    assert_eq!(reason.changed(), ChangeState::Unchanged);
+}
+
 #[allow(dead_code)]
 async fn rust_sandbox_fs_handle_api_stays_available(
-    fs: &microsandbox::sandbox::SandboxFsOps<'_>,
+    fs: &microsandbox::sandbox::SandboxFsOps,
     entry: microsandbox::sandbox::FsEntry,
     metadata: microsandbox::sandbox::FsMetadata,
 ) -> microsandbox::MicrosandboxResult<()> {
@@ -82,21 +125,21 @@ async fn rust_sandbox_fs_handle_api_stays_available(
     let file = fs.open_file("/tmp/file", FsOpenOptions::default()).await?;
     let dir = fs.open_dir("/tmp").await?;
 
-    let _ = fs.read_handle(file, 0, None).await?;
-    let mut read_stream = fs.read_handle_stream(file, 0, Some(1)).await?;
+    let _ = fs.read_handle(&file, 0, None).await?;
+    let mut read_stream = fs.read_handle_stream(&file, 0, Some(1)).await?;
     let _ = read_stream.recv().await?;
 
-    fs.write_handle(file, 0, b"hello").await?;
-    let write_stream = fs.write_handle_stream(file, 0, None).await?;
+    fs.write_handle(&file, 0, b"hello").await?;
+    let write_stream = fs.write_handle_stream(&file, 0, None).await?;
     write_stream.close().await?;
 
-    let _ = fs.read_dir_handle(dir, None).await?;
-    let _ = fs.read_dir(dir, None).await?;
+    let _ = fs.read_dir_handle(&dir, None).await?;
+    let _ = fs.read_dir(&dir, None).await?;
 
-    let _ = fs.stat_handle(file).await?;
-    let _ = fs.fstat(file).await?;
-    fs.set_stat_handle(file, FsSetAttrs::default()).await?;
-    fs.fset_stat(file, FsSetAttrs::default()).await?;
+    let _ = fs.stat_handle(&file).await?;
+    let _ = fs.fstat(&file).await?;
+    fs.set_stat_handle(&file, FsSetAttrs::default()).await?;
+    fs.fset_stat(&file, FsSetAttrs::default()).await?;
 
     let _ = fs.real_path(".").await?;
     fs.remove_empty_dir("/tmp/empty").await?;
@@ -107,100 +150,6 @@ async fn rust_sandbox_fs_handle_api_stays_available(
     let _ = (metadata.uid, metadata.gid, metadata.accessed);
 
     Ok(())
-}
-
-/// Tripwire for the attach stdin-filter surface. The `impl` below is the exact
-/// shape the downstream consumer uses, so this fails to compile if the
-/// re-export, the trait signature, or the opaque future bound drifts.
-#[test]
-fn rust_attach_stdin_filter_surface_stays_available() {
-    use std::future::Future;
-    use std::pin::Pin;
-
-    struct Upper;
-
-    impl microsandbox::sandbox::StdinFilter for Upper {
-        fn filter<'a>(
-            &'a mut self,
-            data: &'a [u8],
-        ) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send + 'a>> {
-            let out = data.to_ascii_uppercase();
-            Box::pin(async move { out })
-        }
-    }
-
-    // The trait only needs `Send`; the boxed future must be `Send` too, but
-    // the filter itself need not be `Sync`. `Cell<u8>` is `Send` but not
-    // `Sync`, so this stops compiling if a `Sync` bound is added to the trait
-    // or to `stdin_filter`.
-    struct NotSyncFilter(std::cell::Cell<u8>);
-
-    impl microsandbox::sandbox::StdinFilter for NotSyncFilter {
-        fn filter<'a>(
-            &'a mut self,
-            data: &'a [u8],
-        ) -> Pin<Box<dyn Future<Output = Vec<u8>> + Send + 'a>> {
-            self.0.set(self.0.get().wrapping_add(1));
-            let out = data.to_ascii_uppercase();
-            Box::pin(async move { out })
-        }
-    }
-
-    fn assert_send<T: Send>(_: &T) {}
-
-    let options = microsandbox::sandbox::AttachOptionsBuilder::default()
-        .stdin_filter(Upper)
-        .build()
-        .expect("attach options");
-    assert_send(&options);
-
-    // A non-`Sync`, `Send` filter is accepted by the builder and the trait.
-    let _non_sync_options = microsandbox::sandbox::AttachOptionsBuilder::default()
-        .stdin_filter(NotSyncFilter(std::cell::Cell::new(0)))
-        .build()
-        .expect("a Send but non-Sync filter must be accepted");
-
-    let builder = microsandbox::sandbox::AttachOptionsBuilder::default().stdin_filter(Upper);
-    let _: microsandbox::sandbox::AttachOptionsBuilder = builder.arg("-l");
-}
-
-/// A filter that awaits inside its returned future, as the downstream
-/// consumer's does (it may push a file into the guest before letting a key
-/// through).
-#[allow(dead_code)]
-struct AwaitingFilter;
-
-impl microsandbox::sandbox::StdinFilter for AwaitingFilter {
-    fn filter<'a>(
-        &'a mut self,
-        data: &'a [u8],
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send + 'a>> {
-        Box::pin(async move {
-            tokio::task::yield_now().await;
-            data.to_vec()
-        })
-    }
-}
-
-/// Compile-only: the exact attach call shape the downstream consumer uses, a
-/// filter moved into the `FnOnce` `attach_with` closure beside `.args()` and
-/// `.cwd()`. Never run. Fails to build if `attach_with` stops accepting an
-/// `FnOnce`, if `stdin_filter` stops taking the filter by value, or if an
-/// awaiting filter future cannot hold its borrow across an await.
-#[allow(dead_code)]
-async fn consumer_attach_shape(
-    sandbox: microsandbox::sandbox::Sandbox,
-    filter: Option<AwaitingFilter>,
-) {
-    let _ = sandbox
-        .attach_with("bash", |a| {
-            let a = a.args(vec!["-c".to_string()]).cwd("/".to_string());
-            match filter {
-                Some(f) => a.stdin_filter(f),
-                None => a,
-            }
-        })
-        .await;
 }
 
 #[test]
@@ -243,7 +192,7 @@ fn boot_error_reason_is_preserved_in_every_backend_build() {
 #[cfg(feature = "cloud")]
 fn rust_modify_surface_is_available_on_cloud_builds() {
     let _ = microsandbox::Sandbox::modify;
-    let _ = microsandbox::sandbox::SandboxHandle::modify;
+    let _ = microsandbox::sandbox::SandboxRecord::modify;
     let _ = microsandbox::SandboxModificationBuilder::dry_run;
     let _ = microsandbox::SandboxModificationBuilder::apply;
     let _: Option<microsandbox::SandboxModificationPlan> = None;
@@ -254,4 +203,52 @@ fn rust_modify_surface_is_available_on_cloud_builds() {
         not_confirmed.to_string(),
         "the change did not complete as asked: the running sandbox does not hold the secret"
     );
+}
+
+#[test]
+#[cfg(any(feature = "local", feature = "cloud"))]
+fn provider_binding_lifecycle_surface_stays_available() {
+    use microsandbox::sandbox::{
+        DEFAULT_RESIZE_READ_TIMEOUT, ResizeOperation, SandboxModificationBuilder,
+        SandboxModificationResult, SandboxRecord,
+    };
+    use microsandbox::{Checkpoint, Sandbox, Snapshot};
+
+    // Native SDKs use this same API in both lean provider builds. A workspace
+    // build can unify `local` into a remote crate and hide missing exports.
+    let _: Option<(ResizeOperation, SandboxModificationResult)> = None;
+    assert!(!DEFAULT_RESIZE_READ_TIMEOUT.is_zero());
+    let _ = SandboxModificationBuilder::apply_with_resize_tracking;
+    let _ = Sandbox::resize_status;
+    let _ = Sandbox::resize_operations;
+    let _ = Sandbox::wait_for_resize_operations;
+    let _ = Sandbox::wait_until_resized;
+    let _ = Sandbox::wait_until_resized_with_timeout;
+    let _ = SandboxRecord::resize_status;
+    let _ = SandboxRecord::resize_operations;
+    let _ = SandboxRecord::wait_for_resize_operations;
+    let _ = SandboxRecord::check_resize_operations_with_budget;
+    let _ = SandboxRecord::wait_until_resized;
+    let _ = SandboxRecord::wait_until_resized_with_timeout;
+    let _ = Checkpoint::spawn_sandbox_with_progress;
+    let _ = Snapshot::spawn_sandbox_with_progress;
+}
+
+#[test]
+#[cfg(feature = "local")]
+fn registry_and_image_metadata_keep_released_struct_literals() {
+    let _ = microsandbox::config::RegistryOptions {
+        auth: None,
+        insecure: false,
+        ca_certs: Vec::new(),
+        ca_cert_files: Vec::new(),
+    };
+    let _ = microsandbox_image::CachedImageMetadata {
+        manifest_digest: String::new(),
+        config_digest: String::new(),
+        raw_manifest_json: String::new(),
+        raw_config_json: String::new(),
+        config: microsandbox_image::ImageConfig::default(),
+        layers: Vec::new(),
+    };
 }

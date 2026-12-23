@@ -89,6 +89,10 @@ pub enum AgentClientError {
     #[error("agent correlation id range exhausted")]
     IdRangeExhausted,
 
+    /// A subscription requested a correlation ID that is already routed.
+    #[error("agent correlation id {0} is already in use")]
+    SubscriptionIdOccupied(u32),
+
     /// The operation is not implemented yet.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),

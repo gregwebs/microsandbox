@@ -85,20 +85,20 @@ partial forward. The hook runs on the host, outside the sandbox's CPU and memory
 timeout is the only bound on it; a slow or hung hook costs one host-side task per in-flight
 request, not per guest resource.
 
-**Stdin may contain pipelined trailing bytes.** On a passthrough or modified-passthrough verdict,
-the entire accumulated buffer — not just the matched request — forwards to upstream. If a guest
-pipelines a second request into the same TLS record as the first (request head + body immediately
-followed by another request line), those trailing bytes ride upstream unpoliced along with the
-approved request, and state then latches to `Disabled` for the rest of the connection. The hook
-receives this same buffer on stdin, so it is the hook's responsibility to detect and reject
-pipelined trailing content if that matters for your policy — this is a facet of the
-single-request-per-connection design described below, not a bug that will be fixed underneath you.
+**Each policed connection forwards one framed request.** Bytes after that request's head and body
+— including a pipelined second request — are not forwarded upstream and are not passed to the
+hook. The interceptor holds them and drops them when the connection closes, and forwards the
+approved request with `Connection: close`. The hook's stdin contains only the first request's
+buffered bytes. To issue another request, open a new connection; this is the
+single-request-per-connection design described below.
 
 ## Fail-closed behavior
 
 | Guest input on a policed host | Result |
 |---|---|
 | Unparseable / non-HTTP request line | `400`, connection closes |
+| Bare CR or bare LF in a policed HTTP request head | `400`, connection closes |
+| Malformed framing, or malformed chunk-size, extension, or trailer lines | Refused; `400` before the head is forwarded, otherwise the connection closes |
 | Method or path matches no rule (including absolute-form targets) | `403`, connection closes |
 | Request head arrives split across TLS records | Held and reassembled — never forwarded early |
 | Matched request exceeds `max_request_bytes` (non-streaming rule) | `413`, connection closes |
@@ -110,10 +110,10 @@ as if unpoliced — because by the time interception sees the bytes, [Secrets](/
 substitution has already run.
 
 Interception is per-connection state: a bypassed, refused, or hook-approved request never affects
-a different connection. HTTP/1.1 keep-alive connections are effectively single-request on a
-policed host once a rule has dispatched — the next request on the same TCP connection is not
-re-inspected — so if your workload needs several intercepted requests back-to-back, expect one
-connection per request rather than reusing keep-alive.
+a different connection. On a policed host, interception is single-request per connection: after
+the first request is approved, the forward is closed, and later bytes on that connection are
+dropped rather than inspected or forwarded. If your workload needs several intercepted requests
+back-to-back, use one connection per request rather than reusing HTTP/1.1 keep-alive.
 
 ## HTTP/2
 

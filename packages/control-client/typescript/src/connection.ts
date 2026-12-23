@@ -8,8 +8,9 @@ import type { ControlMode, JsonReply } from "./json-reply.js";
 import { nativeJsonRequest, requestMinGeneration, type AnyControlRequest } from "./legacy-request.js";
 import {
   DEFAULT_REQUEST_TIMEOUT_MS, DEFAULT_SETUP_TIMEOUT_MS,
-  type Capabilities, type RuntimeCapabilities,
+  type Capabilities, type RuntimeCapabilities, type RuntimeCapabilitiesGenerationThree,
 } from "./records.js";
+import { GetRuntimeCapabilities } from "./request.js";
 import { ControlProtocol } from "./protocol.js";
 
 export type ControlReply = { kind: "cbor"; frame: InboundFrame } | { kind: "json"; reply: JsonReply };
@@ -17,6 +18,7 @@ type Session = {
   dialer: ControlDialer; options: ConnectOptions; json: JsonSession; framed?: ControlClient;
   closed: AbortController; capabilities: Readonly<Capabilities>;
   runtimeCapabilities: Readonly<RuntimeCapabilities>;
+  runtimeCapabilitiesGenerationThree: Readonly<RuntimeCapabilitiesGenerationThree>;
 };
 
 /** Shared automatic discovery; JSON and CBOR keep their actual reply formats. */
@@ -51,9 +53,12 @@ export class ControlConnection {
         root_disk_grow: capabilities.root_disk_grow, cpu_resize: capabilities.cpu_resize,
         memory_resize: capabilities.memory_resize, secrets_update: capabilities.secrets_update,
       };
+      const { network_policy_update: _, placeholder_passthrough_update: __, ...generationTwo } = capabilities;
       return new ControlConnection({
         dialer, options: json.options, json, framed, closed: new AbortController(),
-        capabilities: Object.freeze(generationOne), runtimeCapabilities: Object.freeze(capabilities),
+        capabilities: Object.freeze(generationOne),
+        runtimeCapabilities: Object.freeze(generationTwo),
+        runtimeCapabilitiesGenerationThree: Object.freeze(capabilities),
       });
     } catch (error) {
       if (transport) await closeTransport(transport);
@@ -68,6 +73,10 @@ export class ControlConnection {
   get capabilities(): Readonly<Capabilities> { return this.session.capabilities; }
   /** Complete generation-two capability inventory obtained during discovery. */
   get runtimeCapabilities(): Readonly<RuntimeCapabilities> { return this.session.runtimeCapabilities; }
+  /** Generation-three capability inventory obtained during discovery. */
+  get runtimeCapabilitiesGenerationThree(): Readonly<RuntimeCapabilitiesGenerationThree> {
+    return this.session.runtimeCapabilitiesGenerationThree;
+  }
   isClosed(): boolean { return this.session.json.isClosed() || (this.session.framed?.isClosed() ?? false); }
   framed(): ControlClient {
     if (!this.session.framed) throw new ControlClientError("unsupported_mode");
@@ -87,7 +96,32 @@ export class ControlConnection {
       const json = new JsonSession(this.session.dialer, this.session.options, "cbor");
       return request.decodeJson(await json.operation(request.jsonRequest(), options));
     }
-    return this.framedOperation(options, remaining => this.session.framed!.requestTyped(request, remaining));
+    const configurationBlockCapacity = "requiresConfigurationBlockCapacity" in request && request.requiresConfigurationBlockCapacity === true;
+    const configurationExecLimits = "requiresConfigurationExecLimits" in request && request.requiresConfigurationExecLimits === true;
+    const configurationFreezeResources = "requiresConfigurationFreezeResources" in request && request.requiresConfigurationFreezeResources === true;
+    const configurationStorage = "requiresConfigurationStorage" in request && request.requiresConfigurationStorage === true;
+    const configurationCapture = configurationBlockCapacity || configurationExecLimits || configurationFreezeResources || configurationStorage || "requiresConfigurationCapture" in request && request.requiresConfigurationCapture === true;
+    return this.framedOperation(options, async remaining => {
+      if (!configurationCapture) return this.session.framed!.requestTyped(request, remaining);
+      // Use the actual framed connection, not discovery from a potentially replaced socket.
+      // Both the read-only probe and the one mutation share the original operation deadline.
+      const attempt = new ControlAttempt(remaining.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, [remaining.signal]);
+      try {
+        let capabilities: RuntimeCapabilities;
+        try {
+          capabilities = await this.session.framed!.requestTyped(new GetRuntimeCapabilities(), { ...remaining, signal: attempt.signal, requestTimeoutMs: attempt.remaining() });
+          attempt.check();
+        } catch (error) {
+          // The generic client may label an aborted deadline signal as cancellation.
+          // Preserve this operation's timeout/cancellation cause before classifying delivery.
+          attempt.check();
+          const failure = controlError(error);
+          throw failure instanceof ClientError ? failure.withDelivery("not_sent") : new ClientError("invalid_data");
+        }
+        if (!capabilities.configuration_capture || (configurationStorage && !capabilities.configuration_storage) || (configurationBlockCapacity && !capabilities.configuration_block_capacity) || (configurationExecLimits && !capabilities.configuration_exec_limits) || (configurationFreezeResources && !capabilities.configuration_freeze_resources)) throw new ClientError("unsupported_operation");
+        return await this.session.framed!.requestTyped(request, { ...remaining, signal: attempt.signal, requestTimeoutMs: attempt.remaining() });
+      } finally { attempt.dispose(); }
+    });
   }
   private async framedOperation<T>(options: RequestOptions, operation: (options: RequestOptions) => Promise<T>): Promise<T> {
     if (this.isClosed()) throw new ClientError("closed");

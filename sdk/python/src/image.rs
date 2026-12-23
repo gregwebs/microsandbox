@@ -1,14 +1,16 @@
-use std::io::Write;
 use std::path::PathBuf;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyModule};
+use tokio::io::AsyncWriteExt;
 
+#[cfg(feature = "local")]
 use microsandbox::ImageArchiveFormat;
+#[cfg(feature = "local")]
 use microsandbox::image::{
     Image as RustImage, ImageConfigDetail as RustImageConfigDetail, ImageDetail as RustImageDetail,
     ImageHandle as RustImageHandle, ImageLayerDetail as RustImageLayerDetail,
-    ImagePruneReport as RustImagePruneReport,
+    ImagePruneOptions as RustImagePruneOptions, ImagePruneReport as RustImagePruneReport,
 };
 
 use crate::error::to_py_err;
@@ -92,6 +94,8 @@ pub struct PyImagePruneReport {
     layers_removed: u32,
     fsmeta_removed: u32,
     vmdk_removed: u32,
+    flat_refs_removed: u32,
+    flat_blobs_removed: u32,
     bytes_reclaimed: Option<u64>,
     skipped_in_use: u32,
 }
@@ -171,66 +175,147 @@ impl PyImage {
     /// Get a cached image by reference.
     #[staticmethod]
     fn get<'py>(py: Python<'py>, reference: String) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let backend = resolve_local(microsandbox::Operation::ImageGet).map_err(to_py_err)?;
-            let local = backend.as_local().expect("checked above");
-            let handle = RustImage::get_local(local, &reference)
-                .await
-                .map_err(to_py_err)?;
-            Ok(PyImageHandle::from_rust(handle))
-        })
+        #[cfg(not(feature = "local"))]
+        {
+            Err(to_py_err(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageGet,
+            )))
+        }
+        #[cfg(feature = "local")]
+        {
+            crate::runtime::future_into_py(py, async move {
+                let backend =
+                    resolve_local(microsandbox::Operation::ImageGet).map_err(to_py_err)?;
+                let local = backend.as_local().expect("checked above");
+                let handle = RustImage::get_local(local, &reference)
+                    .await
+                    .map_err(to_py_err)?;
+                Ok(PyImageHandle::from_rust(handle))
+            })
+        }
     }
 
     /// List all cached images.
     #[staticmethod]
     fn list<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let backend = resolve_local(microsandbox::Operation::ImageList).map_err(to_py_err)?;
-            let local = backend.as_local().expect("checked above");
-            let handles = RustImage::list_local(local).await.map_err(to_py_err)?;
-            let py_handles: Vec<PyImageHandle> =
-                handles.into_iter().map(PyImageHandle::from_rust).collect();
-            Ok(py_handles)
-        })
+        #[cfg(not(feature = "local"))]
+        {
+            Err(to_py_err(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageList,
+            )))
+        }
+        #[cfg(feature = "local")]
+        {
+            crate::runtime::future_into_py(py, async move {
+                let backend =
+                    resolve_local(microsandbox::Operation::ImageList).map_err(to_py_err)?;
+                let local = backend.as_local().expect("checked above");
+                let handles = RustImage::list_local(local).await.map_err(to_py_err)?;
+                let py_handles: Vec<PyImageHandle> =
+                    handles.into_iter().map(PyImageHandle::from_rust).collect();
+                Ok(py_handles)
+            })
+        }
     }
 
     /// Get full image detail, including OCI config and layer metadata.
     #[staticmethod]
     fn inspect<'py>(py: Python<'py>, reference: String) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let backend =
-                resolve_local(microsandbox::Operation::ImageInspect).map_err(to_py_err)?;
-            let local = backend.as_local().expect("checked above");
-            let detail = RustImage::inspect_local(local, &reference)
-                .await
-                .map_err(to_py_err)?;
-            Ok(PyImageDetail::from_rust(detail))
-        })
+        #[cfg(not(feature = "local"))]
+        {
+            Err(to_py_err(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageInspect,
+            )))
+        }
+        #[cfg(feature = "local")]
+        {
+            crate::runtime::future_into_py(py, async move {
+                let backend =
+                    resolve_local(microsandbox::Operation::ImageInspect).map_err(to_py_err)?;
+                let local = backend.as_local().expect("checked above");
+                let detail = RustImage::inspect_local(local, &reference)
+                    .await
+                    .map_err(to_py_err)?;
+                Ok(PyImageDetail::from_rust(detail))
+            })
+        }
     }
 
     /// Remove a cached image.
     #[staticmethod]
     #[pyo3(signature = (reference, *, force = false))]
     fn remove<'py>(py: Python<'py>, reference: String, force: bool) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let backend = resolve_local(microsandbox::Operation::ImageRemove).map_err(to_py_err)?;
-            let local = backend.as_local().expect("checked above");
-            RustImage::remove_local(local, &reference, force)
-                .await
-                .map_err(to_py_err)?;
-            Ok(())
-        })
+        #[cfg(not(feature = "local"))]
+        {
+            Err(to_py_err(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageRemove,
+            )))
+        }
+        #[cfg(feature = "local")]
+        {
+            crate::runtime::future_into_py(py, async move {
+                let backend =
+                    resolve_local(microsandbox::Operation::ImageRemove).map_err(to_py_err)?;
+                let local = backend.as_local().expect("checked above");
+                RustImage::remove_local(local, &reference, force)
+                    .await
+                    .map_err(to_py_err)?;
+                Ok(())
+            })
+        }
     }
 
     /// Remove cached image data that is not used by any sandbox or indexed snapshot.
+    ///
+    /// With `dangling_only`, only manifests that no image reference points to and
+    /// that are not used by any sandbox or indexed snapshot are removed; every
+    /// referenced image is preserved. With `cache_dir`, prunes that isolated OCI
+    /// image cache directory instead of the default global cache.
     #[staticmethod]
-    fn prune<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let backend = resolve_local(microsandbox::Operation::ImagePrune).map_err(to_py_err)?;
-            let local = backend.as_local().expect("checked above");
-            let report = RustImage::prune_local(local).await.map_err(to_py_err)?;
-            Ok(PyImagePruneReport::from_rust(report))
-        })
+    #[pyo3(signature = (*, dangling_only = false, cache_dir = None))]
+    fn prune<'py>(
+        py: Python<'py>,
+        dangling_only: bool,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        #[cfg(not(feature = "local"))]
+        {
+            let _ = (dangling_only, cache_dir);
+            Err(to_py_err(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImagePrune,
+            )))
+        }
+        #[cfg(feature = "local")]
+        {
+            // Validate and anchor cache_dir synchronously on the calling thread while preserving
+            // symlink components so a concurrent chdir during async prune cannot switch caches.
+            let cache_dir = match cache_dir {
+                Some(path) if path.as_os_str().is_empty() => {
+                    return Err(to_py_err(microsandbox::MicrosandboxError::InvalidConfig(
+                        "image cache directory must not be empty".into(),
+                    )));
+                }
+                Some(path) => Some(
+                    std::path::absolute(&path)
+                        .map_err(|e| to_py_err(microsandbox::MicrosandboxError::Io(e)))?,
+                ),
+                None => None,
+            };
+            crate::runtime::future_into_py(py, async move {
+                let backend =
+                    resolve_local(microsandbox::Operation::ImagePrune).map_err(to_py_err)?;
+                let local = backend.as_local().expect("checked above");
+                let options = RustImagePruneOptions {
+                    dangling_only,
+                    cache_dir,
+                    ..Default::default()
+                };
+                let report = RustImage::prune_local_with_options(local, &options)
+                    .await
+                    .map_err(to_py_err)?;
+                Ok(PyImagePruneReport::from_rust(report))
+            })
+        }
     }
 
     /// Load images from a local archive into the image cache.
@@ -245,26 +330,36 @@ impl PyImage {
         input_path: String,
         tag: Option<String>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let backend = resolve_local(microsandbox::Operation::ImageLoad).map_err(to_py_err)?;
-            let local = backend.as_local().expect("checked above");
-            let tags: Vec<String> = tag.into_iter().collect();
+        #[cfg(not(feature = "local"))]
+        {
+            Err(to_py_err(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageLoad,
+            )))
+        }
+        #[cfg(feature = "local")]
+        {
+            crate::runtime::future_into_py(py, async move {
+                let backend =
+                    resolve_local(microsandbox::Operation::ImageLoad).map_err(to_py_err)?;
+                let local = backend.as_local().expect("checked above");
+                let tags: Vec<String> = tag.into_iter().collect();
 
-            let stdin_temp;
-            let input = if input_path == "-" {
-                stdin_temp = read_stdin_to_temp_file().await.map_err(to_py_err)?;
-                stdin_temp.path().to_path_buf()
-            } else {
-                PathBuf::from(input_path)
-            };
+                let stdin_temp;
+                let input = if input_path == "-" {
+                    stdin_temp = read_stdin_to_temp_file().await.map_err(to_py_err)?;
+                    stdin_temp.path().to_path_buf()
+                } else {
+                    PathBuf::from(input_path)
+                };
 
-            let handles = RustImage::load_local(local, &input, tags)
-                .await
-                .map_err(to_py_err)?;
-            let py_handles: Vec<PyImageHandle> =
-                handles.into_iter().map(PyImageHandle::from_rust).collect();
-            Ok(py_handles)
-        })
+                let handles = RustImage::load_local(local, &input, tags)
+                    .await
+                    .map_err(to_py_err)?;
+                let py_handles: Vec<PyImageHandle> =
+                    handles.into_iter().map(PyImageHandle::from_rust).collect();
+                Ok(py_handles)
+            })
+        }
     }
 
     /// Save one or more cached images to an archive file.
@@ -280,43 +375,53 @@ impl PyImage {
         output_path: String,
         format: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let format = format
-            .as_ref()
-            .map(|value| extract_str_enum(value.bind(py), "ImageArchiveFormat"))
-            .transpose()?
-            .unwrap_or_else(|| "docker".to_string());
-        let format = match format.as_str() {
-            "docker" => ImageArchiveFormat::Docker,
-            "oci" => ImageArchiveFormat::Oci,
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "invalid archive format '{other}': expected 'docker' or 'oci'"
-                )));
-            }
-        };
-        let references = match reference {
-            ReferenceArg::One(reference) => vec![reference],
-            ReferenceArg::Many(references) => references,
-        };
-        if references.is_empty() {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "at least one image reference is required",
-            ));
+        #[cfg(not(feature = "local"))]
+        {
+            Err(to_py_err(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageSave,
+            )))
         }
+        #[cfg(feature = "local")]
+        {
+            let format = format
+                .as_ref()
+                .map(|value| extract_str_enum(value.bind(py), "ImageArchiveFormat"))
+                .transpose()?
+                .unwrap_or_else(|| "docker".to_string());
+            let format = match format.as_str() {
+                "docker" => ImageArchiveFormat::Docker,
+                "oci" => ImageArchiveFormat::Oci,
+                other => {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "invalid archive format '{other}': expected 'docker' or 'oci'"
+                    )));
+                }
+            };
+            let references = match reference {
+                ReferenceArg::One(reference) => vec![reference],
+                ReferenceArg::Many(references) => references,
+            };
+            if references.is_empty() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "at least one image reference is required",
+                ));
+            }
 
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let backend = resolve_local(microsandbox::Operation::ImageSave).map_err(to_py_err)?;
-            let local = backend.as_local().expect("checked above");
-            RustImage::save_local(
-                local,
-                &references,
-                PathBuf::from(output_path).as_path(),
-                format,
-            )
-            .await
-            .map_err(to_py_err)?;
-            Ok(())
-        })
+            crate::runtime::future_into_py(py, async move {
+                let backend =
+                    resolve_local(microsandbox::Operation::ImageSave).map_err(to_py_err)?;
+                let local = backend.as_local().expect("checked above");
+                RustImage::save_local(
+                    local,
+                    &references,
+                    PathBuf::from(output_path).as_path(),
+                    format,
+                )
+                .await
+                .map_err(to_py_err)?;
+                Ok(())
+            })
+        }
     }
 }
 
@@ -325,6 +430,7 @@ impl PyImage {
 //--------------------------------------------------------------------------------------------------
 
 impl PyImageHandle {
+    #[cfg(feature = "local")]
     pub fn from_rust(inner: RustImageHandle) -> Self {
         Self {
             reference: inner.reference().to_string(),
@@ -383,30 +489,49 @@ impl PyImageHandle {
 
     /// Inspect this cached image.
     fn inspect<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        let reference = self.reference.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let backend =
-                resolve_local(microsandbox::Operation::ImageInspect).map_err(to_py_err)?;
-            let local = backend.as_local().expect("checked above");
-            let detail = RustImage::inspect_local(local, &reference)
-                .await
-                .map_err(to_py_err)?;
-            Ok(PyImageDetail::from_rust(detail))
-        })
+        #[cfg(not(feature = "local"))]
+        {
+            Err(to_py_err(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageInspect,
+            )))
+        }
+        #[cfg(feature = "local")]
+        {
+            let reference = self.reference.clone();
+            crate::runtime::future_into_py(py, async move {
+                let backend =
+                    resolve_local(microsandbox::Operation::ImageInspect).map_err(to_py_err)?;
+                let local = backend.as_local().expect("checked above");
+                let detail = RustImage::inspect_local(local, &reference)
+                    .await
+                    .map_err(to_py_err)?;
+                Ok(PyImageDetail::from_rust(detail))
+            })
+        }
     }
 
     /// Remove this cached image.
     #[pyo3(signature = (*, force = false))]
     fn remove<'py>(&self, py: Python<'py>, force: bool) -> PyResult<Bound<'py, PyAny>> {
-        let reference = self.reference.clone();
-        pyo3_async_runtimes::tokio::future_into_py(py, async move {
-            let backend = resolve_local(microsandbox::Operation::ImageRemove).map_err(to_py_err)?;
-            let local = backend.as_local().expect("checked above");
-            RustImage::remove_local(local, &reference, force)
-                .await
-                .map_err(to_py_err)?;
-            Ok(())
-        })
+        #[cfg(not(feature = "local"))]
+        {
+            Err(to_py_err(microsandbox::MicrosandboxError::local_only(
+                microsandbox::Operation::ImageInspect,
+            )))
+        }
+        #[cfg(feature = "local")]
+        {
+            let reference = self.reference.clone();
+            crate::runtime::future_into_py(py, async move {
+                let backend =
+                    resolve_local(microsandbox::Operation::ImageRemove).map_err(to_py_err)?;
+                let local = backend.as_local().expect("checked above");
+                RustImage::remove_local(local, &reference, force)
+                    .await
+                    .map_err(to_py_err)?;
+                Ok(())
+            })
+        }
     }
 }
 
@@ -415,6 +540,7 @@ impl PyImageHandle {
 //--------------------------------------------------------------------------------------------------
 
 impl PyImageDetail {
+    #[cfg(feature = "local")]
     fn from_rust(inner: RustImageDetail) -> Self {
         Self {
             handle: PyImageHandle::from_rust(inner.handle),
@@ -451,6 +577,7 @@ impl PyImageDetail {
 //--------------------------------------------------------------------------------------------------
 
 impl PyImageConfigDetail {
+    #[cfg(feature = "local")]
     fn from_rust(inner: RustImageConfigDetail) -> Self {
         Self {
             digest: inner.digest,
@@ -516,6 +643,7 @@ impl PyImageConfigDetail {
 //--------------------------------------------------------------------------------------------------
 
 impl PyImageLayerDetail {
+    #[cfg(feature = "local")]
     fn from_rust(inner: RustImageLayerDetail) -> Self {
         Self {
             diff_id: inner.diff_id,
@@ -566,6 +694,7 @@ impl PyImageLayerDetail {
 //--------------------------------------------------------------------------------------------------
 
 impl PyImagePruneReport {
+    #[cfg(feature = "local")]
     fn from_rust(inner: RustImagePruneReport) -> Self {
         Self {
             image_refs_removed: inner.image_refs_removed,
@@ -573,6 +702,8 @@ impl PyImagePruneReport {
             layers_removed: inner.layers_removed,
             fsmeta_removed: inner.fsmeta_removed,
             vmdk_removed: inner.vmdk_removed,
+            flat_refs_removed: inner.flat_refs_removed,
+            flat_blobs_removed: inner.flat_blobs_removed,
             bytes_reclaimed: inner.bytes_reclaimed,
             skipped_in_use: inner.skipped_in_use,
         }
@@ -613,6 +744,16 @@ impl PyImagePruneReport {
     }
 
     #[getter]
+    fn flat_refs_removed(&self) -> u32 {
+        self.flat_refs_removed
+    }
+
+    #[getter]
+    fn flat_blobs_removed(&self) -> u32 {
+        self.flat_blobs_removed
+    }
+
+    #[getter]
     fn bytes_reclaimed(&self) -> Option<u64> {
         self.bytes_reclaimed
     }
@@ -623,19 +764,20 @@ impl PyImagePruneReport {
 //--------------------------------------------------------------------------------------------------
 
 fn image_source_class<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    let types = PyModule::import(py, "microsandbox.types")?;
+    let types = PyModule::import(py, crate::provider::public_module("types").as_str())?;
     types.getattr("ImageSource")
 }
 
 fn root_disk_config_class<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-    let types = PyModule::import(py, "microsandbox.types")?;
+    let types = PyModule::import(py, crate::provider::public_module("types").as_str())?;
     types.getattr("RootDiskConfig")
 }
 
+#[cfg(feature = "local")]
 fn resolve_local(
     op: microsandbox::Operation,
-) -> microsandbox::MicrosandboxResult<std::sync::Arc<dyn microsandbox::Backend>> {
-    let backend = microsandbox::backend::default_backend();
+) -> microsandbox::MicrosandboxResult<std::sync::Arc<dyn microsandbox::Context>> {
+    let backend = microsandbox::context::configured_context();
     if backend.as_local().is_none() {
         return Err(microsandbox::MicrosandboxError::local_only(op));
     }
@@ -643,18 +785,14 @@ fn resolve_local(
 }
 
 async fn read_stdin_to_temp_file() -> microsandbox::MicrosandboxResult<tempfile::NamedTempFile> {
-    tokio::task::spawn_blocking(
-        || -> microsandbox::MicrosandboxResult<tempfile::NamedTempFile> {
-            let mut temp = tempfile::NamedTempFile::new()?;
-            std::io::copy(&mut std::io::stdin().lock(), temp.as_file_mut())?;
-            temp.as_file_mut().flush()?;
-            Ok(temp)
-        },
-    )
-    .await
-    .map_err(|e| {
-        microsandbox::MicrosandboxError::Custom(format!("stdin read task panicked: {e}"))
-    })?
+    let mut input = crate::stdio::stdin()?;
+    let temp = tempfile::NamedTempFile::new()?;
+    let mut output = tokio::fs::File::from_std(temp.reopen()?);
+    // Dropping the future also drops the input adapter, interrupting an open
+    // pipe read instead of leaving it in the runtime's blocking worker pool.
+    tokio::io::copy(&mut input, &mut output).await?;
+    output.flush().await?;
+    Ok(temp)
 }
 
 fn json_object_to_py(py: Python<'_>, value: serde_json::Value) -> PyResult<Py<PyAny>> {

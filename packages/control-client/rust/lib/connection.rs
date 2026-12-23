@@ -54,6 +54,7 @@ struct Inner {
     closed: CancellationToken,
     capabilities: crate::Capabilities,
     runtime_capabilities: crate::RuntimeCapabilities,
+    runtime_capabilities_generation_three: crate::RuntimeCapabilitiesGenerationThree,
 }
 
 enum Selected {
@@ -126,7 +127,8 @@ impl ControlConnection {
                 options.clone(),
                 Some(ControlMode::Json),
             );
-            let (mode, runtime_capabilities) = json.discover(until).await?;
+            let (mode, runtime_capabilities_generation_three) = json.discover(until).await?;
+            let runtime_capabilities = runtime_capabilities_generation_three.base;
             let capabilities = runtime_capabilities.generation_one();
             let selected = match mode {
                 ControlMode::Json => Selected::Json(json),
@@ -150,6 +152,7 @@ impl ControlConnection {
                     closed: CancellationToken::new(),
                     capabilities,
                     runtime_capabilities,
+                    runtime_capabilities_generation_three,
                 }),
             })
         })
@@ -176,6 +179,13 @@ impl ControlConnection {
     /// Complete capability snapshot discovered through the compatibility endpoint.
     pub fn runtime_capabilities(&self) -> &crate::RuntimeCapabilities {
         &self.inner.runtime_capabilities
+    }
+
+    /// Generation-three capability snapshot discovered through the compatibility endpoint.
+    pub fn runtime_capabilities_generation_three(
+        &self,
+    ) -> &crate::RuntimeCapabilitiesGenerationThree {
+        &self.inner.runtime_capabilities_generation_three
     }
 
     /// Inspect shared closure without dialing or rediscovery.
@@ -256,12 +266,52 @@ impl ControlConnection {
         request: &R,
         configure: impl FnOnce(RequestOptions) -> RequestOptions,
     ) -> ControlClientResult<R::Response> {
-        let options = configure(RequestOptions::default());
+        let mut options = configure(RequestOptions::default());
         match &self.inner.selected {
             Selected::Json(client) => client.request_compatible(request, options).await,
             Selected::Framed(client) => {
                 if request.min_generation() > client.ready().welcome.generation {
                     return self.inner_json(request, options).await;
+                }
+                if request.requires_configuration_capture()
+                    || request.requires_configuration_storage()
+                    || request.requires_configuration_block_capacity()
+                    || request.requires_configuration_exec_limits()
+                    || request.requires_configuration_freeze_resources()
+                {
+                    // Query this exact framed peer, not only the earlier JSON discovery socket.
+                    // A replaced endpoint must not make an old peer silently ignore a new field.
+                    let until = deadline(
+                        options
+                            .request_timeout
+                            .or(self.inner.options.limits.request_timeout)
+                            .unwrap_or(DEFAULT_REQUEST_TIMEOUT),
+                    )?;
+                    let probe_options = self.verify_before_request(options.clone()).await?;
+                    let capabilities = client
+                        .request_typed_with(&crate::GetRuntimeCapabilities, |_| probe_options)
+                        .await
+                        .map_err(|error| match error {
+                            ControlClientError::Client(error) => {
+                                ControlClientError::Client(error.with_delivery(Delivery::NotSent))
+                            }
+                            _ => ClientError::new(ErrorKind::InvalidData).into(),
+                        })?;
+                    check_deadline(until)?;
+                    options.request_timeout =
+                        Some(until.saturating_duration_since(tokio::time::Instant::now()));
+                    if !capabilities.configuration_capture
+                        || (request.requires_configuration_storage()
+                            && !capabilities.configuration_storage)
+                        || (request.requires_configuration_block_capacity()
+                            && !capabilities.configuration_block_capacity)
+                        || (request.requires_configuration_exec_limits()
+                            && !capabilities.configuration_exec_limits)
+                        || (request.requires_configuration_freeze_resources()
+                            && !capabilities.configuration_freeze_resources)
+                    {
+                        return Err(ClientError::new(ErrorKind::UnsupportedOperation).into());
+                    }
                 }
                 let options = self.verify_before_request(options).await?;
                 client.request_typed_with(request, |_| options).await

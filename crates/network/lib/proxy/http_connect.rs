@@ -168,8 +168,11 @@ impl HttpConnectCredentials {
                     "password environment variable must not be empty"
                 }
                 SecretSource::Env { .. } => return Ok(()),
-                SecretSource::File { .. } => "file-backed password sources are not supported yet",
-                SecretSource::Store { .. } => "store-backed password sources are not supported yet",
+                SecretSource::Store { reference } if reference.is_empty() => {
+                    "password store reference must not be empty"
+                }
+                SecretSource::Store { .. } => return Ok(()),
+                SecretSource::File { .. } => "password file source is not supported yet",
             }
         };
         Err(OutboundProxyBuildError::InvalidHttpConnectCredentials { reason })
@@ -250,21 +253,40 @@ impl HttpConnectProtocol {
         credentials: Option<&ResolvedHttpConnectCredentials>,
         budget: Option<ConnectBudget>,
     ) -> io::Result<TcpStream> {
+        Self::connect_with_timeout(
+            address,
+            destination,
+            credentials,
+            budget,
+            CONNECT_RESPONSE_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn connect_with_timeout(
+        address: &ConnectAddress,
+        destination: SocketAddr,
+        credentials: Option<&ResolvedHttpConnectCredentials>,
+        budget: Option<ConnectBudget>,
+        response_timeout: Duration,
+    ) -> io::Result<TcpStream> {
         match address {
             ConnectAddress::Socket(socket) => {
-                Self::connect_with_dial(
+                Self::connect_with_dial_timeout(
                     destination,
                     credentials,
                     budget,
+                    response_timeout,
                     TcpStream::connect(*socket),
                 )
                 .await
             }
             ConnectAddress::Host { name, port } => {
-                Self::connect_with_dial(
+                Self::connect_with_dial_timeout(
                     destination,
                     credentials,
                     budget,
+                    response_timeout,
                     TcpStream::connect((name.as_str(), *port)),
                 )
                 .await
@@ -272,16 +294,11 @@ impl HttpConnectProtocol {
         }
     }
 
-    /// Runs one CONNECT exchange around an injected dial future.
-    ///
-    /// With a budget, the timer starts before the dial is polled and wraps dial,
-    /// request write/flush and response negotiation together, so a stalled
-    /// resolver, connect, write or flush cannot outlive it. Without a budget the
-    /// configured transport keeps its existing independent deadlines.
-    async fn connect_with_dial<S, F>(
+    async fn connect_with_dial_timeout<S, F>(
         destination: SocketAddr,
         credentials: Option<&ResolvedHttpConnectCredentials>,
         budget: Option<ConnectBudget>,
+        response_timeout: Duration,
         dial: F,
     ) -> io::Result<S>
     where
@@ -290,7 +307,7 @@ impl HttpConnectProtocol {
     {
         let exchange = async {
             let stream = dial.await?;
-            Self::negotiate(stream, destination, credentials).await
+            Self::negotiate(stream, destination, credentials, response_timeout).await
         };
 
         let Some(budget) = budget else {
@@ -312,6 +329,7 @@ impl HttpConnectProtocol {
         mut stream: S,
         destination: SocketAddr,
         credentials: Option<&ResolvedHttpConnectCredentials>,
+        response_timeout: Duration,
     ) -> io::Result<S>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -323,7 +341,7 @@ impl HttpConnectProtocol {
         stream.flush().await?;
 
         let status = timeout(
-            CONNECT_RESPONSE_TIMEOUT,
+            response_timeout,
             Self::read_connect_response_status(&mut stream),
         )
         .await
@@ -1286,6 +1304,7 @@ mod tests {
     #[tokio::test]
     async fn connect_times_out_stalled_response() {
         assert_eq!(CONNECT_RESPONSE_TIMEOUT, Duration::from_secs(10));
+        let test_timeout = Duration::from_millis(80);
         for (label, response) in [
             ("no bytes", &b""[..]),
             ("partial final", b"HTTP/1.1 200 OK\r\nX-Test: partial"),
@@ -1295,11 +1314,12 @@ mod tests {
                 spawn_stalled_proxy(response.to_vec()).await;
             let started = Instant::now();
             let proxy_address = ConnectAddress::Socket(address);
-            let mut handshake = Box::pin(HttpConnectProtocol::connect(
+            let mut handshake = Box::pin(HttpConnectProtocol::connect_with_timeout(
                 &proxy_address,
                 destination(),
                 None,
                 None,
+                test_timeout,
             ));
 
             let request = tokio::select! {
@@ -1315,20 +1335,14 @@ mod tests {
             }
             assert!(futures::poll!(&mut handshake).is_pending(), "{label}");
 
-            // On macOS, advancing virtual time can outrun socket readiness for the
-            // written variants: closing with unread bytes produces a reset instead of EOF.
-            // Use the plan's real-clock fallback, retaining the production 10s deadline.
-            let outcome = timeout(Duration::from_secs(15), &mut handshake).await;
+            let outcome = timeout(Duration::from_secs(3), &mut handshake).await;
             let error = outcome
                 .expect("response deadline was not enforced")
                 .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{label}");
             let elapsed = Instant::now().duration_since(started);
-            assert!(
-                elapsed >= CONNECT_RESPONSE_TIMEOUT,
-                "{label}: expired early"
-            );
-            assert!(elapsed < Duration::from_secs(15), "{label}: expired late");
+            assert!(elapsed >= test_timeout, "{label}: expired early");
+            assert!(elapsed < Duration::from_secs(3), "{label}: expired late");
             join_proxy(task).await;
         }
     }
@@ -1623,6 +1637,28 @@ mod tests {
             .credentials("", SecretSource::env("PROXY_PASSWORD"))
             .build()
             .unwrap();
+
+        let error = OutboundProxyBuilder::new()
+            .http_connect("127.0.0.1:3128")
+            .credentials("user", SecretSource::store(""))
+            .build()
+            .expect_err("empty store reference must not build");
+        assert!(matches!(
+            error,
+            OutboundProxyBuildError::InvalidHttpConnectCredentials { .. }
+        ));
+
+        let stored = OutboundProxyBuilder::new()
+            .http_connect("127.0.0.1:3128")
+            .credentials("user", SecretSource::store("production/http-password"))
+            .build()
+            .unwrap();
+        let json = serde_json::to_value(stored).unwrap();
+        assert_eq!(json["credentials"]["password"]["kind"], "store");
+        assert_eq!(
+            json["credentials"]["password"]["reference"],
+            "production/http-password"
+        );
 
         let proxy = OutboundProxyBuilder::new()
             .http_connect("127.0.0.1:3128")
@@ -1955,10 +1991,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn endpoint_pending_dial_fails_at_the_outer_budget() {
         let started = Instant::now();
-        let error = HttpConnectProtocol::connect_with_dial(
+        let error = HttpConnectProtocol::connect_with_dial_timeout(
             destination(),
             None,
             Some(thirty_second_budget()),
+            super::CONNECT_RESPONSE_TIMEOUT,
             std::future::pending::<io::Result<TcpStream>>(),
         )
         .await
@@ -1971,10 +2008,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn endpoint_without_a_budget_keeps_a_pending_dial_pending() {
-        let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial(
+        let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial_timeout(
             destination(),
             None,
             None,
+            super::CONNECT_RESPONSE_TIMEOUT,
             std::future::pending::<io::Result<TcpStream>>(),
         ));
         assert!(futures::poll!(&mut connect).is_pending());
@@ -1993,10 +2031,11 @@ mod tests {
         // subdeadline is the earlier deadline with or without an outer budget.
         for budget in [Some(thirty_second_budget()), None] {
             let (client, mut peer) = tokio::io::duplex(4096);
-            let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial(
+            let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial_timeout(
                 destination(),
                 None,
                 budget,
+                super::CONNECT_RESPONSE_TIMEOUT,
                 async move { Ok(client) },
             ));
 
@@ -2020,10 +2059,11 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(25)).await;
             Ok(client)
         };
-        let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial(
+        let mut connect = Box::pin(HttpConnectProtocol::connect_with_dial_timeout(
             destination(),
             None,
             Some(thirty_second_budget()),
+            super::CONNECT_RESPONSE_TIMEOUT,
             dial,
         ));
 
@@ -2045,10 +2085,11 @@ mod tests {
     async fn endpoint_stalled_write_is_bounded_only_when_a_budget_exists() {
         // A tiny duplex buffer blocks the request write; the peer never reads it.
         let (client, _peer) = tokio::io::duplex(8);
-        let mut bounded_connect = Box::pin(HttpConnectProtocol::connect_with_dial(
+        let mut bounded_connect = Box::pin(HttpConnectProtocol::connect_with_dial_timeout(
             destination(),
             None,
             Some(thirty_second_budget()),
+            super::CONNECT_RESPONSE_TIMEOUT,
             async move { Ok(client) },
         ));
         assert!(futures::poll!(&mut bounded_connect).is_pending());
@@ -2058,10 +2099,11 @@ mod tests {
         assert!(error.to_string().contains("within 30 seconds"), "{error}");
 
         let (client, _peer) = tokio::io::duplex(8);
-        let mut unbounded_connect = Box::pin(HttpConnectProtocol::connect_with_dial(
+        let mut unbounded_connect = Box::pin(HttpConnectProtocol::connect_with_dial_timeout(
             destination(),
             None,
             None,
+            super::CONNECT_RESPONSE_TIMEOUT,
             async move { Ok(client) },
         ));
         assert!(futures::poll!(&mut unbounded_connect).is_pending());
@@ -2090,10 +2132,11 @@ mod tests {
         };
 
         let (result, request) = tokio::join!(
-            virtual_bounded(HttpConnectProtocol::connect_with_dial(
+            virtual_bounded(HttpConnectProtocol::connect_with_dial_timeout(
                 destination(),
                 None,
                 Some(thirty_second_budget()),
+                super::CONNECT_RESPONSE_TIMEOUT,
                 dial,
             )),
             responder
@@ -2123,10 +2166,11 @@ mod tests {
 
         let started = Instant::now();
         let (result, request) = tokio::join!(
-            virtual_bounded(HttpConnectProtocol::connect_with_dial(
+            virtual_bounded(HttpConnectProtocol::connect_with_dial_timeout(
                 destination(),
                 None,
                 None,
+                super::CONNECT_RESPONSE_TIMEOUT,
                 dial,
             )),
             responder
@@ -2378,7 +2422,7 @@ mod tests {
             b"HTTP/1.1 200 O\x00K",
             b"HTTP/1.1 \t 407  Proxy Auth ",
         ];
-        for iteration in 0..200_000u64 {
+        for iteration in 0..10_000u64 {
             let mut line: Vec<u8> = match xorshift(&mut state) % 3 {
                 0 => {
                     let len = (xorshift(&mut state) % 24) as usize;

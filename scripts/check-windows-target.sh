@@ -24,7 +24,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # because it runs as its own process.
 readonly RUST_TARGET=x86_64-pc-windows-gnu
 readonly CLI_PACKAGE=microsandbox-cli
-readonly CLI_FEATURES=net,ssh
+readonly CLI_FEATURES=net,ssh,keyring
 
 case "$(uname -s)" in
 Darwin | Linux) ;;
@@ -114,8 +114,9 @@ cargo clippy --no-default-features --features "$CLI_FEATURES" -p "$CLI_PACKAGE" 
 # features, and their `#[cfg(windows)]` / `#[cfg(unix)]` test modules are only
 # compiled by the `cargo test --lib` steps of the `windows-quality` job. Each
 # command below mirrors the features of the step it stands in for, and
-# `--profile test` is what puts the lib test target in scope. `microsandbox-network`
-# keeps its default features because its CI step passes no feature flags.
+# `--profile test` compiles the library's unit-test target without linking a
+# test binary. `microsandbox-network` keeps its default features because its CI
+# step passes no feature flags.
 #
 # These are `check` rather than `clippy` because CI compiles them without
 # `-D warnings`; linting them here would fail on warnings CI accepts.
@@ -132,3 +133,7 @@ cargo check --no-default-features --features net,runner -p microsandbox-runtime 
 # crates/network: the Windows DNS resolver test uses the default feature set.
 echo "==> cargo check -p microsandbox-network --lib ($RUST_TARGET)"
 cargo check -p microsandbox-network --lib --profile test --target "$RUST_TARGET"
+
+# crates/filesystem: the Windows DAX mapping tests run with default features off.
+echo "==> cargo check -p microsandbox-filesystem --lib ($RUST_TARGET)"
+cargo check --no-default-features -p microsandbox-filesystem --lib --profile test --target "$RUST_TARGET"

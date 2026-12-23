@@ -1,5 +1,7 @@
 //! Cloud secret-substitution wire contracts and domain conversions.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -8,6 +10,7 @@ use crate::domain::{
     HostPattern, SecretEntry, SecretSubstitution, SecretViolationAction, SecretsConfig,
 };
 use crate::modify::SecretSource;
+use crate::{TypesError, TypesResult};
 
 //--------------------------------------------------------------------------------------------------
 // Types: Secrets
@@ -31,7 +34,7 @@ pub struct CloudSecretsConfig {
 }
 
 /// A single cloud secret entry. Twin of domain [`SecretEntry`].
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CloudSecretEntry {
@@ -40,7 +43,8 @@ pub struct CloudSecretEntry {
     /// The secret value (empty when `source` carries a reference instead).
     #[serde(default)]
     pub value: String,
-    /// Host-side source resolved into `value` at spawn time.
+    /// Host-side source, read into `value` when a local sandbox starts or a
+    /// cloud sandbox is created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<CloudSecretSource>,
     /// Placeholder the sandbox sees instead of the real value.
@@ -78,14 +82,6 @@ pub enum CloudSecretSource {
     Store {
         /// Store-specific secret reference.
         reference: String,
-    },
-    /// Read from a host file, re-read per connection. Twin of
-    /// [`SecretSource::File`].
-    File {
-        /// Absolute host path to the credential file.
-        #[cfg_attr(feature = "ts", ts(type = "string"))]
-        #[cfg_attr(feature = "utoipa", schema(value_type = String))]
-        path: std::path::PathBuf,
     },
 }
 
@@ -128,6 +124,23 @@ pub enum CloudViolationAction {
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+// Debug output must not show the secret value.
+impl fmt::Debug for CloudSecretEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CloudSecretEntry")
+            .field("env_var", &self.env_var)
+            .field("value", &"[REDACTED]")
+            .field("source", &self.source)
+            .field("placeholder", &self.placeholder)
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("substitution", &self.substitution)
+            .field("passthrough_hosts", &self.passthrough_hosts)
+            .field("violation_action", &self.violation_action)
+            .field("require_tls_identity", &self.require_tls_identity)
+            .finish()
+    }
+}
 
 impl<'de> Deserialize<'de> for CloudSecretsConfig {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -185,12 +198,16 @@ impl From<CloudViolationAction> for SecretViolationAction {
     }
 }
 
-impl From<SecretSource> for CloudSecretSource {
-    fn from(source: SecretSource) -> Self {
+impl TryFrom<SecretSource> for CloudSecretSource {
+    type Error = TypesError;
+
+    fn try_from(source: SecretSource) -> TypesResult<Self> {
         match source {
-            SecretSource::Env { var } => Self::Env { var },
-            SecretSource::Store { reference } => Self::Store { reference },
-            SecretSource::File { path } => Self::File { path },
+            SecretSource::Env { var } => Ok(Self::Env { var }),
+            SecretSource::Store { reference } => Ok(Self::Store { reference }),
+            SecretSource::File { .. } => Err(TypesError::invalid_config(
+                "host file secret sources are local-only",
+            )),
         }
     }
 }
@@ -200,17 +217,19 @@ impl From<CloudSecretSource> for SecretSource {
         match source {
             CloudSecretSource::Env { var } => Self::Env { var },
             CloudSecretSource::Store { reference } => Self::Store { reference },
-            CloudSecretSource::File { path } => Self::File { path },
         }
     }
 }
 
-impl From<SecretEntry> for CloudSecretEntry {
-    fn from(entry: SecretEntry) -> Self {
-        Self {
+impl TryFrom<SecretEntry> for CloudSecretEntry {
+    type Error = TypesError;
+
+    fn try_from(entry: SecretEntry) -> TypesResult<Self> {
+        let source = entry.source.map(TryInto::try_into).transpose()?;
+        Ok(Self {
             env_var: entry.env_var,
             value: entry.value.to_string(),
-            source: entry.source.map(Into::into),
+            source,
             placeholder: entry.placeholder,
             allowed_hosts: entry.allowed_hosts.into_iter().map(Into::into).collect(),
             substitution: entry.substitution,
@@ -221,7 +240,7 @@ impl From<SecretEntry> for CloudSecretEntry {
                 .collect(),
             violation_action: entry.violation_action.map(Into::into),
             require_tls_identity: entry.require_tls_identity,
-        }
+        })
     }
 }
 
@@ -245,15 +264,22 @@ impl From<CloudSecretEntry> for SecretEntry {
     }
 }
 
-impl From<SecretsConfig> for CloudSecretsConfig {
-    fn from(config: SecretsConfig) -> Self {
-        Self {
-            entries: config.secrets.into_iter().map(Into::into).collect(),
+impl TryFrom<SecretsConfig> for CloudSecretsConfig {
+    type Error = TypesError;
+
+    fn try_from(config: SecretsConfig) -> TypesResult<Self> {
+        let entries = config
+            .secrets
+            .into_iter()
+            .map(TryInto::try_into)
+            .collect::<TypesResult<Vec<_>>>()?;
+        Ok(Self {
+            entries,
             passthrough_hosts: config
                 .passthrough_hosts
                 .map(|hosts| hosts.into_iter().map(Into::into).collect()),
             violation_action: config.violation_action.into(),
-        }
+        })
     }
 }
 

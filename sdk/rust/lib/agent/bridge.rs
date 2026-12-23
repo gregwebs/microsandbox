@@ -298,10 +298,6 @@ impl std::fmt::Debug for AgentBridge {
     }
 }
 
-//--------------------------------------------------------------------------------------------------
-// Functions
-//--------------------------------------------------------------------------------------------------
-
 // Suppress unused import lints in builds where AgentClientError is only used
 // transitively through `?`.
 #[allow(dead_code)]

@@ -4,7 +4,7 @@
 //! guest VM.
 //!
 //! `auto_publish::run()` only needs a peer that speaks the relay's
-//! handshake plus `FsRequest`/`FsResponse`/`FsData` and
+//! handshake plus `FsMaintenance`/`FsResponse`/`FsData` and
 //! `LoopbackForward(Cancel)` frames — it does not care whether that
 //! peer is a real agentd relay backed by a microVM or a fake one. This
 //! file stands up a `UnixListener` that plays that peer role (a "fake
@@ -111,7 +111,7 @@ fn tcp6_listen_line(sl: u32, addr: Ipv6Addr, port: u16) -> String {
 
 /// Accept exactly one connection on `listener` and serve it as a fake
 /// relay would: the `[id_min][id_max]` handshake + `Ready` frame that
-/// `auto_publish::run()` expects, then `FsRequest` (open/read/close on
+/// `auto_publish::run()` expects, then `FsMaintenance` (open/read/close on
 /// `/proc/net/tcp{,6}`) and `LoopbackForward(Cancel)` requests, with
 /// responses drawn live from `state` on every request (so the test can
 /// mutate `state` between poll ticks to simulate the guest's listen
@@ -151,11 +151,7 @@ async fn run_fake_relay(listener: UnixListener, state: Arc<Mutex<GuestState>>) {
             Err(_) => return,
         };
         match msg.t {
-            MessageType::FsRequest => {
-                assert!(
-                    msg.maintenance,
-                    "every auto-publish filesystem poll must be maintenance"
-                );
+            MessageType::FsMaintenance => {
                 let req: FsRequest = match msg.payload() {
                     Ok(r) => r,
                     Err(_) => return,
@@ -768,11 +764,11 @@ async fn explicitly_published_port_is_excluded_from_auto_publish() {
     );
 }
 
-/// A guest below generation 11 predates `LoopbackForward`/`core.port.event`, so
-/// the poll task must stay inert — no `PortCommand`, no `PortEvent` — and let
-/// the supervisor treat the clean return as a stop rather than reconnecting.
+/// A pre-generation-14 guest predates `core.fs.maintenance`, so the poll task
+/// must stay inert — no `PortCommand`, no `PortEvent` — and let the supervisor
+/// treat the clean return as a stop rather than reconnecting.
 #[tokio::test]
-async fn auto_publish_stays_inert_against_a_pre_generation_11_guest() {
+async fn auto_publish_stays_inert_against_a_generation_13_guest() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sock_path = dir.path().join("agent.sock");
     let listener = UnixListener::bind(&sock_path).expect("bind fake agent.sock");
@@ -786,7 +782,7 @@ async fn auto_publish_stays_inert_against_a_pre_generation_11_guest() {
             .await
             .unwrap();
         let mut ready = Message::new(MessageType::Ready, 0, Vec::new());
-        ready.v = 10;
+        ready.v = 13;
         write_message(&mut write_half, &ready).await.unwrap();
         let mut buf = [0u8; 64];
         let _ = read_half.read(&mut buf).await;
@@ -820,7 +816,7 @@ async fn auto_publish_stays_inert_against_a_pre_generation_11_guest() {
     }
     assert!(
         commands.is_empty(),
-        "a pre-generation-11 guest must produce no PortCommand"
+        "a pre-generation-10 guest must produce no PortCommand"
     );
     let mut events = Vec::new();
     while let Ok(event) = event_rx.try_recv() {
@@ -828,6 +824,6 @@ async fn auto_publish_stays_inert_against_a_pre_generation_11_guest() {
     }
     assert!(
         events.is_empty(),
-        "a pre-generation-11 guest must produce no PortEvent"
+        "a pre-generation-10 guest must produce no PortEvent"
     );
 }

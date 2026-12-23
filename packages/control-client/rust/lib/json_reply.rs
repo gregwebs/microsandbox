@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use microsandbox_protocol::control::{CpuState, MemoryState, RuntimeCapabilities};
+use microsandbox_protocol::control::{
+    CpuState, MemoryState, RuntimeCapabilities, RuntimeCapabilitiesGenerationThree,
+};
 use microsandbox_protocol_client::{ClientError, ErrorKind};
 use zeroize::Zeroizing;
 
@@ -128,6 +130,12 @@ pub(crate) fn capabilities(value: &JsonValue) -> Option<RuntimeCapabilities> {
             .unwrap_or(Some(false))
     };
     Some(RuntimeCapabilities {
+        resize_operations: optional("resize_operations")?,
+        configuration_capture: optional("configuration_capture")?,
+        configuration_block_capacity: optional("configuration_block_capacity")?,
+        configuration_exec_limits: optional("configuration_exec_limits")?,
+        configuration_freeze_resources: optional("configuration_freeze_resources")?,
+        configuration_storage: optional("configuration_storage")?,
         root_disk_grow: optional("root_disk_grow")?,
         guest_flush_policy: optional("guest_flush_policy")?,
         optional_disk_integrity: optional("optional_disk_integrity")?,
@@ -141,7 +149,23 @@ pub(crate) fn capabilities(value: &JsonValue) -> Option<RuntimeCapabilities> {
         secrets_update: value.get("secrets_update")?.as_bool()?,
         checkpoint_create: optional("checkpoint_create")?,
         disk_checkpoint_create: optional("disk_checkpoint_create")?,
+    })
+}
+
+pub(crate) fn capabilities_generation_three(
+    value: &JsonValue,
+) -> Option<RuntimeCapabilitiesGenerationThree> {
+    let base = capabilities(value)?;
+    let optional = |name| {
+        value
+            .get(name)
+            .map(JsonValue::as_bool)
+            .unwrap_or(Some(false))
+    };
+    Some(RuntimeCapabilitiesGenerationThree {
+        base,
         network_policy_update: optional("network_policy_update")?,
+        placeholder_passthrough_update: optional("placeholder_passthrough_update")?,
     })
 }
 

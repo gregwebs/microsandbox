@@ -27,7 +27,7 @@ use std::future::Future;
 use std::path::Path;
 #[cfg(feature = "stream")]
 use std::pin::Pin;
-use std::sync::{Arc, atomic::AtomicU32};
+use std::sync::{Arc, Mutex, atomic::AtomicU32};
 #[cfg(feature = "stream")]
 use std::time::Duration;
 
@@ -55,7 +55,7 @@ use tokio::net::UnixStream;
 use tokio::net::windows::named_pipe::ClientOptions;
 #[cfg(all(feature = "stream", feature = "uds", unix))]
 use tokio::sync::watch;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 #[cfg(feature = "stream")]
 use tokio::time::Instant;
@@ -182,6 +182,16 @@ enum WriterFrame {
     LocalBulk(PreparedLocalBulk),
 }
 
+/// Lock the correlation route map without requiring an async runtime or
+/// panicking on poison; map operations never hold the lock across an await.
+fn lock_pending(
+    pending: &Mutex<HashMap<u32, CorrelationRoute>>,
+) -> std::sync::MutexGuard<'_, HashMap<u32, CorrelationRoute>> {
+    pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// One decoded transport item before the caller chooses its raw or typed API view.
 enum InboundFrame {
     Raw(RawFrame),
@@ -221,18 +231,7 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        let pending = Arc::clone(&self.pending);
-        let id = self.id;
-        if let Ok(mut map) = pending.try_lock() {
-            map.remove(&id);
-        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            // The map is momentarily contended because a frame is being
-            // dispatched; hand removal to the runtime rather than blocking a
-            // synchronous drop on an async lock.
-            handle.spawn(async move {
-                pending.lock().await.remove(&id);
-            });
-        }
+        lock_pending(&self.pending).remove(&self.id);
     }
 }
 
@@ -364,6 +363,26 @@ impl AgentClient {
         }
     }
 
+    /// Connect to a local relay without negotiating shared-memory buffers.
+    ///
+    /// Bulk payloads remain on the socket or named pipe, even when the peer
+    /// advertises a shared-arena transport. Exec signals still use the advertised
+    /// control endpoint, as with [`Self::connect_with_deadline`]. The deadline
+    /// bounds the handshake. Existing connect methods keep automatic selection.
+    #[cfg(any(all(feature = "named-pipe", windows), all(feature = "uds", unix)))]
+    pub async fn connect_in_band_with_deadline(
+        sock_path: impl AsRef<Path>,
+        deadline: Instant,
+    ) -> AgentClientResult<Self> {
+        let stream = connect_local_stream(sock_path.as_ref(), deadline).await?;
+        #[cfg(all(feature = "uds", unix))]
+        let mut client = Self::connect_uds_stream_with_deadline(stream, deadline, false).await?;
+        #[cfg(all(feature = "named-pipe", windows))]
+        let mut client = Self::connect_stream_with_deadline(stream, deadline).await?;
+        client.exec_controller = crate::ExecController::from_ready_body(&client.ready_body)?;
+        Ok(client)
+    }
+
     /// Connect over an arbitrary byte-stream transport using the default 10s
     /// handshake timeout.
     ///
@@ -474,7 +493,25 @@ impl AgentClient {
     pub async fn abort(&self) {
         self.reader_handle.abort();
         self.writer_handle.abort();
-        self.pending.lock().await.clear();
+        lock_pending(&self.pending).clear();
+    }
+
+    /// Whether the transport has stopped carrying frames.
+    ///
+    /// True once the peer closed the connection, an I/O error ended either transport task, or
+    /// [`abort`](Self::abort) was called. A closed client never recovers, so an owner that keeps
+    /// one across operations should replace it.
+    pub fn is_closed(&self) -> bool {
+        self.reader_handle.is_finished() || self.writer_handle.is_finished()
+    }
+
+    /// Whether this connection has exhausted its relay-assigned correlation ID range.
+    ///
+    /// Once true, every further request on this client will fail with
+    /// [`AgentClientError::IdRangeExhausted`], so a pool should drop it instead of reusing it.
+    pub fn is_exhausted(&self) -> bool {
+        let next = self.next_id.load(std::sync::atomic::Ordering::Relaxed);
+        next == 0 || next < self.id_min || next >= self.id_max
     }
 
     /// Close the connection. Drops the writer and aborts the reader task;
@@ -501,7 +538,7 @@ impl AgentClient {
         let id = self.reserve_id(tx).await?;
 
         if let Err(e) = self.write_frame_owned(id, flags, body).await {
-            self.pending.lock().await.remove(&id);
+            lock_pending(&self.pending).remove(&id);
             return Err(e);
         }
 
@@ -510,7 +547,7 @@ impl AgentClient {
             .await
             .ok_or(AgentClientError::ReaderClosed(id))?
             .into_raw_frame()?;
-        self.pending.lock().await.remove(&id);
+        lock_pending(&self.pending).remove(&id);
         Ok(frame)
     }
 
@@ -541,7 +578,7 @@ impl AgentClient {
         let id = self.reserve_id(tx).await?;
 
         if let Err(e) = self.write_frame_owned(id, flags, body).await {
-            self.pending.lock().await.remove(&id);
+            lock_pending(&self.pending).remove(&id);
             return Err(e);
         }
 
@@ -559,7 +596,7 @@ impl AgentClient {
 
     /// Remove a streaming correlation from local dispatch after its peer has been told to stop.
     pub async fn forget_stream(&self, id: u32) {
-        self.pending.lock().await.remove(&id);
+        lock_pending(&self.pending).remove(&id);
     }
 
     /// The cached `core.ready` handshake frame body bytes (CBOR-encoded).
@@ -690,9 +727,9 @@ impl AgentClient {
     pub async fn subscribe(&self, id: u32) -> AgentClientResult<Subscription> {
         let (raw_tx, raw_rx) = mpsc::channel(STREAM_QUEUE_CAPACITY);
         {
-            let mut pending = self.pending.lock().await;
+            let mut pending = lock_pending(&self.pending);
             if pending.contains_key(&id) {
-                return Err(AgentClientError::IdRangeExhausted);
+                return Err(AgentClientError::SubscriptionIdOccupied(id));
             }
             pending.insert(
                 id,
@@ -792,7 +829,7 @@ impl AgentClient {
 
     /// Cancel an entire raw-bulk correlation and retain its route through terminal cleanup.
     pub async fn cancel_bulk(&self, id: u32, cancel: &BulkCancel) -> AgentClientResult<()> {
-        if let Some(route) = self.pending.lock().await.get_mut(&id) {
+        if let Some(route) = lock_pending(&self.pending).get_mut(&id) {
             route.state = CorrelationState::Cancelling;
         }
         self.send(id, MessageType::BulkCancel, cancel).await
@@ -828,7 +865,7 @@ impl AgentClient {
             return Err(AgentClientError::IdRangeExhausted);
         }
 
-        let replaced = self.pending.lock().await.insert(
+        let replaced = lock_pending(&self.pending).insert(
             id,
             CorrelationRoute {
                 tx,
@@ -1405,7 +1442,7 @@ async fn reader_loop<R>(
     let _ = connection_shutdown_tx.send(true);
 
     // Reader exited — drop all senders so outstanding receivers wake up.
-    let mut map = pending.lock().await;
+    let mut map = lock_pending(&pending);
     map.clear();
 }
 
@@ -1425,7 +1462,7 @@ where
         dispatch_frame(InboundFrame::Raw(frame), &pending).await;
     }
 
-    pending.lock().await.clear();
+    lock_pending(&pending).clear();
 }
 
 #[cfg(feature = "stream")]
@@ -1435,7 +1472,7 @@ async fn dispatch_frame(frame: InboundFrame, pending: &Arc<Mutex<HashMap<u32, Co
     let is_terminal = (flags & FLAG_TERMINAL) != 0;
 
     let tx = {
-        let mut map = pending.lock().await;
+        let mut map = lock_pending(pending);
         let Some(route) = map.get(&id) else {
             tracing::trace!("agent client: no pending handler for id={id}");
             return;
@@ -1451,7 +1488,7 @@ async fn dispatch_frame(frame: InboundFrame, pending: &Arc<Mutex<HashMap<u32, Co
     };
 
     if tx.send(frame).await.is_err() {
-        pending.lock().await.remove(&id);
+        lock_pending(pending).remove(&id);
     }
 }
 
@@ -1708,6 +1745,133 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(all(feature = "uds", unix))]
+    #[tokio::test]
+    async fn in_band_connection_ignores_shared_arena_offer() {
+        use microsandbox_protocol::control::{ControlHello, ControlWelcome};
+        use microsandbox_protocol::exec::ExecSignal;
+        use microsandbox_protocol::exec_control::{
+            EXEC_CONTROL_REQUEST, EXEC_CONTROL_RESPONSE, ExecControlAdvertisement,
+            ExecControlReady, ExecControlRequest, ExecControlResponse,
+        };
+        use microsandbox_protocol::transport::LocalTransportReady;
+        use microsandbox_protocol::wire::Envelope;
+
+        let temp = tempfile::tempdir().unwrap();
+        let sock_path = temp.path().join("agent.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let control_path = temp.path().join("control.sock");
+        let control_listener = UnixListener::bind(&control_path).unwrap();
+
+        let ready = Ready {
+            local_transport: Some(LocalTransportReady::shared_arena_v1()),
+            ..Default::default()
+        };
+        let capability = ExecControlReady {
+            version: 1,
+            endpoint: control_path.to_string_lossy().into_owned(),
+            connection: [17; 16],
+        };
+        let advertisement = ExecControlAdvertisement {
+            ready: &ready,
+            exec_control: &capability,
+        };
+        let ready_msg = Message::with_payload(MessageType::Ready, 0, &advertisement).unwrap();
+
+        let expected = Bytes::from_static(b"socket payload");
+        let expected_server = expected.clone();
+
+        let control_server = tokio::spawn(async move {
+            let (mut socket, _) = control_listener.accept().await.unwrap();
+
+            let hello_frame = codec::read_raw_frame(&mut socket).await.unwrap();
+            let hello = Envelope::decode(&hello_frame.body)
+                .unwrap()
+                .payload::<ControlHello>()
+                .unwrap();
+            let welcome = ControlWelcome::negotiate(&hello, 8).unwrap();
+            let frame = Envelope::new(1, "control.welcome", &welcome)
+                .unwrap()
+                .frame(0, 1)
+                .unwrap();
+            codec::write_raw_frame(&mut socket, &frame).await.unwrap();
+
+            let request_frame = codec::read_raw_frame(&mut socket).await.unwrap();
+            let request = Envelope::decode(&request_frame.body).unwrap();
+            assert_eq!(request.t, EXEC_CONTROL_REQUEST);
+
+            let request = request.payload::<ExecControlRequest>().unwrap();
+            assert_eq!((request.id, request.signal), (91, 15));
+            assert_eq!(request.connection, [17; 16]);
+
+            let response = Envelope::new(
+                welcome.generation,
+                EXEC_CONTROL_RESPONSE,
+                &ExecControlResponse::delivered(),
+            )
+            .unwrap()
+            .frame(request_frame.id, 1)
+            .unwrap();
+            codec::write_raw_frame(&mut socket, &response)
+                .await
+                .unwrap();
+        });
+
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.write_all(&1u32.to_be_bytes()).await.unwrap();
+            socket.write_all(&1024u32.to_be_bytes()).await.unwrap();
+            codec::write_message(&mut socket, &ready_msg).await.unwrap();
+
+            // An upgrade request here would violate the caller's transport choice.
+            let frame = codec::read_raw_frame(&mut socket).await.unwrap();
+            assert_eq!(frame.id, 1);
+            assert_eq!(frame.flags, FLAG_BULK);
+            assert_eq!(&frame.body[12..], expected_server.as_ref());
+
+            let _ = stop_rx.await;
+        });
+
+        let client = AgentClient::connect_in_band_with_deadline(
+            &sock_path,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+
+        client
+            .send_bulk(BulkRecord {
+                id: 1,
+                kind: BulkKind::Filesystem,
+                flow: BulkFlow::HostToGuest,
+                offset: 0,
+                payload: expected,
+            })
+            .await
+            .unwrap();
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.send(91, MessageType::ExecSignal, &ExecSignal { signal: 15 }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(1), control_server)
+            .await
+            .unwrap()
+            .unwrap();
+
+        stop_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[cfg(all(feature = "named-pipe", windows))]
     #[tokio::test]
     async fn connect_decodes_ready_payload_from_named_pipe() {
@@ -1876,6 +2040,12 @@ mod tests {
             (MessageType::WorkloadThaw, 8, false),
             (MessageType::WorkloadFreeze, 9, true),
             (MessageType::WorkloadThaw, 9, true),
+            (MessageType::FsReadFile, 11, false),
+            (MessageType::FsWriteFile, 11, false),
+            (MessageType::FsReadFile, 12, true),
+            (MessageType::FsWriteFile, 12, true),
+            (MessageType::ExecDefaultsUpdate, 12, false),
+            (MessageType::ExecDefaultsUpdate, 13, true),
         ];
         for (t, generation, allowed) in cases {
             assert_eq!(
@@ -2366,13 +2536,135 @@ mod tests {
             .await
             .unwrap();
         late_observed.await.unwrap();
-        assert!(client.pending.lock().await.contains_key(&id));
+        assert!(lock_pending(&client.pending).contains_key(&id));
         let _ = send_terminal.send(());
         assert!(
             matches!(frames.recv().await, Some(AgentFrame::Control(message)) if message.t == MessageType::TcpClosed)
         );
-        assert!(!client.pending.lock().await.contains_key(&id));
+        assert!(!lock_pending(&client.pending).contains_key(&id));
         server.await.unwrap();
+    }
+
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn is_closed_reflects_peer_close_and_abort() {
+        use tokio::io::AsyncWriteExt;
+
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let ready = Message::with_payload(MessageType::Ready, 0, &Ready::default()).unwrap();
+        let handshake = async {
+            server_io.write_all(&1u32.to_be_bytes()).await.unwrap();
+            server_io.write_all(&1024u32.to_be_bytes()).await.unwrap();
+            codec::write_message(&mut server_io, &ready).await.unwrap();
+            server_io
+        };
+        let (client, server_io) = tokio::join!(AgentClient::connect_stream(client_io), handshake);
+        let client = client.unwrap();
+
+        assert!(!client.is_closed());
+        drop(server_io);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !client.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("closing peer should mark client closed");
+        assert!(client.is_closed());
+
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let handshake = async {
+            server_io.write_all(&1u32.to_be_bytes()).await.unwrap();
+            server_io.write_all(&1024u32.to_be_bytes()).await.unwrap();
+            codec::write_message(&mut server_io, &ready).await.unwrap();
+            server_io
+        };
+        let (client, _server_io) = tokio::join!(AgentClient::connect_stream(client_io), handshake);
+        let client = client.unwrap();
+
+        assert!(!client.is_closed());
+        client.abort().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !client.is_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborting client should mark client closed");
+        assert!(client.is_closed());
+    }
+
+    #[cfg(feature = "stream")]
+    #[tokio::test]
+    async fn is_exhausted_tracks_remaining_correlation_ids() {
+        use microsandbox_protocol::fs::{FsOp, FsRequest, FsResponse};
+        use tokio::io::AsyncWriteExt;
+
+        let (client_io, mut server_io) = tokio::io::duplex(64 * 1024);
+        let ready = Message::with_payload(MessageType::Ready, 0, &Ready::default()).unwrap();
+        let server = tokio::spawn(async move {
+            // Range [1, 2) provides exactly one usable correlation ID.
+            server_io.write_all(&1u32.to_be_bytes()).await.unwrap();
+            server_io.write_all(&2u32.to_be_bytes()).await.unwrap();
+            codec::write_message(&mut server_io, &ready).await.unwrap();
+
+            let request = codec::read_message(&mut server_io).await.unwrap();
+            let response = Message::with_payload(
+                MessageType::FsResponse,
+                request.id,
+                &FsResponse {
+                    ok: true,
+                    error: None,
+                    data: None,
+                },
+            )
+            .unwrap();
+            codec::write_message(&mut server_io, &response)
+                .await
+                .unwrap();
+            server_io
+        });
+
+        let client = AgentClient::connect_stream(client_io).await.unwrap();
+        assert!(!client.is_exhausted());
+
+        let req = FsRequest {
+            op: FsOp::Stat {
+                path: "/tmp".into(),
+                follow_symlink: true,
+            },
+            bulk: None,
+        };
+        client.request(MessageType::FsRequest, &req).await.unwrap();
+
+        assert!(client.is_exhausted());
+        let err = client
+            .request(MessageType::FsRequest, &req)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentClientError::IdRangeExhausted));
+        let _server_io = server.await.unwrap();
+    }
+
+    #[test]
+    fn subscription_drop_removes_route_without_an_async_runtime() {
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _rx) = mpsc::channel(1);
+        lock_pending(&pending).insert(
+            7,
+            CorrelationRoute {
+                tx,
+                state: CorrelationState::Active,
+            },
+        );
+        let (_raw_tx, raw_rx) = mpsc::channel(1);
+        let sub = Subscription {
+            id: 7,
+            rx: raw_rx,
+            pending: Arc::clone(&pending),
+        };
+        std::thread::spawn(move || drop(sub)).join().unwrap();
+        assert!(!lock_pending(&pending).contains_key(&7));
     }
 
     #[cfg(feature = "stream")]
@@ -2420,33 +2712,19 @@ mod tests {
         assert_eq!(received.t, MessageType::PortEvent);
         let got: PortEvent = received.payload().unwrap();
         assert_eq!(got, event);
-        assert!(
-            client
-                .pending
-                .lock()
-                .await
-                .contains_key(&PORT_EVENT_BROADCAST_ID)
-        );
+        assert!(lock_pending(&client.pending).contains_key(&PORT_EVENT_BROADCAST_ID));
+        let duplicate = match client.subscribe(PORT_EVENT_BROADCAST_ID).await {
+            Ok(_) => panic!("duplicate subscription must be refused"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            duplicate,
+            AgentClientError::SubscriptionIdOccupied(id) if id == PORT_EVENT_BROADCAST_ID
+        ));
 
         drop(sub);
-        // Removal is synchronous unless the map was contended; poll briefly.
-        for _ in 0..50 {
-            if !client
-                .pending
-                .lock()
-                .await
-                .contains_key(&PORT_EVENT_BROADCAST_ID)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         assert!(
-            !client
-                .pending
-                .lock()
-                .await
-                .contains_key(&PORT_EVENT_BROADCAST_ID),
+            !lock_pending(&client.pending).contains_key(&PORT_EVENT_BROADCAST_ID),
             "dropping the subscription must unregister the correlation"
         );
     }

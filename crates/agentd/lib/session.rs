@@ -1,24 +1,27 @@
 //! Exec session management: spawning processes with PTY or pipe I/O.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::{iter, mem, ptr};
 
+use nix::fcntl::OFlag;
 use nix::pty;
 use nix::sys::signal::Signal;
+use nix::unistd::pipe2;
 use tokio::io::AsyncReadExt;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 
 use microsandbox_protocol::bulk::BulkRecord;
 use microsandbox_protocol::exec::{ExecFailed, ExecFailureKind, ExecLimits, ExecRequest};
-use microsandbox_protocol::transport::ClientIncarnation;
+use microsandbox_protocol::message::PROTOCOL_VERSION;
+use microsandbox_protocol::transport::{ClientIncarnation, relay_client_slot};
 
 use crate::config::SecurityProfile;
 use crate::error::{AgentdError, AgentdResult};
@@ -40,6 +43,13 @@ const PR_CAP_AMBIENT: libc::c_int = 47;
 const PR_CAP_AMBIENT_CLEAR_ALL: libc::c_int = 4;
 const DEFAULT_USER_SPEC: &str = "0:0";
 
+/// Bound only the drain after the tracked process exits, not its total output.
+/// Linux PTYs have a 640 KiB flip-buffer budget plus the 4 KiB N_TTY buffer;
+/// 1 MiB covers that queued tail while a continuously writing descendant cannot
+/// keep a completed execution alive. Preserve output-window backpressure while
+/// sending these bytes; a wall-clock deadline could discard a slow reader's tail.
+const PTY_EXIT_DRAIN_LIMIT: usize = 1024 * 1024;
+
 /// Aggregate guest-to-host data retained outside the serial output buffer.
 const SESSION_OUTPUT_BYTE_CAPACITY: usize = 32 * 1024 * 1024;
 
@@ -50,7 +60,7 @@ const SESSION_OUTPUT_BUDGET_GRANULE: usize = 4096;
 const SESSION_OUTPUT_ITEM_CAPACITY: usize = 1024;
 
 /// Maximum number of records waiting for the independently scheduled bulk writer.
-const SESSION_BULK_OUTPUT_ITEM_CAPACITY: usize = 256;
+pub(crate) const SESSION_BULK_OUTPUT_ITEM_CAPACITY: usize = 256;
 
 /// Maximum lifecycle commands waiting for the dedicated bulk scheduler.
 const SESSION_BULK_COMMAND_CAPACITY: usize = 128;
@@ -137,6 +147,9 @@ fn exec_failed_from_io_error(err: &std::io::Error, cmd: &str, stage: &str) -> Ex
 // Types
 //--------------------------------------------------------------------------------------------------
 
+/// Bulk flow identity: owning client incarnation and stream id.
+pub(crate) type BulkFlowKey = (ClientIncarnation, u32);
+
 /// An active exec session handle for sending input to a running process.
 ///
 /// Output reading is handled by a background task that sends events
@@ -168,6 +181,8 @@ pub struct ExecSession {
     stdin_received: u64,
     /// Exit identity retained until all published output has been acknowledged.
     pending_exit: Option<ProcessExit>,
+    /// Protocol generation of the host that submitted this execution.
+    peer_generation: u8,
 }
 
 /// Runtime-authorized limits together with the output window and acknowledgement
@@ -225,7 +240,61 @@ pub struct SessionOutputEnvelope {
 
     /// Capacity follows the allocation and is released only after serial output consumes it.
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+
+    /// Shared-state accounting released with the dedicated bulk record.
+    _pending_bulk: Option<BulkPendingOutput>,
 }
+
+/// Bulk-output ownership the main loop publishes and the scheduler enforces.
+#[derive(Default)]
+struct BulkOwnership {
+    /// Epoch advanced whenever scheduler-visible cleanup state changes.
+    changed: u64,
+
+    /// Range owners that may still have output written.
+    live: HashSet<ClientIncarnation>,
+
+    /// Owner whose complete record the scheduler is writing right now, if any.
+    in_flight: Option<ClientIncarnation>,
+
+    /// Disconnects waiting only for their own in-flight record.
+    awaiting_write: HashMap<ClientIncarnation, oneshot::Sender<()>>,
+
+    /// Cancelled keys that may still have queued or in-channel output.
+    cancelled: HashSet<BulkFlowKey>,
+
+    /// Record counts in the scheduler input channel or per-flow queues.
+    pending_output: HashMap<BulkFlowKey, usize>,
+
+    /// Whether the dedicated scheduler has exited.
+    closed: bool,
+}
+
+/// Shared cleanup state for dedicated bulk output.
+#[derive(Clone, Default)]
+pub(crate) struct BulkCleanup {
+    state: Arc<Mutex<BulkOwnership>>,
+    wake: Arc<Notify>,
+}
+
+/// Scheduler-visible cleanup state captured after its change epoch advances.
+pub(crate) struct BulkCleanupSnapshot {
+    /// Epoch represented by this snapshot.
+    pub(crate) changed: u64,
+    /// Flow keys cancelled since the preceding snapshot.
+    pub(crate) cancelled: HashSet<BulkFlowKey>,
+    /// Range owners that may still have output written.
+    pub(crate) live: HashSet<ClientIncarnation>,
+}
+
+/// One record counted in [`BulkOwnership::pending_output`].
+struct BulkPendingOutput {
+    cleanup: BulkCleanup,
+    key: BulkFlowKey,
+}
+
+/// Scheduler-lifetime guard that closes shared cleanup state on every exit path.
+pub(crate) struct BulkCleanupCloseGuard(BulkCleanup);
 
 /// Lifecycle commands processed ahead of queued dedicated-lane output.
 pub enum BulkOutputCommand {
@@ -246,23 +315,6 @@ pub enum BulkOutputCommand {
         /// Resolves after the scheduler has crossed the cut.
         completion: oneshot::Sender<()>,
     },
-    /// Release queued records for one cancelled operation.
-    DropFlow {
-        /// Range owner that opened the operation.
-        incarnation: ClientIncarnation,
-        /// Correlation being cancelled.
-        id: u32,
-        /// Resolves after matching queued records and their permits are dropped.
-        completion: oneshot::Sender<()>,
-    },
-
-    /// Release every queued record owned by one disconnected SDK client.
-    DropIncarnation {
-        /// Range ownership period being removed.
-        incarnation: ClientIncarnation,
-        /// Resolves after matching queued records and their permits are dropped.
-        completion: oneshot::Sender<()>,
-    },
 }
 
 /// Capacity reserved before a producer reads or encodes a data-bearing event.
@@ -272,13 +324,14 @@ pub struct SessionOutputPermit(tokio::sync::OwnedSemaphorePermit);
 #[derive(Clone)]
 pub struct SessionOutputSender {
     generation: u64,
-    maintenance: bool,
     control_tx: mpsc::Sender<SessionOutputEnvelope>,
     bulk_tx: Option<mpsc::Sender<SessionOutputEnvelope>>,
     bulk_command_tx: Option<mpsc::Sender<BulkOutputCommand>>,
+    bulk_cleanup: Option<BulkCleanup>,
     control_budget: Arc<Semaphore>,
     bulk_budget: Arc<Semaphore>,
     incarnation: Option<ClientIncarnation>,
+    maintenance: bool,
 }
 
 /// Pre-encoded session output plus the accounting metadata known by its producer.
@@ -351,6 +404,13 @@ struct ExecErrorPipe {
     write_end: OwnedFd,
 }
 
+#[repr(i32)]
+enum PtyExecErrorStage {
+    // Keep the existing "execvp" label for exec and cgroup placement errors.
+    Spawn,
+    Chdir,
+}
+
 /// A piped process whose exit status is observed by [`ProcessManager`].
 struct PipedProcess {
     stdin: Option<tokio::process::ChildStdin>,
@@ -400,6 +460,183 @@ impl BulkSessionOutput {
     }
 }
 
+impl BulkCleanup {
+    /// Lock ownership state, recovering from poison: the state is still needed to release
+    /// resources. Guest release builds abort on panic; tests need completion after an unwind.
+    fn lock(&self) -> MutexGuard<'_, BulkOwnership> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Clear ownership, advance the change epoch and fire every parked disconnect.
+    fn reset(&self, closed: bool) {
+        let completions = {
+            let mut state = self.lock();
+            let completions = mem::take(&mut state.awaiting_write)
+                .into_values()
+                .collect::<Vec<_>>();
+            let changed = state.changed.wrapping_add(1);
+            *state = BulkOwnership {
+                changed,
+                closed,
+                ..BulkOwnership::default()
+            };
+            completions
+        };
+
+        for completion in completions {
+            let _ = completion.send(());
+        }
+    }
+
+    /// Close shared cleanup state when the scheduler leaves its task.
+    pub(crate) fn close_guard(&self) -> BulkCleanupCloseGuard {
+        BulkCleanupCloseGuard(self.clone())
+    }
+
+    /// Publish one range owner to the dedicated scheduler.
+    pub(crate) fn connect(&self, incarnation: ClientIncarnation) {
+        let mut state = self.lock();
+        if !state.closed && state.live.insert(incarnation) {
+            state.changed = state.changed.wrapping_add(1);
+        }
+        drop(state);
+
+        self.wake.notify_one();
+    }
+
+    /// Mark one cancelled producer only when output can still be pending.
+    pub(crate) fn cancel_flow(
+        &self,
+        incarnation: ClientIncarnation,
+        id: u32,
+        producer_was_live: bool,
+    ) {
+        if relay_client_slot(id).is_none() {
+            return;
+        }
+
+        let key = (incarnation, id);
+        let mut state = self.lock();
+        if !state.closed
+            && (producer_was_live || state.pending_output.contains_key(&key))
+            && state.cancelled.insert(key)
+        {
+            state.changed = state.changed.wrapping_add(1);
+        }
+        drop(state);
+
+        self.wake.notify_one();
+    }
+
+    /// Remove one range owner and wait only for that owner's in-flight record.
+    pub(crate) fn drop_incarnation(&self, incarnation: ClientIncarnation) -> oneshot::Receiver<()> {
+        let (completion, completed) = oneshot::channel();
+        let mut immediate = None;
+        let mut state = self.lock();
+        state.live.remove(&incarnation);
+        state.changed = state.changed.wrapping_add(1);
+        if state.closed || state.in_flight != Some(incarnation) {
+            immediate = Some(completion);
+        } else {
+            state.awaiting_write.insert(incarnation, completion);
+        }
+        drop(state);
+
+        if let Some(completion) = immediate {
+            let _ = completion.send(());
+        }
+        self.wake.notify_one();
+        completed
+    }
+
+    /// Snapshot cleanup requests and owners only after scheduler-visible state changes.
+    pub(crate) fn snapshot_if_changed(&self, observed: Option<u64>) -> Option<BulkCleanupSnapshot> {
+        let mut state = self.lock();
+        if observed == Some(state.changed) {
+            return None;
+        }
+
+        Some(BulkCleanupSnapshot {
+            changed: state.changed,
+            cancelled: mem::take(&mut state.cancelled),
+            live: state.live.clone(),
+        })
+    }
+
+    /// Claim one complete record write if its owner is still live.
+    pub(crate) fn start_write(&self, incarnation: ClientIncarnation) -> bool {
+        let mut state = self.lock();
+        if state.closed || !state.live.contains(&incarnation) {
+            return false;
+        }
+        state.in_flight = Some(incarnation);
+        true
+    }
+
+    /// Complete one record write and release the matching disconnect, if any.
+    pub(crate) fn finish_write(&self, incarnation: ClientIncarnation) {
+        let mut completion = None;
+        let mut state = self.lock();
+        if state.in_flight == Some(incarnation) {
+            state.in_flight = None;
+            completion = state.awaiting_write.remove(&incarnation);
+        }
+        drop(state);
+
+        if let Some(completion) = completion {
+            let _ = completion.send(());
+        }
+    }
+
+    /// Fire parked disconnects and clear ownership at a restore cut.
+    pub(crate) fn restore(&self) {
+        self.reset(false);
+    }
+
+    /// Close the scheduler state and fire every parked disconnect.
+    pub(crate) fn close(&self) {
+        self.reset(true);
+        self.wake.notify_waiters();
+    }
+
+    /// Wait until ownership cleanup may have changed.
+    pub(crate) async fn notified(&self) {
+        self.wake.notified().await;
+    }
+
+    /// Count one record until the scheduler writes or discards it.
+    fn register_output(&self, key: BulkFlowKey) -> BulkPendingOutput {
+        let mut state = self.lock();
+        let count = state.pending_output.entry(key).or_default();
+        *count = count.saturating_add(1);
+        drop(state);
+
+        BulkPendingOutput {
+            cleanup: self.clone(),
+            key,
+        }
+    }
+
+    /// Release one record from shared pending-output accounting.
+    fn output_finished(&self, key: BulkFlowKey) {
+        let mut state = self.lock();
+        let Some(count) = state.pending_output.get_mut(&key) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            state.pending_output.remove(&key);
+        }
+    }
+
+    /// Return allocated cancellation and pending-output key counts.
+    #[cfg(test)]
+    pub(crate) fn pending_counts(&self) -> (usize, usize) {
+        let state = self.lock();
+        (state.cancelled.len(), state.pending_output.len())
+    }
+}
+
 impl SessionOutput {
     /// Bytes retained by this event that count against bulk output capacity.
     fn budget_bytes(&self) -> usize {
@@ -429,13 +666,14 @@ impl SessionOutputSender {
         (
             Self {
                 generation: 0,
-                maintenance: false,
                 control_tx: tx,
                 bulk_tx: None,
                 bulk_command_tx: None,
+                bulk_cleanup: None,
                 control_budget: Arc::clone(&budget),
                 bulk_budget: budget,
                 incarnation: None,
+                maintenance: false,
             },
             rx,
         )
@@ -451,16 +689,18 @@ impl SessionOutputSender {
         let (control_tx, control_rx) = mpsc::channel(SESSION_OUTPUT_ITEM_CAPACITY);
         let (bulk_tx, bulk_rx) = mpsc::channel(SESSION_BULK_OUTPUT_ITEM_CAPACITY);
         let (bulk_command_tx, bulk_command_rx) = mpsc::channel(SESSION_BULK_COMMAND_CAPACITY);
+        let bulk_cleanup = BulkCleanup::default();
         (
             Self {
                 generation: 0,
-                maintenance: false,
                 control_tx,
                 bulk_tx: Some(bulk_tx),
                 bulk_command_tx: Some(bulk_command_tx),
+                bulk_cleanup: Some(bulk_cleanup),
                 control_budget: Arc::new(Semaphore::new(SESSION_OUTPUT_BYTE_CAPACITY)),
                 bulk_budget: Arc::new(Semaphore::new(SESSION_OUTPUT_BYTE_CAPACITY)),
                 incarnation: None,
+                maintenance: false,
             },
             control_rx,
             bulk_rx,
@@ -472,26 +712,39 @@ impl SessionOutputSender {
     pub fn with_incarnation(&self, incarnation: Option<ClientIncarnation>) -> Self {
         Self {
             generation: self.generation,
-            maintenance: self.maintenance,
             control_tx: self.control_tx.clone(),
             bulk_tx: self.bulk_tx.clone(),
             bulk_command_tx: self.bulk_command_tx.clone(),
+            bulk_cleanup: self.bulk_cleanup.clone(),
             control_budget: Arc::clone(&self.control_budget),
             bulk_budget: Arc::clone(&self.bulk_budget),
             incarnation,
+            maintenance: self.maintenance,
         }
     }
 
-    /// Mark asynchronous replies to one internal filesystem maintenance request.
-    pub fn with_maintenance(&self, maintenance: bool) -> Self {
-        let mut sender = self.clone();
-        sender.maintenance = maintenance;
-        sender
+    /// Scope future producer events as internal maintenance traffic that does not count as idle activity.
+    pub fn with_maintenance(&self) -> Self {
+        let mut scoped = self.clone();
+        scoped.maintenance = true;
+        scoped
     }
 
     /// Current local attachment generation, independent of the wire protocol version.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Shared cleanup state for the dedicated scheduler, when enabled.
+    pub(crate) fn bulk_cleanup(&self) -> Option<BulkCleanup> {
+        self.bulk_cleanup.clone()
+    }
+
+    /// Publish one relay range owner to the dedicated scheduler.
+    pub(crate) fn connect_bulk_incarnation(&self, incarnation: ClientIncarnation) {
+        if let Some(cleanup) = &self.bulk_cleanup {
+            cleanup.connect(incarnation);
+        }
     }
 
     pub(crate) async fn park_bulk_output(&self) -> Result<u64, &'static str> {
@@ -547,43 +800,32 @@ impl SessionOutputSender {
         // must therefore enter one FIFO before sharing the physical console stream.
         self.bulk_tx = None;
         self.bulk_command_tx = None;
+        self.bulk_cleanup = None;
     }
 
-    /// Queue a high-priority purge for one operation without awaiting bulk-port progress.
-    pub fn drop_bulk_flow(&self, id: u32) -> Result<Option<oneshot::Receiver<()>>, &'static str> {
+    /// Publish a purge for one operation without awaiting bulk-port progress.
+    pub fn drop_bulk_flow(&self, id: u32, producer_was_live: bool) {
         let Some(incarnation) = self.incarnation else {
-            return Ok(None);
+            return;
         };
-        let Some(commands) = self.bulk_command_tx.as_ref() else {
-            return Ok(None);
+        let Some(cleanup) = &self.bulk_cleanup else {
+            return;
         };
-        let (completion, completed) = oneshot::channel();
-        commands
-            .try_send(BulkOutputCommand::DropFlow {
-                incarnation,
-                id,
-                completion,
-            })
-            .map_err(|_| "dedicated bulk scheduler command queue is unavailable")?;
-        Ok(Some(completed))
+        cleanup.cancel_flow(incarnation, id, producer_was_live);
     }
 
-    /// Queue a high-priority purge for a disconnected range owner.
+    /// Publish a purge for a disconnected range owner.
+    ///
+    /// The receiver resolves once no record of that owner is being written. Combined mode has
+    /// no dedicated scheduler and returns `None`.
     pub fn drop_bulk_incarnation(
         &self,
         incarnation: ClientIncarnation,
-    ) -> Result<Option<oneshot::Receiver<()>>, &'static str> {
-        let Some(commands) = self.bulk_command_tx.as_ref() else {
-            return Ok(None);
+    ) -> Option<oneshot::Receiver<()>> {
+        let Some(cleanup) = &self.bulk_cleanup else {
+            return None;
         };
-        let (completion, completed) = oneshot::channel();
-        commands
-            .try_send(BulkOutputCommand::DropIncarnation {
-                incarnation,
-                completion,
-            })
-            .map_err(|_| "dedicated bulk scheduler command queue is unavailable")?;
-        Ok(Some(completed))
+        Some(cleanup.drop_incarnation(incarnation))
     }
 
     /// Queue an event after its retained allocation has acquired aggregate capacity.
@@ -635,9 +877,17 @@ impl SessionOutputSender {
     pub async fn send_reserved(
         &self,
         id: u32,
-        mut output: SessionOutput,
+        output: SessionOutput,
         permit: SessionOutputPermit,
     ) -> bool {
+        let mut output = output;
+        if self.maintenance {
+            match &mut output {
+                SessionOutput::Raw(raw) => raw.activity = RawActivity::default(),
+                SessionOutput::Bulk(bulk) => bulk.activity = RawActivity::default(),
+                _ => {}
+            }
+        }
         let charged = output.budget_bytes();
         if charged > permit.0.num_permits() {
             eprintln!(
@@ -647,19 +897,19 @@ impl SessionOutputSender {
             return false;
         }
 
-        // Keep byte accounting intact: maintenance changes activity, not the
-        // output reservation or stream completion handling.
-        if self.maintenance {
-            match &mut output {
-                SessionOutput::Raw(raw) => raw.activity = RawActivity::default(),
-                SessionOutput::Bulk(bulk) => bulk.activity = RawActivity::default(),
-                _ => {}
-            }
-        }
-        let tx = if matches!(&output, SessionOutput::Bulk(_)) {
+        let is_bulk = matches!(&output, SessionOutput::Bulk(_));
+        let tx = if is_bulk {
             self.bulk_tx.as_ref().unwrap_or(&self.control_tx)
         } else {
             &self.control_tx
+        };
+        let pending_bulk = if is_bulk {
+            self.bulk_cleanup
+                .as_ref()
+                .zip(self.incarnation)
+                .map(|(cleanup, incarnation)| cleanup.register_output((incarnation, id)))
+        } else {
+            None
         };
         tx.send(SessionOutputEnvelope {
             generation: self.generation,
@@ -667,6 +917,7 @@ impl SessionOutputSender {
             incarnation: self.incarnation,
             output,
             _permit: (charged != 0).then_some(permit.0),
+            _pending_bulk: pending_bulk,
         })
         .await
         .is_ok()
@@ -706,9 +957,13 @@ impl ExecSession {
     ///
     /// If `req.tty` is true, uses a PTY. Otherwise, uses piped stdin/stdout/stderr.
     /// A background task is spawned to read output and send events via `tx`.
+    /// The child does not inherit the variables named in `removed_env`; the
+    /// request's own entries and `HOME` are set afterwards.
+    #[allow(clippy::too_many_arguments)] // Forwards every launch input to the selected spawn mode.
     pub(crate) fn spawn(
         id: u32,
         req: &ExecRequest,
+        removed_env: &[String],
         tx: SessionOutputSender,
         default_user: Option<&str>,
         security_profile: SecurityProfile,
@@ -720,6 +975,7 @@ impl ExecSession {
             Self::spawn_pty(
                 id,
                 req,
+                removed_env,
                 tx,
                 default_user,
                 security_profile,
@@ -731,6 +987,7 @@ impl ExecSession {
             Self::spawn_pipe(
                 id,
                 req,
+                removed_env,
                 tx,
                 default_user,
                 security_profile,
@@ -781,6 +1038,14 @@ impl ExecSession {
         } else {
             None
         }
+    }
+
+    pub(crate) fn peer_generation(&self) -> u8 {
+        self.peer_generation
+    }
+
+    pub(crate) fn set_peer_generation(&mut self, generation: u8) {
+        self.peer_generation = generation;
     }
 
     /// Returns the PID of the spawned process (as u32 for the protocol).
@@ -1023,6 +1288,7 @@ impl ExecSession {
     fn spawn_pty(
         id: u32,
         req: &ExecRequest,
+        removed_env: &[String],
         tx: SessionOutputSender,
         default_user: Option<&str>,
         security_profile: SecurityProfile,
@@ -1033,6 +1299,9 @@ impl ExecSession {
         let output_window = OutputWindow::new(policy.map(|p| p.output_limit))?;
         let pty = pty::openpty(None, None)?;
         let err_pipe = new_exec_error_pipe()?;
+        // Closing the write end wakes the PTY reader without signalling any process.
+        // Allocate before fork so failure cannot strand an already-started command.
+        let exit_pipe = pipe2(OFlag::O_CLOEXEC)?;
 
         // Set initial window size.
         let ws = libc::winsize {
@@ -1066,7 +1335,11 @@ impl ExecSession {
             .chain(iter::once(ptr::null()))
             .collect();
 
-        // Pre-parse environment variables into CStrings.
+        // Pre-build the inherited variables to drop, then the ones to set.
+        let c_removed_env: Vec<CString> = removed_env
+            .iter()
+            .filter_map(|key| CString::new(key.as_str()).ok())
+            .collect();
         let c_env: Vec<(CString, CString)> = req
             .env
             .iter()
@@ -1117,13 +1390,14 @@ impl ExecSession {
             // Child process — only async-signal-safe operations from here.
             drop(pty.master);
             drop(err_pipe.read_end);
+            let err_fd = err_pipe.write_end.as_raw_fd();
 
             // Join the workload cgroup before any user code can execute. This
             // closes the post-spawn PID-assignment race with checkpoint freeze.
             if let Some(ref placement) = workload_placement
                 && placement.place_current().is_err()
             {
-                write_exec_error_and_exit(err_pipe.write_end.as_raw_fd());
+                write_exec_error_and_exit(err_fd, PtyExecErrorStage::Spawn);
             }
 
             // Restore the default SIGPIPE disposition. The Rust runtime ignores
@@ -1160,7 +1434,12 @@ impl ExecSession {
                 }
             }
 
-            // Set environment variables using pre-built CStrings.
+            // Drop and set environment variables using pre-built CStrings.
+            for key in &c_removed_env {
+                unsafe {
+                    libc::unsetenv(key.as_ptr());
+                }
+            }
             for (key, val) in &c_env {
                 unsafe {
                     libc::setenv(key.as_ptr(), val.as_ptr(), 1);
@@ -1168,10 +1447,10 @@ impl ExecSession {
             }
 
             // Set working directory.
-            if let Some(ref dir) = c_cwd {
-                unsafe {
-                    libc::chdir(dir.as_ptr());
-                }
+            if let Some(ref dir) = c_cwd
+                && unsafe { libc::chdir(dir.as_ptr()) } != 0
+            {
+                write_exec_error_and_exit(err_fd, PtyExecErrorStage::Chdir);
             }
 
             if apply_exec_security_profile(security_profile).is_err() {
@@ -1210,7 +1489,7 @@ impl ExecSession {
             }
 
             // If execvp returns, it failed.
-            write_exec_error_and_exit(err_pipe.write_end.as_raw_fd());
+            write_exec_error_and_exit(err_fd, PtyExecErrorStage::Spawn);
         }
 
         // Parent process.
@@ -1220,13 +1499,21 @@ impl ExecSession {
         let process_identity = exit_watcher.identity();
 
         match read_exec_error(err_pipe.read_end.as_raw_fd()) {
-            Ok(Some(exec_errno)) => {
+            Ok(Some((errno, stage))) => {
                 drop(exit_watcher);
                 process_manager.release(process_identity);
-                let io_err = std::io::Error::from_raw_os_error(exec_errno);
-                return Err(AgentdError::ExecSpawnFailed(exec_failed_from_io_error(
-                    &io_err, &req.cmd, "execvp",
-                )));
+
+                let io_err = std::io::Error::from_raw_os_error(errno);
+                let failure = match stage {
+                    PtyExecErrorStage::Spawn => {
+                        exec_failed_from_io_error(&io_err, &req.cmd, "execvp")
+                    }
+                    PtyExecErrorStage::Chdir => ExecFailed {
+                        kind: ExecFailureKind::BadCwd,
+                        ..exec_failed_from_io_error(&io_err, &req.cmd, "chdir")
+                    },
+                };
+                return Err(AgentdError::ExecSpawnFailed(failure));
             }
             Ok(None) => {}
             Err(error) => {
@@ -1255,6 +1542,7 @@ impl ExecSession {
             id,
             reader_fd,
             exit_watcher,
+            exit_pipe,
             tx,
             output_window.clone(),
             policy.map_or(4096, |p| p.output_chunk_size as usize),
@@ -1277,6 +1565,7 @@ impl ExecSession {
             stdin_eof_received: false,
             stdin_received: 0,
             pending_exit: None,
+            peer_generation: PROTOCOL_VERSION,
         })
     }
 
@@ -1285,6 +1574,7 @@ impl ExecSession {
     fn spawn_pipe(
         id: u32,
         req: &ExecRequest,
+        removed_env: &[String],
         tx: SessionOutputSender,
         default_user: Option<&str>,
         security_profile: SecurityProfile,
@@ -1299,6 +1589,9 @@ impl ExecSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        for key in removed_env {
+            cmd.env_remove(key);
+        }
         for var in &req.env {
             if let Some((key, val)) = var.split_once('=') {
                 cmd.env(key, val);
@@ -1395,6 +1688,7 @@ impl ExecSession {
             stdin_eof_received: false,
             stdin_received: 0,
             pending_exit: None,
+            peer_generation: PROTOCOL_VERSION,
         })
     }
 }
@@ -1402,6 +1696,18 @@ impl ExecSession {
 //--------------------------------------------------------------------------------------------------
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
+
+impl Drop for BulkPendingOutput {
+    fn drop(&mut self) {
+        self.cleanup.output_finished(self.key);
+    }
+}
+
+impl Drop for BulkCleanupCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
 
 impl Drop for ExecSession {
     fn drop(&mut self) {
@@ -1495,29 +1801,41 @@ fn new_exec_error_pipe() -> AgentdResult<ExecErrorPipe> {
     })
 }
 
-fn write_exec_error_and_exit(err_fd: RawFd) -> ! {
+fn write_exec_error_and_exit(err_fd: RawFd, stage: PtyExecErrorStage) -> ! {
     let errno = unsafe { *libc::__errno_location() };
-    let bytes = errno.to_ne_bytes();
-    let _ = unsafe { libc::write(err_fd, bytes.as_ptr() as *const libc::c_void, bytes.len()) };
+    let report = [errno, stage as i32];
+    let _ = unsafe { libc::write(err_fd, report.as_ptr().cast(), mem::size_of_val(&report)) };
     unsafe { libc::_exit(127) }
 }
 
-fn read_exec_error(err_fd: RawFd) -> AgentdResult<Option<i32>> {
-    let mut buf = [0u8; mem::size_of::<i32>()];
-    let n = unsafe { libc::read(err_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+fn read_exec_error(err_fd: RawFd) -> AgentdResult<Option<(i32, PtyExecErrorStage)>> {
+    let mut report = [0i32; 2];
+    let report_size = mem::size_of_val(&report);
+    let n = unsafe { libc::read(err_fd, report.as_mut_ptr().cast(), report_size) };
     if n < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     if n == 0 {
         return Ok(None);
     }
-    if n as usize != buf.len() {
+    if n as usize != report_size {
         return Err(AgentdError::ExecSession(format!(
-            "short exec error report: expected {} bytes, got {n}",
-            buf.len()
+            "short exec error report: expected {report_size} bytes, got {n}"
         )));
     }
-    Ok(Some(i32::from_ne_bytes(buf)))
+
+    let [errno, stage] = report;
+    let stage = match stage {
+        value if value == PtyExecErrorStage::Spawn as i32 => PtyExecErrorStage::Spawn,
+        value if value == PtyExecErrorStage::Chdir as i32 => PtyExecErrorStage::Chdir,
+        _ => {
+            return Err(AgentdError::ExecSession(format!(
+                "unknown exec error stage: {stage}"
+            )));
+        }
+    };
+
+    Ok(Some((errno, stage)))
 }
 
 fn apply_exec_security_profile(profile: SecurityProfile) -> AgentdResult<()> {
@@ -1727,13 +2045,13 @@ fn lookup_passwd_by_name(name: &str) -> AgentdResult<Option<PasswdEntry>> {
             &mut result,
         )
     };
-    if rc != 0 {
+    if rc != 0 && !is_missing_entry_error(rc) {
         return Err(AgentdError::ExecSession(format!(
             "failed to resolve guest user {name:?}: {}",
             std::io::Error::from_raw_os_error(rc)
         )));
     }
-    if result.is_null() {
+    if rc != 0 || result.is_null() {
         return Ok(None);
     }
 
@@ -1765,13 +2083,13 @@ fn lookup_passwd_by_uid(uid: libc::uid_t) -> AgentdResult<ResolvedUserLookup> {
             &mut result,
         )
     };
-    if rc != 0 {
+    if rc != 0 && !is_missing_entry_error(rc) {
         return Err(AgentdError::ExecSession(format!(
             "failed to resolve guest uid {uid}: {}",
             std::io::Error::from_raw_os_error(rc)
         )));
     }
-    if result.is_null() {
+    if rc != 0 || result.is_null() {
         return Ok(ResolvedUserLookup::Numeric(uid));
     }
 
@@ -1805,18 +2123,26 @@ fn lookup_group_by_name(name: &str) -> AgentdResult<Option<GroupEntry>> {
             &mut result,
         )
     };
-    if rc != 0 {
+    if rc != 0 && !is_missing_entry_error(rc) {
         return Err(AgentdError::ExecSession(format!(
             "failed to resolve guest group {name:?}: {}",
             std::io::Error::from_raw_os_error(rc)
         )));
     }
-    if result.is_null() {
+    if rc != 0 || result.is_null() {
         return Ok(None);
     }
 
     let grp = unsafe { grp.assume_init() };
     Ok(Some(GroupEntry { gid: grp.gr_gid }))
+}
+
+/// Whether a `getpw*_r` or `getgr*_r` result means the entry does not exist.
+///
+/// POSIX allows these errors for a missing entry. musl returns `ENOENT` when the image has no
+/// `/etc/passwd` or `/etc/group`, which is normal for images built from scratch.
+fn is_missing_entry_error(rc: libc::c_int) -> bool {
+    matches!(rc, libc::ENOENT | libc::ESRCH | libc::EBADF | libc::EPERM)
 }
 
 fn lookup_buffer_len() -> usize {
@@ -1862,7 +2188,8 @@ fn default_home_dir(
     Ok(resolve_user_spec(DEFAULT_USER_SPEC)?.home_dir)
 }
 
-fn env_contains_key(env: &[String], key: &str) -> bool {
+/// Whether `env`, a list of `KEY=VALUE` entries, sets `key`.
+pub(crate) fn env_contains_key(env: &[String], key: &str) -> bool {
     env.iter().any(|entry| {
         entry
             .split_once('=')
@@ -1901,15 +2228,23 @@ fn write_nonblocking_fd(fd: RawFd, data: &[u8]) -> std::io::Result<usize> {
     }
 }
 
-fn wait_fd_readable(fd: RawFd) -> AgentdResult<()> {
-    let mut pollfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
+/// Wait for output or leader exit. Both descriptors stay owned by the reader.
+fn wait_pty_readable(fd: RawFd, exit_fd: RawFd, timeout: i32) -> AgentdResult<bool> {
+    let mut pollfds = [
+        libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: exit_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
 
     loop {
-        let ret = unsafe { libc::poll(&mut pollfd, 1, -1) };
+        let ret = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, timeout) };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -1917,11 +2252,9 @@ fn wait_fd_readable(fd: RawFd) -> AgentdResult<()> {
             }
             return Err(AgentdError::Io(err));
         }
-        if ret == 0 {
-            continue;
-        }
-        // Always retry read on HUP/ERR too: a PTY may still contain final output before EIO.
-        return Ok(());
+        // HUP on the private pipe means the exit watcher has resolved (or its task
+        // was cancelled). Do not mistake HUP on the PTY for an empty output tail.
+        return Ok(pollfds[1].revents != 0);
     }
 }
 
@@ -1930,26 +2263,39 @@ async fn pty_reader_task(
     id: u32,
     master_fd: OwnedFd,
     exit_watcher: ProcessExitWatcher,
+    exit_pipe: (OwnedFd, OwnedFd),
     tx: SessionOutputSender,
     output_window: Option<Arc<OutputWindow>>,
     chunk_size: usize,
 ) {
+    let (exit_read, exit_write) = exit_pipe;
     let tx_output = tx.clone();
     let runtime_handle = tokio::runtime::Handle::current();
-    let read_result = tokio::task::spawn_blocking(move || {
-        // PTY masters are safer with a dedicated blocking read loop than with
-        // edge-driven readiness. Fast writers followed by process exit can
-        // strand the tail behind a missed wakeup/HUP transition.
+    let reader = tokio::task::spawn_blocking(move || {
+        // Keep nonblocking reads on the dedicated worker: edge-driven readiness
+        // alone can strand final output. The duplicate shares flags with stdin.
         let raw = master_fd.as_raw_fd();
-        // The duplicated master shares O_NONBLOCK with stdin. Never clear that flag here:
-        // a blocked write would otherwise strand lifecycle handling on the agent actor.
-
+        let mut remaining = None;
         let mut buf = vec![0u8; chunk_size];
         loop {
-            let n = unsafe { libc::read(raw, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if remaining.is_none() {
+                match wait_pty_readable(raw, exit_read.as_raw_fd(), 0) {
+                    Ok(true) => remaining = Some(PTY_EXIT_DRAIN_LIMIT),
+                    Ok(false) => {}
+                    Err(_) => break,
+                }
+            }
+            let len = remaining.map_or(buf.len(), |n| n.min(buf.len()));
+            if len == 0 {
+                break;
+            }
+            let n = unsafe { libc::read(raw, buf.as_mut_ptr().cast(), len) };
 
             if n > 0 {
                 let n = n as usize;
+                if let Some(remaining) = &mut remaining {
+                    *remaining -= n;
+                }
                 let sent = runtime_handle.block_on(async {
                     if let Some(window) = &output_window
                         && !window.acquire(n).await
@@ -1968,29 +2314,33 @@ async fn pty_reader_task(
                 }
                 continue;
             }
-
             if n == 0 {
                 break;
             }
 
-            let err = std::io::Error::last_os_error();
-            match err.raw_os_error() {
+            match std::io::Error::last_os_error().raw_os_error() {
                 Some(libc::EINTR) => continue,
-                Some(libc::EAGAIN) => {
-                    if wait_fd_readable(raw).is_err() {
+                Some(libc::EAGAIN) if remaining.is_none() => {
+                    // Exit may race this empty read. Wake and retry the read before
+                    // finishing so bytes queued just before exit are not discarded.
+                    if wait_pty_readable(raw, exit_read.as_raw_fd(), -1).is_err() {
                         break;
                     }
                 }
-                Some(libc::EIO) => break,
+                // A nonblocking Linux PTY read flushes pending flip-buffer work
+                // before EAGAIN. After leader exit, do not wait for descendant EOF.
+                Some(libc::EAGAIN | libc::EIO) => break,
                 _ => break,
             }
         }
-    })
-    .await;
+    });
 
-    let _ = read_result;
-
+    // Observe exit concurrently with the reader, then wake its poll. Waiting for
+    // the reader first deadlocks when a descendant retains a slave descriptor.
     let exit = exit_watcher.await;
+    drop(exit_write);
+    let _ = reader.await;
+    // All accepted output precedes completion, including flow-controlled output.
     let _ = tx.send(id, SessionOutput::Exited(exit)).await;
 }
 
@@ -2098,6 +2448,7 @@ mod tests {
     use std::process::{Command as StdCommand, Stdio as StdStdio};
     use std::time::Duration;
 
+    use tokio::sync::mpsc::error::TryRecvError;
     use tokio::time;
 
     use microsandbox_protocol::exec::ExecRequest;
@@ -2157,10 +2508,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn split_output_queues_keep_bulk_lifecycle_commands_independent() {
+    async fn split_output_queues_keep_bulk_cleanup_independent() {
         let incarnation = [0x55; 16];
         let (tx, mut control_rx, mut bulk_rx, mut command_rx) =
             SessionOutputSender::split_channel();
+        tx.connect_bulk_incarnation(incarnation);
         let scoped = tx.with_incarnation(Some(incarnation));
         let record = BulkRecord {
             id: 9,
@@ -2178,8 +2530,7 @@ mod tests {
                 .await
         );
         assert!(scoped.send(10, SessionOutput::Exited(guest_exit(0))).await);
-        let mut completed = scoped.drop_bulk_flow(9).unwrap().unwrap();
-
+        scoped.drop_bulk_flow(9, true);
         assert!(matches!(
             bulk_rx.recv().await.unwrap().output,
             SessionOutput::Bulk(_)
@@ -2191,18 +2542,8 @@ mod tests {
                 signal: None
             })
         ));
-        let BulkOutputCommand::DropFlow {
-            incarnation: command_incarnation,
-            id,
-            completion,
-        } = command_rx.recv().await.unwrap()
-        else {
-            panic!("expected flow cleanup command");
-        };
-        assert_eq!(command_incarnation, incarnation);
-        assert_eq!(id, 9);
-        completion.send(()).unwrap();
-        assert_eq!(completed.try_recv(), Ok(()));
+        assert!(matches!(command_rx.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(tx.bulk_cleanup().unwrap().pending_counts(), (1, 0));
     }
 
     #[tokio::test]
@@ -2258,6 +2599,17 @@ mod tests {
     }
     const PIPE_OWNER_TEST_NAME: &str =
         "session::tests::test_piped_process_exit_outlives_spawning_runtime";
+
+    #[test]
+    fn test_missing_account_database_is_not_a_lookup_failure() {
+        for rc in [libc::ENOENT, libc::ESRCH, libc::EBADF, libc::EPERM] {
+            assert!(is_missing_entry_error(rc));
+        }
+
+        for rc in [libc::EIO, libc::ENOMEM, libc::ERANGE, libc::EMFILE] {
+            assert!(!is_missing_entry_error(rc));
+        }
+    }
 
     #[test]
     fn test_spawn_reaps_adopted_descendant() {
@@ -2318,8 +2670,17 @@ mod tests {
             rlimits: Vec::new(),
         };
 
-        let session = ExecSession::spawn(17, &req, tx, None, SecurityProfile::Default, None, None)
-            .expect("spawn background descendant session");
+        let session = ExecSession::spawn(
+            17,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .expect("spawn background descendant session");
         let leader_pid = session.pid() as i32;
         let mut stdout = Vec::new();
         time::timeout(Duration::from_secs(10), async {
@@ -2464,6 +2825,7 @@ mod tests {
                 ExecSession::spawn(
                     100 + offset,
                     &req,
+                    &[],
                     tx,
                     None,
                     SecurityProfile::Default,
@@ -2561,8 +2923,17 @@ mod tests {
             cols: 80,
             rlimits: Vec::new(),
         };
-        let _session = ExecSession::spawn(id, &req, tx, None, SecurityProfile::Default, None, None)
-            .expect("spawn session on replacement runtime");
+        let _session = ExecSession::spawn(
+            id,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .expect("spawn session on replacement runtime");
 
         let actual = time::timeout(Duration::from_secs(5), async {
             loop {
@@ -2742,13 +3113,13 @@ mod tests {
                         },
                     ],
                 };
-                let session = ExecSession::spawn(7, &req, tx, None, profile, None, None)
+                let session = ExecSession::spawn(7, &req, &[], tx, None, profile, None, None)
                     .expect("spawn non-root command with raised memlock and nofile=0");
                 let result = time::timeout(Duration::from_secs(10), async {
                     let mut output = Vec::new();
                     while let Some(envelope) = rx.recv().await {
                         match envelope.output {
-                            SessionOutput::Exited(code) => return (code, output),
+                            SessionOutput::Exited(exit) => return (exit, output),
                             SessionOutput::Stdout(data) | SessionOutput::Stderr(data) => {
                                 output.extend(data)
                             }
@@ -2780,6 +3151,164 @@ mod tests {
         );
     }
 
+    /// Run `/usr/bin/env` and return its output.
+    async fn spawned_env(tty: bool, env: Vec<String>, removed_env: &[String]) -> String {
+        let (tx, mut rx) = SessionOutputSender::channel();
+        let req = ExecRequest {
+            cmd: "/usr/bin/env".to_string(),
+            args: Vec::new(),
+            env,
+            cwd: None,
+            user: None,
+            tty,
+            rows: 24,
+            cols: 80,
+            rlimits: Vec::new(),
+        };
+        let session = ExecSession::spawn(
+            7,
+            &req,
+            removed_env,
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .expect("spawn env session");
+        let result = time::timeout(Duration::from_secs(10), async {
+            let mut output = Vec::new();
+            while let Some(envelope) = rx.recv().await {
+                match envelope.output {
+                    SessionOutput::Exited(exit) => return (exit.code, output),
+                    SessionOutput::Stdout(data) | SessionOutput::Stderr(data) => {
+                        output.extend(data)
+                    }
+                    SessionOutput::Raw(_) | SessionOutput::Bulk(_) => {}
+                }
+            }
+            panic!("session closed without an exit status");
+        })
+        .await;
+        if result.is_err() {
+            let _ = session.send_signal(libc::SIGKILL);
+        }
+        let (code, output) = result.expect("env session timed out");
+        let output = String::from_utf8_lossy(&output).replace('\r', "");
+        assert_eq!(code, 0, "{output}");
+        output
+    }
+
+    #[tokio::test]
+    async fn test_spawn_drops_removed_env_and_keeps_request_env() {
+        // The test process always has PATH, so the child inherits it unless dropped.
+        assert!(std::env::var_os("PATH").is_some());
+        for tty in [false, true] {
+            let kept = spawned_env(tty, vec!["KEPT=1".to_string()], &[]).await;
+            assert!(kept.lines().any(|line| line.starts_with("PATH=")), "{kept}");
+
+            let dropped = spawned_env(
+                tty,
+                vec!["KEPT=1".to_string()],
+                &["PATH".to_string(), "KEPT".to_string()],
+            )
+            .await;
+            assert!(
+                !dropped.lines().any(|line| line.starts_with("PATH=")),
+                "tty={tty}: {dropped}"
+            );
+            // Request entries are set after the drop, so they win.
+            assert!(
+                dropped.lines().any(|line| line == "KEPT=1"),
+                "tty={tty}: {dropped}"
+            );
+            // HOME is set per exec after the drop when the request has none.
+            assert!(
+                dropped.lines().any(|line| line.starts_with("HOME=")),
+                "tty={tty}: {dropped}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_refuses_a_regular_file_as_cwd() {
+        assert_exec_refuses_invalid_cwd("/etc/passwd", libc::ENOTDIR).await;
+    }
+
+    #[tokio::test]
+    async fn exec_refuses_a_missing_directory_as_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+
+        assert_exec_refuses_invalid_cwd(missing.to_str().unwrap(), libc::ENOENT).await;
+    }
+
+    async fn assert_exec_refuses_invalid_cwd(cwd: &str, errno: i32) {
+        for tty in [false, true] {
+            let mut request: ExecRequest = serde_json::from_value(serde_json::json!({
+                "cmd": "/bin/pwd",
+                "cwd": "/usr",
+                "tty": tty,
+            }))
+            .unwrap();
+
+            let (tx, mut rx) = SessionOutputSender::channel();
+            let _session = ExecSession::spawn(
+                7,
+                &request,
+                &[],
+                tx,
+                None,
+                SecurityProfile::Default,
+                None,
+                None,
+            )
+            .expect("spawn pwd in /usr");
+
+            let (code, output) = time::timeout(Duration::from_secs(5), async {
+                let mut output = Vec::new();
+                while let Some(envelope) = rx.recv().await {
+                    match envelope.output {
+                        SessionOutput::Stdout(data) => output.extend(data),
+                        SessionOutput::Exited(exit) => return (exit.code, output),
+                        _ => {}
+                    }
+                }
+                panic!("pwd session closed without an exit status");
+            })
+            .await
+            .expect("pwd session timed out");
+
+            assert_eq!(code, 0, "tty={tty}");
+            let output = String::from_utf8_lossy(&output).replace('\r', "");
+            assert_eq!(output, "/usr\n", "tty={tty}");
+
+            request.cwd = Some(cwd.to_owned());
+            let (tx, _rx) = SessionOutputSender::channel();
+            let result = ExecSession::spawn(
+                8,
+                &request,
+                &[],
+                tx,
+                None,
+                SecurityProfile::Default,
+                None,
+                None,
+            );
+
+            let Err(AgentdError::ExecSpawnFailed(failure)) = result else {
+                panic!("expected spawn failure for tty={tty} cwd={cwd}, got {result:?}");
+            };
+            assert_eq!(failure.errno, Some(errno), "tty={tty} cwd={cwd}");
+            if tty {
+                assert_eq!(failure.stage.as_deref(), Some("chdir"));
+                assert_eq!(failure.kind, ExecFailureKind::BadCwd);
+            } else {
+                assert_eq!(failure.stage.as_deref(), Some("Command::spawn"));
+            }
+        }
+    }
+
     #[tokio::test]
     async fn stdin_acknowledgements_require_runtime_policy() {
         for tty in [false, true] {
@@ -2791,9 +3320,17 @@ mod tests {
                     "tty": tty,
                 }))
                 .unwrap();
-                let mut session =
-                    ExecSession::spawn(19, &req, tx, None, SecurityProfile::Default, None, policy)
-                        .expect("spawn stdin credit session");
+                let mut session = ExecSession::spawn(
+                    19,
+                    &req,
+                    &[],
+                    tx,
+                    None,
+                    SecurityProfile::Default,
+                    None,
+                    policy,
+                )
+                .expect("spawn stdin credit session");
                 assert_eq!(session.take_stdin_ack(), None);
                 session.enqueue_stdin(b"hello\n".to_vec(), None).unwrap();
                 assert_eq!(session.take_stdin_ack(), policy.map(|_| 6));
@@ -2851,6 +3388,216 @@ mod tests {
         }
     }
 
+    /// Own only the descendant created by this test, including assertion failures.
+    struct PtyTestChild(i32);
+
+    impl Drop for PtyTestChild {
+        fn drop(&mut self) {
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+
+    #[tokio::test]
+    async fn pty_leader_exit_preserves_tail_and_background_child() {
+        check_pty_leader_exit(false).await;
+    }
+
+    #[tokio::test]
+    async fn pty_kill_preserves_tail_and_background_child() {
+        check_pty_leader_exit(true).await;
+    }
+
+    async fn check_pty_leader_exit(kill: bool) {
+        for controlled in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let pidfile = dir.path().join("child");
+            let after_output = if kill {
+                "while :; do sleep 1; done"
+            } else {
+                "exit 7"
+            };
+            // A separate process group models an interactive shell's background job.
+            // Ignore HUP, which the kernel/shell can send independently of agentd.
+            let command = format!(
+                "trap '' HUP; setsid sh -c 'trap \"\" HUP; echo $$ > {}; exec sleep 30' & \
+                 while [ ! -s {} ]; do sleep .01; done; \
+                 head -c 2097152 /dev/zero | tr '\\000' x; printf '<END>'; {after_output}",
+                pidfile.display(),
+                pidfile.display(),
+            );
+            let req: ExecRequest = serde_json::from_value(serde_json::json!({
+                "cmd": "/bin/sh", "args": ["-c", command], "tty": true,
+            }))
+            .unwrap();
+            let policy = controlled.then(|| ExecLimits {
+                output_limit: 1024,
+                output_chunk_size: 512,
+                ..ExecLimits::default()
+            });
+            let (tx, mut rx) = SessionOutputSender::channel();
+            let mut session = ExecSession::spawn(
+                71,
+                &req,
+                &[],
+                tx,
+                None,
+                SecurityProfile::Default,
+                None,
+                policy,
+            )
+            .unwrap();
+            let child = time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Ok(pid) = std::fs::read_to_string(&pidfile)
+                        && let Ok(pid) = pid.trim().parse::<i32>()
+                    {
+                        break PtyTestChild(pid);
+                    }
+                    time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("background child starts");
+            // Exercise a full output window before allowing the consumer to drain.
+            time::sleep(Duration::from_millis(100)).await;
+            let mut output = Vec::new();
+            let mut consumed = 0;
+            let mut signalled = false;
+            let result = time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let event = rx.recv().await.expect("completion event");
+                    match event.output {
+                        SessionOutput::Stdout(data) => {
+                            consumed += data.len() as u64 + u64::from(EXEC_OUTPUT_EVENT_OVERHEAD);
+                            output.extend_from_slice(&data);
+                            if controlled {
+                                session.acknowledge_output(consumed).unwrap();
+                            }
+                            if kill && !signalled && output.ends_with(b"<END>") {
+                                session.send_signal(libc::SIGKILL).unwrap();
+                                signalled = true;
+                            }
+                        }
+                        SessionOutput::Exited(exit) => break exit,
+                        _ => panic!("unexpected PTY event"),
+                    }
+                }
+            })
+            .await;
+            if result.is_err() {
+                let _ = session.send_signal(libc::SIGKILL);
+            }
+            let exit = result.expect("leader completion must not wait for its child");
+            assert_eq!(exit.code, if kill { -1 } else { 7 });
+            let mut expected = vec![b'x'; 2097152];
+            expected.extend_from_slice(b"<END>");
+            assert_eq!(output, expected, "preserve every byte before completion");
+            assert_eq!(session.finish(exit), Some(exit));
+            drop(session);
+            time::sleep(Duration::from_millis(20)).await;
+            let stat = std::fs::read_to_string(format!("/proc/{}/stat", child.0)).unwrap();
+            assert!(
+                !stat.split_once(") ").unwrap().1.starts_with('Z'),
+                "child became a zombie"
+            );
+            assert_eq!(
+                unsafe { libc::kill(child.0, 0) },
+                0,
+                "completion must not kill the child"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pty_noisy_descendant_cannot_postpone_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("child");
+        let command = format!(
+            "trap '' HUP; setsid sh -c 'trap \"\" HUP PIPE; echo $$ > {}; \
+             while :; do printf cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc; done' & \
+             while [ ! -s {} ]; do sleep .01; done; exit 7",
+            pidfile.display(),
+            pidfile.display(),
+        );
+        let req: ExecRequest = serde_json::from_value(serde_json::json!({
+            "cmd": "/bin/sh", "args": ["-c", command], "tty": true,
+        }))
+        .unwrap();
+        let (tx, mut rx) = SessionOutputSender::channel();
+        let session = ExecSession::spawn(
+            73,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .unwrap();
+        let child = time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pidfile)
+                    && let Ok(pid) = pid.trim().parse::<i32>()
+                {
+                    break PtyTestChild(pid);
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let result = time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = rx.recv().await.expect("completion event");
+                if let SessionOutput::Exited(exit) = event.output {
+                    break exit;
+                }
+            }
+        })
+        .await;
+        assert_eq!(
+            result
+                .expect("noisy child must not prolong completion")
+                .code,
+            7
+        );
+        drop(session);
+        assert_eq!(unsafe { libc::kill(child.0, 0) }, 0);
+    }
+
+    #[tokio::test]
+    async fn pty_closed_output_does_not_complete_a_live_leader() {
+        let (tx, mut rx) = SessionOutputSender::channel();
+        let req: ExecRequest = serde_json::from_value(serde_json::json!({
+            "cmd": "/bin/sh", "args": ["-c", "exec </dev/null >/dev/null 2>&1; sleep .3; exit 9"], "tty": true,
+        })).unwrap();
+        let _session = ExecSession::spawn(
+            72,
+            &req,
+            &[],
+            tx,
+            None,
+            SecurityProfile::Default,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            time::timeout(Duration::from_millis(50), rx.recv())
+                .await
+                .is_err()
+        );
+        let event = time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event.output,
+            SessionOutput::Exited(ProcessExit { code: 9, .. })
+        ));
+    }
+
     #[tokio::test]
     async fn test_pty_reader_drains_ready_fd() {
         let (tx, mut rx) = SessionOutputSender::channel();
@@ -2870,8 +3617,9 @@ mod tests {
             rlimits: Vec::new(),
         };
 
-        let session = ExecSession::spawn(7, &req, tx, None, SecurityProfile::Default, None, None)
-            .expect("spawn pty session");
+        let session =
+            ExecSession::spawn(7, &req, &[], tx, None, SecurityProfile::Default, None, None)
+                .expect("spawn pty session");
         let mut stdout = Vec::new();
         let mut exit = None;
 
@@ -2911,6 +3659,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_pty_session_does_not_inherit_ignored_sigpipe() {
         // The Rust runtime ignores SIGPIPE in agentd (and in this test harness). A PTY
@@ -2934,8 +3683,9 @@ mod tests {
             rlimits: Vec::new(),
         };
 
-        let session = ExecSession::spawn(9, &req, tx, None, SecurityProfile::Default, None, None)
-            .expect("spawn pty session");
+        let session =
+            ExecSession::spawn(9, &req, &[], tx, None, SecurityProfile::Default, None, None)
+                .expect("spawn pty session");
         let mut stdout = Vec::new();
         let mut exit = None;
 
@@ -2983,9 +3733,17 @@ mod tests {
                 "tty": tty,
             }))
             .unwrap();
-            let session =
-                ExecSession::spawn(23, &req, tx, None, SecurityProfile::Default, None, None)
-                    .expect("spawn self-signalled session");
+            let session = ExecSession::spawn(
+                23,
+                &req,
+                &[],
+                tx,
+                None,
+                SecurityProfile::Default,
+                None,
+                None,
+            )
+            .expect("spawn self-signalled session");
 
             let result = time::timeout(Duration::from_secs(10), async {
                 let mut output = Vec::new();
@@ -3206,6 +3964,7 @@ mod tests {
         let err = ExecSession::spawn_pipe(
             9,
             &req,
+            &[],
             tx,
             None,
             SecurityProfile::Default,

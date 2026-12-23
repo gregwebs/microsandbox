@@ -525,6 +525,8 @@ fn project_secrets(
         ports,
         ports_remove,
         workdir,
+        mounts,
+        mounts_remove,
         secrets,
         secrets_remove,
     } = patch;
@@ -564,6 +566,12 @@ fn project_secrets(
     }
     if workdir.is_some() {
         return unsupported("workdir");
+    }
+    if !mounts.is_empty() {
+        return unsupported("mounts");
+    }
+    if !mounts_remove.is_empty() {
+        return unsupported("mounts_remove");
     }
 
     let secrets = secrets
@@ -1563,7 +1571,7 @@ mod tests {
         let applied = apply(&restated).expect("restatement projects");
         applied.validate().expect("restatement validates");
 
-        let created = serde_json::to_value(CloudSecretEntry::from(entry)).unwrap();
+        let created = serde_json::to_value(CloudSecretEntry::try_from(entry).unwrap()).unwrap();
         let plan_entry = serde_json::to_value(&planned.secrets[0]).unwrap();
         for field in ["placeholder", "allowed_hosts", "passthrough_hosts"] {
             assert_eq!(

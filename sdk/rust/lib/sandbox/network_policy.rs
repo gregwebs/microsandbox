@@ -4,15 +4,44 @@ use std::sync::Arc;
 
 use microsandbox_control_client::ControlClientError;
 
-use crate::backend::sandbox::SandboxIdentity;
+use crate::context::sandbox::SandboxIdentity;
 use crate::error::{Operation, UnsupportedReason};
-use crate::{MicrosandboxError, MicrosandboxResult};
+use crate::{HostPattern, MicrosandboxError, MicrosandboxResult};
 
 use super::{NetworkPolicy, Sandbox};
 
 //--------------------------------------------------------------------------------------------------
+// Types
+//--------------------------------------------------------------------------------------------------
+
+/// A complete tenant network policy replacement with optional placeholder passthrough hosts.
+#[derive(Debug, Clone)]
+pub struct NetworkPolicyUpdate {
+    /// Complete replacement policy; the runtime validates it exactly as at boot.
+    pub policy: NetworkPolicy,
+    /// Complete replacement for live placeholder passthrough hosts. `None` leaves them unchanged.
+    pub placeholder_passthrough_hosts: Option<Vec<HostPattern>>,
+}
+
+//--------------------------------------------------------------------------------------------------
 // Methods
 //--------------------------------------------------------------------------------------------------
+
+impl NetworkPolicyUpdate {
+    /// Build an update from a policy, optionally replacing placeholder passthrough hosts.
+    pub fn new(policy: NetworkPolicy) -> Self {
+        Self {
+            policy,
+            placeholder_passthrough_hosts: None,
+        }
+    }
+
+    /// Set the complete replacement for placeholder passthrough hosts.
+    pub fn placeholder_passthrough_hosts(mut self, hosts: Vec<HostPattern>) -> Self {
+        self.placeholder_passthrough_hosts = Some(hosts);
+        self
+    }
+}
 
 impl Sandbox {
     /// Replace this running sandbox's tenant network policy without a restart.
@@ -28,24 +57,37 @@ impl Sandbox {
     /// sandbox has no control endpoint at all. A runtime that accepts and refuses the policy
     /// reports [`MicrosandboxError::ControlClient`].
     pub async fn update_network_policy(&self, policy: NetworkPolicy) -> MicrosandboxResult<u64> {
+        self.update_network_policy_with_passthrough(NetworkPolicyUpdate::new(policy))
+            .await
+    }
+
+    /// Replace the running sandbox's tenant network policy and optionally its placeholder
+    /// passthrough hosts in one serialized control operation.
+    ///
+    /// Passing passthrough hosts to a runtime that does not advertise generation-three live
+    /// passthrough support reports [`MicrosandboxError::Unsupported`] and sends nothing.
+    pub async fn update_network_policy_with_passthrough(
+        &self,
+        update: NetworkPolicyUpdate,
+    ) -> MicrosandboxResult<u64> {
         let operation = Operation::SandboxUpdateNetworkPolicy;
         let local = self
-            .backend()
+            .backend
             .as_local()
             .ok_or_else(|| MicrosandboxError::local_only(operation))?;
         let SandboxIdentity::Local(expected_id) = self.identity() else {
             return Err(MicrosandboxError::local_only(operation));
         };
 
-        let run = local.control_run_identity(self.name(), expected_id).await?;
+        let run = local.control_run_identity(&self.name, expected_id).await?;
         // An absent endpoint is the unsupported-feature signal, not an operational failure:
         // callers must be able to offer a next-launch grant instead of reporting a fault. Only
         // while the run selected above is still the current one, though: a runtime that exited or
         // was replaced between that selection and this lookup is the changed-runtime error, and
         // reporting it as unsupported would send the caller down the next-launch path for a
         // sandbox that is right now running something else.
-        let Some(session) = local.control_session(self.name()).await? else {
-            if local.control_run_identity(self.name(), expected_id).await? == run {
+        let Some(session) = local.control_session(&self.name).await? else {
+            if local.control_run_identity(&self.name, expected_id).await? == run {
                 return Err(MicrosandboxError::unsupported(
                     operation,
                     UnsupportedReason::NotAvailable(
@@ -68,8 +110,16 @@ impl Sandbox {
         // The engine and wire policy types share one serde contract, asserted in the network
         // crate; the runtime decodes the wire document exactly as it would at boot.
         let wire: microsandbox_types::NetworkPolicy =
-            serde_json::from_value(serde_json::to_value(&policy)?)?;
-        session.replace_network_policy(wire).await
+            serde_json::from_value(serde_json::to_value(&update.policy)?)?;
+        let passthrough = update
+            .placeholder_passthrough_hosts
+            .map(|hosts| {
+                serde_json::to_value(hosts)
+                    .and_then(serde_json::from_value)
+                    .map_err(MicrosandboxError::from)
+            })
+            .transpose()?;
+        session.replace_network_policy(wire, passthrough).await
     }
 }
 
@@ -77,7 +127,7 @@ impl Sandbox {
 // Tests
 //--------------------------------------------------------------------------------------------------
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, feature = "net"))]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;
@@ -91,17 +141,13 @@ mod tests {
     use tokio::net::UnixListener;
 
     use crate::MicrosandboxError;
-    use crate::backend::{
-        Backend, BackendKind, LocalBackend, SandboxBackend, SandboxLocalState, SnapshotBackend,
-        VolumeBackend,
-    };
+    use crate::context::{Context, LocalContext, SandboxLocalState};
     use crate::error::{Operation, UnsupportedReason};
     use crate::sandbox::{Sandbox, SandboxConfig, SandboxStatus};
 
     const WITHOUT_FLAG: &str = "{\"ok\":true,\"capabilities\":{\"cpu_resize\":true,\"memory_resize\":true,\"secrets_update\":true}}";
     const WITH_FLAG: &str = "{\"ok\":true,\"capabilities\":{\"cpu_resize\":true,\"memory_resize\":true,\"secrets_update\":true,\"network_policy_update\":true}}";
 
-    /// A replacement of the shape `Sandbox::update_network_policy` accepts.
     fn replacement() -> NetworkPolicy {
         NetworkPolicy {
             default_egress: Action::Deny,
@@ -119,7 +165,7 @@ mod tests {
         }
     }
 
-    async fn seed_run(local: &LocalBackend, name: &str) -> i32 {
+    async fn seed_run(local: &LocalContext, name: &str) -> i32 {
         use crate::db::entity::{run, sandbox};
         let db = local.db().await.unwrap();
         let id = sandbox::Entity::insert(sandbox::ActiveModel {
@@ -145,68 +191,43 @@ mod tests {
         id
     }
 
-    /// A backend whose home outlives the test, and the seeded live run.
-    async fn local_backend(name: &str) -> (tempfile::TempDir, Arc<LocalBackend>, i32) {
+    async fn local_backend() -> (tempfile::TempDir, Arc<LocalContext>, i32) {
         // macOS's per-user TMPDIR may already consume most of the Unix socket path limit.
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let backend = Arc::new(
             crate::test_support::local_backend_builder(home.path())
                 .build()
-                .await
                 .unwrap(),
         );
-        let id = seed_run(&backend, name).await;
+        let id = seed_run(&backend, "source").await;
         (home, backend, id)
     }
 
-    /// A `Sandbox` over `backend`. The retained agent client is never used by these tests.
-    async fn sandbox(backend: Arc<dyn Backend>, name: &str, id: i32) -> Sandbox {
-        let (client_io, mut server_io) = tokio::io::duplex(4096);
-        let handshake = tokio::spawn(async move {
-            use microsandbox_protocol::{
-                codec,
-                core::Ready,
-                message::{Message, MessageType},
-            };
-            server_io.write_all(&1u32.to_be_bytes()).await.unwrap();
-            server_io.write_all(&1024u32.to_be_bytes()).await.unwrap();
-            codec::write_message(
-                &mut server_io,
-                &Message::with_payload(MessageType::Ready, 0, &Ready::default()).unwrap(),
-            )
-            .await
-            .unwrap();
-        });
-        let client = crate::agent::AgentClient::connect_stream_with_timeout(
-            client_io,
-            Duration::from_secs(1),
-        )
-        .await
-        .unwrap();
-        handshake.await.unwrap();
+    async fn sandbox(backend: Arc<dyn Context>, name: &str, id: i32) -> Sandbox {
+        let (client, _peer) = crate::test_support::agent_client_pair().await;
         let mut config = SandboxConfig::default();
         config.spec.name = name.into();
         Sandbox::from_local(
             backend,
             SandboxLocalState {
                 db_id: id,
+                run_id: None,
                 handle: None,
+                cleanup: None,
+                owned_run_id: None,
                 client: Arc::new(client),
             },
             config,
         )
     }
 
-    fn bind_control(local: &LocalBackend, name: &str) -> UnixListener {
-        let agent = local
-            .resolve_agent_socket_path(name)
-            .expect("the test backend resolves an agent socket path");
+    fn bind_control(local: &LocalContext, name: &str) -> UnixListener {
+        let agent = local.agent_socket_paths(name).remove(0);
         let path = microsandbox_runtime::control::control_socket_path_for(&agent);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         UnixListener::bind(path).unwrap()
     }
 
-    /// Read one request line and write one reply line on the same stream.
     async fn exchange(listener: &UnixListener, reply: &'static str) -> String {
         let (stream, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(stream);
@@ -234,14 +255,13 @@ mod tests {
 
     #[tokio::test]
     async fn absent_capability_is_unsupported_and_sends_no_operation() {
-        let (_home, backend, id) = local_backend("source").await;
+        let (_home, backend, id) = local_backend().await;
         let listener = bind_control(&backend, "source");
         let server = tokio::spawn(async move {
             assert_eq!(
                 exchange(&listener, WITHOUT_FLAG).await,
                 "{\"op\":\"capabilities\"}\n"
             );
-            // AC7: no second connection, so no replacement bytes.
             tokio::time::timeout(Duration::from_millis(500), listener.accept())
                 .await
                 .is_err()
@@ -255,24 +275,14 @@ mod tests {
         assert!(server.await.unwrap(), "an operation was sent");
     }
 
-    /// A run that is replaced between the identity selection and the endpoint lookup is the
-    /// changed-runtime error, not "this feature is unsupported".
-    ///
-    /// The selection and the revalidation are separate reads of the catalog, so the test races
-    /// them: a second live run pid is swapped in and out until one attempt sees a different
-    /// identity on the revalidation than on the selection. Without the revalidation every attempt
-    /// reports `Unsupported`, which would send the caller down the next-launch path for a sandbox
-    /// that is at that moment running something else.
     #[tokio::test]
     async fn a_run_that_changes_during_the_lookup_is_not_reported_as_unsupported() {
         use crate::db::entity::run;
-        use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter};
+        use sea_orm::{ActiveModelTrait, ColumnTrait, QueryFilter};
 
         const ATTEMPTS: usize = 200;
 
-        let (_home, backend, id) = local_backend("source").await;
-        // A second live pid is enough to change the identity: `control_run_identity` reads the
-        // same live run row twice and must see the same one both times.
+        let (_home, backend, id) = local_backend().await;
         let mut other = std::process::Command::new("sleep")
             .arg("60")
             .spawn()
@@ -316,7 +326,6 @@ mod tests {
                     raced = Some(());
                     break;
                 }
-                // A lookup that happened to see one identity is still the unsupported case.
                 Err(error) => assert_unsupported(error),
                 Ok(revision) => panic!("a sandbox with no control endpoint replaced: {revision}"),
             }
@@ -333,7 +342,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_sandbox_without_a_control_endpoint_is_unsupported_not_operational() {
-        let (_home, backend, id) = local_backend("source").await;
+        let (_home, backend, id) = local_backend().await;
         let error = sandbox(backend.clone(), "source", id)
             .await
             .update_network_policy(replacement())
@@ -344,7 +353,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_advertised_capability_sends_one_replacement_and_returns_its_revision() {
-        let (_home, backend, id) = local_backend("source").await;
+        let (_home, backend, id) = local_backend().await;
         let listener = bind_control(&backend, "source");
         let server = tokio::spawn(async move {
             assert_eq!(
@@ -356,7 +365,6 @@ mod tests {
                 "{\"ok\":true,\"network_policy\":{\"revision\":7}}",
             )
             .await;
-            // Exactly one operation: nothing else is admitted afterwards.
             assert!(
                 tokio::time::timeout(Duration::from_millis(300), listener.accept())
                     .await
@@ -380,7 +388,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_runtime_refusal_is_a_control_client_error_and_never_success() {
-        let (_home, backend, id) = local_backend("source").await;
+        let (_home, backend, id) = local_backend().await;
         let listener = bind_control(&backend, "source");
         let server = tokio::spawn(async move {
             assert_eq!(
@@ -410,7 +418,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_success_reply_without_a_revision_is_never_reported_as_success() {
-        let (_home, backend, id) = local_backend("source").await;
+        let (_home, backend, id) = local_backend().await;
         let listener = bind_control(&backend, "source");
         let server = tokio::spawn(async move {
             assert_eq!(
@@ -434,27 +442,19 @@ mod tests {
         server.await.unwrap();
     }
 
+    #[cfg(feature = "cloud")]
     #[tokio::test]
     async fn a_non_local_backend_reports_the_operation_as_local_only() {
-        struct Foreign;
-
-        impl Backend for Foreign {
-            fn kind(&self) -> BackendKind {
-                BackendKind::Cloud
-            }
-            fn sandboxes(&self) -> &dyn SandboxBackend {
-                unimplemented!("a foreign backend only tests local-only refusal")
-            }
-            fn volumes(&self) -> &dyn VolumeBackend {
-                unimplemented!("a foreign backend only tests local-only refusal")
-            }
-            fn snapshots(&self) -> &dyn SnapshotBackend {
-                unimplemented!("a foreign backend only tests local-only refusal")
-            }
-        }
-
-        let error = sandbox(Arc::new(Foreign), "source", 1)
-            .await
+        let backend =
+            Arc::new(crate::test_support::cloud_backend("http://127.0.0.1:1", "test-key").unwrap());
+        let state = crate::context::SandboxRemoteState {
+            id: "remote-id".into(),
+            org_id: "org-id".into(),
+            created_at: chrono::Utc::now(),
+        };
+        let mut config = SandboxConfig::default();
+        config.spec.name = "source".into();
+        let error = Sandbox::from_cloud_state(backend.clone(), state, "source".into(), config)
             .update_network_policy(replacement())
             .await
             .unwrap_err();

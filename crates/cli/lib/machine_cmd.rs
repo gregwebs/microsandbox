@@ -36,6 +36,9 @@ use microsandbox_runtime::{
 /// `--config-file` for manual invocation). See issue #997.
 #[derive(Debug, Args)]
 pub struct MachineArgs {
+    /// Verify the selected guest reader before attaching detached recovery data.
+    #[arg(long, hide = true)]
+    pub require_storage_reader: bool,
     /// Set by legacy command routing, never inferred from a missing execution field.
     #[arg(skip)]
     pub legacy_launch: bool,
@@ -150,6 +153,7 @@ fn parse_agent_transport_profile(s: &str) -> Result<AgentTransportProfile, Strin
 
 /// Run the sandbox process. This function **never returns**.
 pub fn run(args: MachineArgs) -> ! {
+    microsandbox::register_runtime_secret_cleaner();
     // Keep these sidecar handles on this never-returning stack until process teardown. They
     // are non-inheritable, so unrelated descendants cannot extend the sandbox's ownership.
     #[cfg(windows)]
@@ -370,6 +374,8 @@ pub fn run(args: MachineArgs) -> ! {
         #[cfg(feature = "net")]
         deployment_profile: launch.deployment_profile,
         #[cfg(feature = "net")]
+        multi_tenant: launch.multi_tenant,
+        #[cfg(feature = "net")]
         sandbox_slot: launch.sandbox_slot,
         #[cfg(feature = "net")]
         resolved_header_credentials: launch.resolved_header_credentials,
@@ -377,6 +383,7 @@ pub fn run(args: MachineArgs) -> ! {
     };
 
     let config = Config {
+        retention_source: launch.retention_source,
         agent_transport: args.agent_transport,
         sandbox_name: args.sandbox_name,
         sandbox_id: args.sandbox_id,
@@ -805,6 +812,7 @@ mod tests {
         let _ = config_fd;
 
         MachineArgs {
+            require_storage_reader: false,
             legacy_launch: false,
             restore: false,
             agent_transport: AgentTransportProfile::Auto,

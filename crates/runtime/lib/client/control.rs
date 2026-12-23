@@ -37,6 +37,21 @@ pub const CONTROL_PROTOCOL_VERSION: u16 = 1;
 pub enum ControlRequest {
     /// Seal only the owned root disk; never capture guest RAM or execution state.
     DiskCheckpointCreate {
+        /// Retain host-private configuration evidence for this exact capture.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retain_configuration: Option<bool>,
+        /// Negotiated private capture of guest-visible block capacity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retain_configuration_block_capacity: Option<bool>,
+        /// Request execution-limit evidence only after capability negotiation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retain_configuration_exec_limits: Option<bool>,
+        /// Negotiated observation of guest capacity at the checkpoint freeze.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retain_configuration_freeze_resources: Option<bool>,
+        /// Request storage evidence only after capability negotiation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retain_configuration_storage: Option<bool>,
         /// Optional writeback policy. Absent preserves released clients' behavior.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guest_flush: Option<microsandbox_types::GuestFlush>,
@@ -139,11 +154,29 @@ pub enum ControlRequest {
     NetworkPolicyReplace {
         /// Complete replacement, validated exactly as at boot.
         policy: microsandbox_types::NetworkPolicy,
+        /// Optional complete replacement for live placeholder passthrough hosts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placeholder_passthrough_hosts: Option<Vec<microsandbox_types::HostPattern>>,
     },
 
     /// Produce one same-epoch full checkpoint and return the source to its prior running
     /// state after root-last publication.
     CheckpointCreate {
+        /// Retain host-private configuration evidence for this exact capture.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retain_configuration: Option<bool>,
+        /// Negotiated private capture of guest-visible block capacity.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retain_configuration_block_capacity: Option<bool>,
+        /// Request execution-limit evidence only after capability negotiation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retain_configuration_exec_limits: Option<bool>,
+        /// Negotiated observation of guest capacity at the checkpoint freeze.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retain_configuration_freeze_resources: Option<bool>,
+        /// Request storage evidence only after capability negotiation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retain_configuration_storage: Option<bool>,
         /// Optional writeback policy. Absent retains released capture semantics.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guest_flush: Option<microsandbox_types::GuestFlush>,
@@ -258,6 +291,9 @@ pub struct ControlResponse {
 /// Published checkpoint information returned by the runtime control executor.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckpointControlState {
+    /// Optional private receipt; absence never establishes configuration evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<microsandbox_protocol::control::ConfigurationCaptureReceipt>,
     /// Stable checkpoint identity.
     pub checkpoint_id: String,
     /// Content-addressed composite checkpoint root.
@@ -275,6 +311,9 @@ pub struct CheckpointControlState {
 /// Immutable disk closure returned after a live root-head rollover.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiskCheckpointControlState {
+    /// Optional private receipt; absence never establishes configuration evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<microsandbox_protocol::control::ConfigurationCaptureReceipt>,
     /// Capture identity echoed from the request.
     pub checkpoint_id: String,
     /// Runtime-owned closure, independent of the source's new writable head.
@@ -307,6 +346,24 @@ pub struct RootDiskGrowthResult {
 /// resize-capable and secrets-incapable.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub struct ControlCapabilities {
+    /// Operation-bound resize tracking over the framed host-control extension.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resize_operations: bool,
+    /// Captures can retain configuration under runtime mutation authority.
+    #[serde(default)]
+    pub configuration_capture: bool,
+    /// Negotiated private capture of guest-visible block capacity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configuration_block_capacity: bool,
+    /// Optional private receipt evidence for effective guest execution limits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configuration_exec_limits: bool,
+    /// Negotiated observation of guest capacity at the checkpoint freeze.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configuration_freeze_resources: bool,
+    /// Optional private receipt evidence for mounted filesystem kind and quota.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub configuration_storage: bool,
     /// Explicit guest writeback policy and same-pause filesystem coverage checks.
     #[serde(default)]
     pub guest_flush_policy: bool,
@@ -350,6 +407,10 @@ pub struct ControlCapabilities {
     /// Live tenant network-policy replacement is available.
     #[serde(default)]
     pub network_policy_update: bool,
+
+    /// Live placeholder passthrough host updates are available with policy replacement.
+    #[serde(default)]
+    pub placeholder_passthrough_update: bool,
 }
 
 /// Host-confirmed resident suspension state.
@@ -528,6 +589,12 @@ mod tests {
         let response = ControlResponse {
             ok: true,
             capabilities: Some(ControlCapabilities {
+                resize_operations: false,
+                configuration_capture: true,
+                configuration_block_capacity: true,
+                configuration_exec_limits: true,
+                configuration_freeze_resources: true,
+                configuration_storage: true,
                 guest_flush_policy: true,
                 optional_disk_integrity: true,
                 root_disk_grow: true,
@@ -542,6 +609,7 @@ mod tests {
                 disk_compact: true,
                 disk_compact_owned: true,
                 network_policy_update: true,
+                placeholder_passthrough_update: false,
             }),
             ..Default::default()
         };

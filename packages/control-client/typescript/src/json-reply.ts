@@ -3,7 +3,8 @@ import { ControlClientError } from "./error.js";
 import { jsonObject, jsonUint, parseJson, type JsonObject, type JsonValue } from "./json-value.js";
 import type {
   BranchResult, Capabilities, CheckpointState, DiskCheckpointState, DiskCompactionResult,
-  NetworkPolicyResult, PauseState, RootDiskState, RuntimeCapabilities, CpuState, MemoryState,
+  NetworkPolicyResult, PauseState, RootDiskState, RuntimeCapabilities,
+  RuntimeCapabilitiesGenerationThree, CpuState, MemoryState,
 } from "./records.js";
 
 export type ControlMode = "cbor" | "json";
@@ -63,6 +64,11 @@ export function jsonRuntimeCapabilities(value: JsonValue | undefined): RuntimeCa
   };
   const optional = (name: string): boolean => fields.has(name) ? boolean(name) : false;
   return {
+    configuration_capture: optional("configuration_capture"),
+    configuration_block_capacity: optional("configuration_block_capacity"),
+    configuration_exec_limits: optional("configuration_exec_limits"),
+    configuration_freeze_resources: optional("configuration_freeze_resources"),
+    configuration_storage: optional("configuration_storage"),
     root_disk_grow: optional("root_disk_grow"), guest_flush_policy: optional("guest_flush_policy"),
     optional_disk_integrity: optional("optional_disk_integrity"), branch_create: optional("branch_create"),
     branch_memfd: optional("branch_memfd"), pause_resume: optional("pause_resume"),
@@ -70,7 +76,21 @@ export function jsonRuntimeCapabilities(value: JsonValue | undefined): RuntimeCa
     cpu_resize: boolean("cpu_resize"), memory_resize: boolean("memory_resize"),
     secrets_update: boolean("secrets_update"), checkpoint_create: optional("checkpoint_create"),
     disk_checkpoint_create: optional("disk_checkpoint_create"),
+  };
+}
+export function jsonRuntimeCapabilitiesGenerationThree(value: JsonValue | undefined): RuntimeCapabilitiesGenerationThree {
+  const base = jsonRuntimeCapabilities(value);
+  const fields = jsonObject(value);
+  const optional = (name: string): boolean => {
+    if (!fields.has(name)) return false;
+    const field = fields.get(name);
+    if (typeof field !== "boolean") throw new ClientError("invalid_data");
+    return field;
+  };
+  return {
+    ...base,
     network_policy_update: optional("network_policy_update"),
+    placeholder_passthrough_update: optional("placeholder_passthrough_update"),
   };
 }
 export function jsonMemory(value: JsonValue | undefined): MemoryState {
@@ -85,6 +105,7 @@ export function jsonCpu(value: JsonValue | undefined): CpuState {
 export function jsonCheckpoint(value: JsonValue | undefined): CheckpointState {
   const fields = jsonObject(value), uint = (name: string) => jsonUint(fields.get(name), 64);
   return {
+    ...(fields.has("configuration") ? { configuration: { sha256: jsonText(jsonObject(fields.get("configuration")).get("sha256")) } } : {}),
     checkpoint_id: jsonText(fields.get("checkpoint_id")), checkpoint_root: jsonText(fields.get("checkpoint_root")),
     path: jsonText(fields.get("path")), memory_mode: jsonText(fields.get("memory_mode")),
     memory_logical_bytes: uint("memory_logical_bytes"), memory_emitted_bytes: uint("memory_emitted_bytes"),
@@ -97,6 +118,7 @@ export function jsonDiskCheckpoint(value: JsonValue | undefined): DiskCheckpoint
   if (owned !== undefined && !Array.isArray(owned)) throw new ClientError("invalid_data");
   if (!fields.has("disk")) throw new ClientError("invalid_data");
   return {
+    ...(fields.has("configuration") ? { configuration: { sha256: jsonText(jsonObject(fields.get("configuration")).get("sha256")) } } : {}),
     checkpoint_id: jsonText(fields.get("checkpoint_id")), path: jsonText(fields.get("path")),
     disk: fields.get("disk"), owned_volumes: owned ?? [],
   };

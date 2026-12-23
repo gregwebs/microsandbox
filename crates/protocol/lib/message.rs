@@ -9,7 +9,7 @@ use crate::error::ProtocolResult;
 //--------------------------------------------------------------------------------------------------
 
 /// Current protocol version.
-pub const PROTOCOL_VERSION: u8 = 11;
+pub const PROTOCOL_VERSION: u8 = 14;
 
 /// Frame flag: this is the last message for the given correlation ID.
 ///
@@ -76,11 +76,6 @@ pub struct Message {
     /// The CBOR-encoded payload bytes.
     #[serde(with = "serde_bytes")]
     pub p: Vec<u8>,
-
-    /// Internal filesystem maintenance traffic, excluded from idle activity.
-    /// Only the fork's host-generated procfs polling sets this marker.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub maintenance: bool,
 }
 
 /// Identifies the type of a protocol message.
@@ -162,6 +157,14 @@ pub enum MessageType {
     /// Guest grants cumulative ordinary input capacity to its host relay.
     #[strum(serialize = "core.workload.transport.credit")]
     WorkloadTransportCredit,
+
+    /// Host requests fresh guest CPU/memory driver observations.
+    #[strum(serialize = "core.resources.observe")]
+    ObserveResources,
+
+    /// Guest returns independent observations bound to this query.
+    #[strum(serialize = "core.resources.observed")]
+    ObservedResources,
 
     /// Host checks mounted root-filesystem growth before changing block capacity.
     #[strum(serialize = "core.root_disk.prepare")]
@@ -248,6 +251,14 @@ pub enum MessageType {
     #[strum(serialize = "core.exec.stdin.ack")]
     ExecStdinAck,
 
+    /// Host updates the guest agent's default exec environment and working directory.
+    #[strum(serialize = "core.exec.defaults.update")]
+    ExecDefaultsUpdate,
+
+    /// Guest confirms that default exec environment and working directory were updated.
+    #[strum(serialize = "core.exec.defaults.updated")]
+    ExecDefaultsUpdated,
+
     /// Host requests a filesystem operation.
     #[strum(serialize = "core.fs.request")]
     FsRequest,
@@ -259,6 +270,14 @@ pub enum MessageType {
     /// Streaming file data chunk (bidirectional).
     #[strum(serialize = "core.fs.data")]
     FsData,
+
+    /// Host requests a single-RPC inline file read.
+    #[strum(serialize = "core.fs.read_file")]
+    FsReadFile,
+
+    /// Host requests a single-RPC inline file write.
+    #[strum(serialize = "core.fs.write_file")]
+    FsWriteFile,
 
     /// Host requests a TCP connection from inside the guest.
     #[strum(serialize = "core.tcp.connect")]
@@ -292,33 +311,25 @@ pub enum MessageType {
     #[strum(serialize = "core.bootstrap")]
     Bootstrap,
 
-    /// Host-side broadcast: a published-port mapping was added or
-    /// removed. Emitted by the runtime relay on the reserved
-    /// correlation ID [`crate::network::PORT_EVENT_BROADCAST_ID`].
-    /// Payload: [`crate::network::PortEvent`].
+    /// Host-side broadcast that a published-port mapping was added or removed.
     #[strum(serialize = "core.port.event")]
     PortEvent,
 
-    /// Host → agentd: request an in-guest loopback forwarder
-    /// (`bind_addr:port` → `127.0.0.1:port`). Payload:
-    /// [`crate::network::LoopbackForwardReq`]. Reply is a
-    /// terminal [`Self::LoopbackForwardResp`] on the same
-    /// correlation ID.
+    /// Host requests an in-guest loopback forwarder.
     #[strum(serialize = "core.loopback.forward")]
     LoopbackForward,
 
-    /// Host → agentd: cancel a forwarder previously installed via
-    /// [`Self::LoopbackForward`]. Payload:
-    /// [`crate::network::LoopbackForwardCancelReq`]. Reply is a
-    /// terminal [`Self::LoopbackForwardResp`].
+    /// Host cancels an in-guest loopback forwarder.
     #[strum(serialize = "core.loopback.forward.cancel")]
     LoopbackForwardCancel,
 
-    /// agentd → host: ack for a LoopbackForward /
-    /// LoopbackForwardCancel. Terminal. Payload:
-    /// [`crate::network::LoopbackForwardResp`].
+    /// Agent acknowledges a loopback forwarder operation. Terminal.
     #[strum(serialize = "core.loopback.forward.resp")]
     LoopbackForwardResp,
+
+    /// Host requests an internal filesystem maintenance operation excluded from idle activity.
+    #[strum(serialize = "core.fs.maintenance")]
+    FsMaintenance,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -335,7 +346,6 @@ impl Message {
             id,
             flags,
             p,
-            maintenance: false,
         }
     }
 
@@ -354,7 +364,6 @@ impl Message {
             id,
             flags,
             p,
-            maintenance: false,
         })
     }
 
@@ -376,24 +385,17 @@ impl MessageType {
     /// Whether host-to-guest delivery can retain payload credit behind a workload consumer.
     ///
     /// The bundled workload barrier uses logical classes, not physical console ports. Payload
-    /// messages (including ordered EOF) share data credit with raw bulk records, leaving control
-    /// capacity available for fresh commands when restored stdin has not yet been consumed.
+    /// messages (including ordered EOF and inline file writes) share data credit with raw bulk
+    /// records, leaving control capacity available for fresh commands when retained data or
+    /// slow writes have not yet drained.
     pub fn uses_workload_data_credit(self) -> bool {
         matches!(
             self,
-            Self::ExecStdin | Self::FsData | Self::TcpData | Self::TcpEof
+            Self::ExecStdin | Self::FsData | Self::FsWriteFile | Self::TcpData | Self::TcpEof
         )
     }
 
     /// Computes the frame flags byte for this message type.
-    ///
-    /// `LoopbackForward` and `LoopbackForwardCancel` are intentionally
-    /// NOT marked `FLAG_SESSION_START` — they're one-shot RPCs,
-    /// not streaming sessions, so the relay shouldn't register
-    /// their correlation IDs into `client.active_sessions`. The
-    /// matching `LoopbackForwardResp` still carries `FLAG_TERMINAL`
-    /// so the SDK client's pending-map subscription is removed
-    /// after the reply is delivered.
     pub fn flags(&self) -> u8 {
         match self {
             Self::Pong
@@ -401,14 +403,21 @@ impl MessageType {
             | Self::WorkloadFrozen
             | Self::WorkloadThawed
             | Self::RootDiskState
+            | Self::ObservedResources
             | Self::CoreError
             | Self::ExecExited
             | Self::ExecFailed
+            | Self::ExecDefaultsUpdated
             | Self::FsResponse
             | Self::TcpClosed
             | Self::TcpFailed
             | Self::LoopbackForwardResp => FLAG_TERMINAL,
-            Self::ExecRequest | Self::FsRequest | Self::TcpConnect => FLAG_SESSION_START,
+            Self::ExecRequest
+            | Self::ExecDefaultsUpdate
+            | Self::FsRequest
+            | Self::FsReadFile
+            | Self::FsWriteFile
+            | Self::TcpConnect => FLAG_SESSION_START,
             Self::Shutdown => FLAG_SHUTDOWN,
             _ => 0,
         }
@@ -453,27 +462,24 @@ impl MessageType {
             | Self::ExecResize
             | Self::ExecSignal => 1,
             Self::ExecOutputAck | Self::ExecStdinAck => 10,
+            Self::ExecDefaultsUpdate | Self::ExecDefaultsUpdated => 13,
             Self::FsRequest | Self::FsResponse | Self::FsData => 2,
-            Self::CoreError => 5,
-            Self::Ping | Self::Pong | Self::Touch | Self::Touched => 6,
-            Self::Bootstrap => 7,
-            // Auto-publish port mirroring + in-guest loopback forwarding.
-            // Generations 8 (raw bulk), 9 (workload freeze / root disk) and 10
-            // (upstream execution acknowledgements, released in v0.7.9) already
-            // shipped without these types, so they are introduced at generation
-            // 11 — a literal, like every other arm, so it stays correct if
-            // PROTOCOL_VERSION moves again. Pre-sync fork builds assigned them
-            // generation 10 (and earlier 8); that assignment is discarded.
             Self::PortEvent
             | Self::LoopbackForward
             | Self::LoopbackForwardCancel
-            | Self::LoopbackForwardResp => 11,
+            | Self::LoopbackForwardResp
+            | Self::FsMaintenance => 14,
+            Self::FsReadFile | Self::FsWriteFile => 12,
+            Self::CoreError => 5,
+            Self::Ping | Self::Pong | Self::Touch | Self::Touched => 6,
+            Self::Bootstrap => 7,
             Self::WorkloadFreeze
             | Self::WorkloadFrozen
             | Self::WorkloadThaw
             | Self::WorkloadThawed
             | Self::WorkloadTransportCredit => 9,
             Self::RootDiskPrepare | Self::RootDiskGrow | Self::RootDiskState => 9,
+            Self::ObserveResources | Self::ObservedResources => 11,
             Self::BulkAccepted | Self::BulkCredit | Self::BulkFinish | Self::BulkCancel => 8,
             Self::TcpConnect
             | Self::TcpConnected
@@ -545,25 +551,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn maintenance_marker_roundtrips_without_changing_ordinary_envelopes() {
-        let mut request = Message::new(MessageType::FsRequest, 1, Vec::new());
-        let ordinary = serde_json::to_value(&request).unwrap();
-        assert!(ordinary.get("maintenance").is_none());
-        request.maintenance = true;
-        let mut frame = Vec::new();
-        crate::codec::encode_to_buf(&request, &mut frame).unwrap();
-        let decoded = crate::codec::decode_message_frame(&frame).unwrap();
-        assert!(decoded.maintenance);
-        assert_eq!(decoded.id, request.id);
-        assert_eq!(decoded.flags, request.flags);
-        assert!(
-            !serde_json::from_value::<Message>(ordinary)
-                .unwrap()
-                .maintenance
-        );
-    }
-
-    #[test]
     fn retained_payload_and_eof_use_data_credit_without_changing_frame_flags() {
         for message in [
             MessageType::ExecStdin,
@@ -578,10 +565,15 @@ mod tests {
                 "logical admission must not change the wire header"
             );
         }
+        assert!(MessageType::FsWriteFile.uses_workload_data_credit());
+        assert_eq!(MessageType::FsWriteFile.flags(), FLAG_SESSION_START);
+        assert!(!MessageType::FsReadFile.uses_workload_data_credit());
+        assert_eq!(MessageType::FsReadFile.flags(), FLAG_SESSION_START);
         for message in [
             MessageType::ExecRequest,
             MessageType::Ping,
             MessageType::FsRequest,
+            MessageType::FsReadFile,
             MessageType::TcpConnect,
             MessageType::ExecSignal,
             MessageType::BulkFinish,
@@ -635,6 +627,8 @@ mod tests {
             (MessageType::FsRequest, "core.fs.request"),
             (MessageType::FsResponse, "core.fs.response"),
             (MessageType::FsData, "core.fs.data"),
+            (MessageType::FsReadFile, "core.fs.read_file"),
+            (MessageType::FsWriteFile, "core.fs.write_file"),
             (MessageType::TcpConnect, "core.tcp.connect"),
             (MessageType::TcpConnected, "core.tcp.connected"),
             (MessageType::TcpData, "core.tcp.data"),
@@ -652,6 +646,7 @@ mod tests {
                 MessageType::LoopbackForwardResp,
                 "core.loopback.forward.resp",
             ),
+            (MessageType::FsMaintenance, "core.fs.maintenance"),
         ];
 
         for (mt, expected_str) in &types {
@@ -697,6 +692,8 @@ mod tests {
             MessageType::FsRequest,
             MessageType::FsResponse,
             MessageType::FsData,
+            MessageType::FsReadFile,
+            MessageType::FsWriteFile,
             MessageType::TcpConnect,
             MessageType::TcpConnected,
             MessageType::TcpData,
@@ -708,6 +705,7 @@ mod tests {
             MessageType::LoopbackForward,
             MessageType::LoopbackForwardCancel,
             MessageType::LoopbackForwardResp,
+            MessageType::FsMaintenance,
         ];
 
         for mt in &types {
@@ -774,12 +772,15 @@ mod tests {
         assert_eq!(MessageType::FsResponse.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::TcpClosed.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::TcpFailed.flags(), FLAG_TERMINAL);
+        assert_eq!(MessageType::LoopbackForwardResp.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::Pong.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::Touched.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::WorkloadFrozen.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::WorkloadThawed.flags(), FLAG_TERMINAL);
         assert_eq!(MessageType::ExecRequest.flags(), FLAG_SESSION_START);
         assert_eq!(MessageType::FsRequest.flags(), FLAG_SESSION_START);
+        assert_eq!(MessageType::FsReadFile.flags(), FLAG_SESSION_START);
+        assert_eq!(MessageType::FsWriteFile.flags(), FLAG_SESSION_START);
         assert_eq!(MessageType::TcpConnect.flags(), FLAG_SESSION_START);
         assert_eq!(MessageType::Ready.flags(), 0);
         assert_eq!(MessageType::Bootstrap.flags(), 0);
@@ -807,13 +808,9 @@ mod tests {
         assert_eq!(MessageType::TcpEof.flags(), 0);
         assert_eq!(MessageType::TcpClose.flags(), 0);
         assert_eq!(MessageType::PortEvent.flags(), 0);
-        // Loopback RPCs are one-shot, not sessions — the relay must
-        // not register their correlation IDs into active_sessions.
         assert_eq!(MessageType::LoopbackForward.flags(), 0);
         assert_eq!(MessageType::LoopbackForwardCancel.flags(), 0);
-        // The reply is still terminal so the SDK client drops the
-        // pending-map subscription.
-        assert_eq!(MessageType::LoopbackForwardResp.flags(), FLAG_TERMINAL);
+        assert_eq!(MessageType::FsMaintenance.flags(), 0);
     }
 
     #[test]
@@ -902,17 +899,27 @@ mod tests {
         // generation-7 peer must remain on the framed compatibility path.
         assert!(!MessageType::BulkAccepted.is_available_at(7));
         assert!(MessageType::BulkAccepted.is_available_at(8));
-        // Auto-publish port mirroring + loopback forwarding are generation-11
-        // additions: generations 8 (raw bulk), 9 (workload freeze / root disk)
-        // and 10 (execution acknowledgements) already shipped without them.
-        assert!(!MessageType::PortEvent.is_available_at(10));
-        assert!(MessageType::PortEvent.is_available_at(11));
-        assert!(!MessageType::LoopbackForward.is_available_at(10));
-        assert!(MessageType::LoopbackForward.is_available_at(11));
-        assert!(!MessageType::LoopbackForwardCancel.is_available_at(10));
-        assert!(MessageType::LoopbackForwardCancel.is_available_at(11));
-        assert!(!MessageType::LoopbackForwardResp.is_available_at(10));
-        assert!(MessageType::LoopbackForwardResp.is_available_at(11));
+        // Inline filesystem RPCs are generation-12 only.
+        assert!(!MessageType::FsReadFile.is_available_at(11));
+        assert!(MessageType::FsReadFile.is_available_at(12));
+        assert!(!MessageType::FsWriteFile.is_available_at(11));
+        assert!(MessageType::FsWriteFile.is_available_at(12));
+        // Live exec default updates are generation-13 only.
+        assert!(!MessageType::ExecDefaultsUpdate.is_available_at(12));
+        assert!(MessageType::ExecDefaultsUpdate.is_available_at(13));
+        assert!(!MessageType::ExecDefaultsUpdated.is_available_at(12));
+        assert!(MessageType::ExecDefaultsUpdated.is_available_at(13));
+        // Fork network messages and internal FS maintenance are generation-14 only.
+        for mt in [
+            MessageType::PortEvent,
+            MessageType::LoopbackForward,
+            MessageType::LoopbackForwardCancel,
+            MessageType::LoopbackForwardResp,
+            MessageType::FsMaintenance,
+        ] {
+            assert!(!mt.is_available_at(13));
+            assert!(mt.is_available_at(14));
+        }
     }
 
     #[test]
@@ -980,41 +987,46 @@ mod tests {
             assert_eq!(mt.min_protocol_version(), 9, "{mt:?} should require gen 9");
         }
 
+        for mt in [MessageType::FsReadFile, MessageType::FsWriteFile] {
+            assert_eq!(
+                mt.min_protocol_version(),
+                12,
+                "{mt:?} should require gen 12"
+            );
+        }
+
+        for mt in [
+            MessageType::ExecDefaultsUpdate,
+            MessageType::ExecDefaultsUpdated,
+        ] {
+            assert_eq!(
+                mt.min_protocol_version(),
+                13,
+                "{mt:?} should require gen 13"
+            );
+        }
+
         for mt in [
             MessageType::PortEvent,
             MessageType::LoopbackForward,
             MessageType::LoopbackForwardCancel,
             MessageType::LoopbackForwardResp,
+            MessageType::FsMaintenance,
         ] {
             assert_eq!(
                 mt.min_protocol_version(),
-                11,
-                "{mt:?} should require gen 11"
+                14,
+                "{mt:?} should require gen 14"
             );
         }
 
         // Every current type must be sendable to a current peer.
         assert!(MessageType::FsRequest.min_protocol_version() <= PROTOCOL_VERSION);
-    }
-
-    #[test]
-    fn retired_fork_wire_names_are_not_recognized() {
-        // The fork's original four messages used `host.*` / `guest.*` wire
-        // names at a colliding generation 8. They were renamed to the `core.*`
-        // convention at generation 10, so the retired spellings must not
-        // resolve — a partial rename would otherwise silently accept them.
-        for retired in [
-            "host.port.event",
-            "guest.loopback.forward",
-            "guest.loopback.forward.cancel",
-            "guest.loopback.forward.resp",
-        ] {
-            assert_eq!(
-                MessageType::from_wire_str(retired),
-                None,
-                "{retired} must be retired"
-            );
-        }
+        assert!(MessageType::FsReadFile.min_protocol_version() <= PROTOCOL_VERSION);
+        assert!(MessageType::FsWriteFile.min_protocol_version() <= PROTOCOL_VERSION);
+        assert!(MessageType::ExecDefaultsUpdate.min_protocol_version() <= PROTOCOL_VERSION);
+        assert!(MessageType::ExecDefaultsUpdated.min_protocol_version() <= PROTOCOL_VERSION);
+        assert!(MessageType::FsMaintenance.min_protocol_version() <= PROTOCOL_VERSION);
     }
 
     #[test]

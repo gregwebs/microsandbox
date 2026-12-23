@@ -10,6 +10,7 @@ edition.workspace = true
 [lib]
 name = "microsandbox_db"
 path = "lib/lib.rs"
+doctest = false
 
 [dependencies]
 libc.workspace = true
@@ -22,3 +23,6 @@ sea-orm.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+microsandbox-utils.workspace = true

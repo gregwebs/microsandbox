@@ -16,8 +16,8 @@ class MicrosandboxIntegrationTest < Test::Unit::TestCase
     @names&.each do |name|
       begin
         handle = Microsandbox::Sandbox.get(name)
-        handle.stop if handle.status == "running"
-        handle.remove
+        handle.stop if handle.status == :running
+        handle.destroy
       rescue Microsandbox::Error
         nil
       end
@@ -36,14 +36,44 @@ class MicrosandboxIntegrationTest < Test::Unit::TestCase
   def test_network_allowlist_allows_one_host_and_denies_another
     sandbox = create_sandbox(
       "net-allowlist",
+      # Strict hostname policy requires inspection of HTTPS authority.
+      intercept_tls: true,
       network: { allowed_hosts: ["example.com"], allowed_ports: [443] }
     )
 
-    allowed = sandbox.shell("wget -qO- --timeout=10 https://example.com >/dev/null 2>&1")
+    allowed = sandbox.shell("wget -O- --timeout=10 https://example.com")
     denied = sandbox.shell("wget -qO- --timeout=5 https://www.iana.org >/dev/null 2>&1")
 
-    assert_true allowed.success?
+    assert_true allowed.success?, "allowed request failed: #{allowed.stderr}"
     assert_false denied.success?
+  ensure
+    sandbox&.stop
+  end
+
+  # A second independent upstream separates general allowlist behavior from
+  # the example.com TLS failure retained by the original scenario.
+  def test_network_allowlist_reference_endpoint
+    sandbox = create_sandbox(
+      "net-reference",
+      intercept_tls: true,
+      network: { allowed_hosts: ["httpbingo.org"], allowed_ports: [443] }
+    )
+    allowed = sandbox.shell("wget -O- --timeout=10 https://httpbingo.org/get")
+    denied = sandbox.shell("wget -qO- --timeout=5 https://www.iana.org >/dev/null 2>&1")
+
+    assert_true allowed.success?, "allowed request failed: #{allowed.stderr}"
+    assert_false denied.success?
+  ensure
+    sandbox&.stop
+  end
+
+  def test_strict_hostname_allowlist_rejects_opaque_https
+    sandbox = create_sandbox(
+      "net-strict-opaque",
+      network: { allowed_hosts: ["example.com"], allowed_ports: [443] }
+    )
+    output = sandbox.shell("wget -O- --timeout=10 https://example.com")
+    assert_false output.success?, "strict policy unexpectedly allowed uninspected HTTPS"
   ensure
     sandbox&.stop
   end
@@ -68,6 +98,36 @@ class MicrosandboxIntegrationTest < Test::Unit::TestCase
     sandbox&.stop
   end
 
+  def test_sandbox_wide_secret_passthrough_is_persisted
+    sandbox = create_sandbox(
+      "secret-passthrough",
+      allow_secret_placeholders_for: ["api.anthropic.com"],
+      secrets: [{ env: "API_KEY", value: "test-value", allowed_host: "api.example.com" }]
+    )
+
+    policy = sandbox.config.fetch("spec").fetch("network").fetch("secrets")
+    assert_equal [{ "exact" => "api.anthropic.com" }], policy.fetch("passthrough_hosts")
+    entry = policy.fetch("secrets").first
+    assert_equal [{ "exact" => "api.example.com" }], entry.fetch("allowed_hosts")
+  end
+
+  def test_grouped_secret_defaults_are_persisted
+    sandbox = create_sandbox(
+      "secret-defaults",
+      allow_secret_placeholders_for: ["legacy.example"],
+      secret_defaults: {
+        allow_placeholders_for: ["api.anthropic.com"],
+        violation_action: :block_and_terminate
+      },
+      secrets: [{ env: "API_KEY", value: "test-value", allowed_host: "api.example.com" }]
+    )
+
+    policy = sandbox.config.fetch("spec").fetch("network").fetch("secrets")
+    assert_equal [{ "exact" => "legacy.example" }, { "exact" => "api.anthropic.com" }], policy.fetch("passthrough_hosts")
+    assert_equal "block-and-terminate", policy.fetch("violation_action")
+    assert_equal [{ "exact" => "api.example.com" }], policy.fetch("secrets").first.fetch("allowed_hosts")
+  end
+
   def test_gc_stops_owned_sandbox_and_detach_keeps_it_running
     owned_name = unique_name("gc-owned")
     @names << owned_name
@@ -76,7 +136,7 @@ class MicrosandboxIntegrationTest < Test::Unit::TestCase
 
     GC.start(full_mark: true, immediate_sweep: true)
     assert_eventually("owned sandbox to stop after GC") do
-      Microsandbox::Sandbox.get(owned_name).refresh.status != "running"
+      Microsandbox::Sandbox.get(owned_name).status != :running
     end
 
     detached_name = unique_name("gc-detached")
@@ -86,7 +146,7 @@ class MicrosandboxIntegrationTest < Test::Unit::TestCase
     detached = nil
     GC.start(full_mark: true, immediate_sweep: true)
 
-    assert_equal "running", Microsandbox::Sandbox.get(detached_name).refresh.status
+    assert_equal :running, Microsandbox::Sandbox.get(detached_name).status
   end
 
   def test_blocking_native_calls_release_the_gvl
@@ -155,7 +215,7 @@ class MicrosandboxIntegrationTest < Test::Unit::TestCase
     sandbox = create_sandbox("remove-running")
     handle = Microsandbox::Sandbox.get(@names.last)
 
-    error = assert_raise(Microsandbox::SandboxStillRunningError) { handle.remove }
+    error = assert_raise(Microsandbox::SandboxStillRunningError) { Microsandbox::Sandbox.remove(handle.name) }
 
     assert_true Microsandbox::Error === error
     assert_equal "sandbox-still-running", error.code
@@ -187,12 +247,12 @@ class MicrosandboxIntegrationTest < Test::Unit::TestCase
       assert_true Microsandbox::Error === error
       assert_equal "stop-timeout", error.code
       assert_match(/timed out/, error.message)
-      assert_equal "running", Microsandbox::Sandbox.get(sandbox.name).refresh.status
+      assert_equal :running, Microsandbox::Sandbox.get(sandbox.name).status
     end
 
     # Omitted timeout uses the unbounded Rust stop, not a hidden default deadline.
     sandbox.stop
-    assert_equal "stopped", Microsandbox::Sandbox.get(sandbox.name).refresh.status
+    assert_equal :stopped, Microsandbox::Sandbox.get(sandbox.name).status
   ensure
     sandbox&.kill
   end

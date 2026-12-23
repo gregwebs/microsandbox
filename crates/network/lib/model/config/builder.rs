@@ -2,6 +2,7 @@
 //!
 //! Used by `SandboxBuilder::network(|n| n.port(8080, 80).policy(...))`.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -26,6 +27,28 @@ use crate::secrets::config::{
 };
 
 //--------------------------------------------------------------------------------------------------
+// Constants
+//--------------------------------------------------------------------------------------------------
+
+const DNS_POLICY_FIELDS: [&str; 3] = [
+    "dns.rebind_protection",
+    "dns.nameservers",
+    "dns.query_timeout_ms",
+];
+const TLS_POLICY_FIELDS: [&str; 10] = [
+    "tls.enabled",
+    "tls.intercepted_ports",
+    "tls.bypass",
+    "tls.verify_upstream",
+    "tls.block_quic_on_intercept",
+    "tls.upstream_ca_cert",
+    "tls.scoped_upstream_ca_cert",
+    "tls.scoped_verify_upstream",
+    "tls.intercept_ca.cert_path",
+    "tls.intercept_ca.key_path",
+];
+
+//--------------------------------------------------------------------------------------------------
 // Types
 //--------------------------------------------------------------------------------------------------
 
@@ -34,22 +57,28 @@ use crate::secrets::config::{
 pub struct NetworkBuilder {
     config: NetworkConfig,
     errors: Vec<BuildError>,
+    http_override: bool,
+    secret_policy_override: bool,
+    policy_fields: BTreeSet<&'static str>,
 }
 
 /// Fluent builder for HTTP denial responses.
 #[derive(Default)]
 pub struct HttpBuilder {
     config: HttpConfig,
+    explicit: bool,
 }
 
 /// Fluent builder for [`DnsConfig`].
 pub struct DnsBuilder {
     config: DnsConfig,
+    policy_fields: BTreeSet<&'static str>,
 }
 
 /// Fluent builder for [`TlsConfig`].
 pub struct TlsBuilder {
     config: TlsConfig,
+    policy_fields: BTreeSet<&'static str>,
 }
 
 /// Fluent builder for [`InterceptConfig`].
@@ -72,9 +101,10 @@ pub struct InterceptBuilder {
 ///     .env("OPENAI_API_KEY")
 ///     .value(api_key)
 ///     .allow("api.openai.com")
-///     .build()
+///     .build()?
 /// ```
 pub struct SecretBuilder {
+    error: Option<BuildError>,
     env_var: Option<String>,
     value: Option<String>,
     source: Option<SecretSource>,
@@ -84,6 +114,13 @@ pub struct SecretBuilder {
     passthrough_hosts: Vec<HostPattern>,
     violation_action: Option<SecretViolationAction>,
     require_tls_identity: bool,
+}
+
+/// Fluent builder for sandbox-wide secret defaults.
+#[derive(Default)]
+pub struct SecretsBuilder {
+    passthrough_hosts: Vec<HostPattern>,
+    violation_action: Option<SecretViolationAction>,
 }
 
 /// Fluent builder for a single durable [`DurableHeaderCredential`].
@@ -162,12 +199,14 @@ impl HttpBuilder {
 
     /// Enable readable HTTP denial responses. Enabled by default locally.
     pub fn deny_response(mut self, enabled: bool) -> Self {
+        self.explicit = true;
         self.config.deny_response = enabled;
         self
     }
 
     /// Choose the response format. Defaults to JSON.
     pub fn deny_response_format(mut self, format: HttpDenyResponseFormat) -> Self {
+        self.explicit = true;
         self.config.deny_response_format = format;
         self
     }
@@ -175,6 +214,7 @@ impl HttpBuilder {
     /// Set the legacy text message, substituting `{host}`. Ignored in JSON mode.
     /// Deprecated: prefer JSON mode and `network_deny_message` for new integrations.
     pub fn deny_message(mut self, message: impl Into<String>) -> Self {
+        self.explicit = true;
         self.config.deny_message = Some(message.into());
         self
     }
@@ -183,6 +223,7 @@ impl HttpBuilder {
     /// Requires `deny_response(true)` and JSON mode. An empty message preserves the code with an empty `message`;
     /// omission uses the default.
     pub fn network_deny_message(mut self, message: impl Into<String>) -> Self {
+        self.explicit = true;
         self.config.network_deny_message = Some(message.into());
         self
     }
@@ -190,6 +231,7 @@ impl HttpBuilder {
     /// Set the remedy text appended after the engine's facts sentence in JSON secret denials.
     /// Requires `deny_response(true)` and JSON mode; an empty message adds nothing.
     pub fn secret_deny_message(mut self, message: impl Into<String>) -> Self {
+        self.explicit = true;
         self.config.secret_deny_message = Some(message.into());
         self
     }
@@ -206,6 +248,12 @@ impl NetworkBuilder {
         Self {
             config: NetworkConfig::default(),
             errors: Vec::new(),
+            http_override: false,
+            secret_policy_override: true,
+            policy_fields: DNS_POLICY_FIELDS
+                .into_iter()
+                .chain(TLS_POLICY_FIELDS)
+                .collect(),
         }
     }
 
@@ -214,7 +262,44 @@ impl NetworkBuilder {
         Self {
             config,
             errors: Vec::new(),
+            http_override: true,
+            secret_policy_override: true,
+            policy_fields: DNS_POLICY_FIELDS
+                .into_iter()
+                .chain(TLS_POLICY_FIELDS)
+                .collect(),
         }
+    }
+
+    /// Seed SDK layering without treating inherited HTTP defaults as a caller override.
+    #[doc(hidden)]
+    pub fn from_inherited_config(config: NetworkConfig) -> Self {
+        Self {
+            config,
+            errors: Vec::new(),
+            http_override: false,
+            secret_policy_override: false,
+            policy_fields: BTreeSet::new(),
+        }
+    }
+
+    /// Whether this builder explicitly selected HTTP settings, including the default value.
+    #[doc(hidden)]
+    pub fn has_http_override(&self) -> bool {
+        self.http_override
+    }
+
+    /// Whether the enclosing secret policy was explicitly selected, even unchanged.
+    #[doc(hidden)]
+    pub fn has_secret_policy_override(&self) -> bool {
+        self.secret_policy_override
+    }
+
+    /// Policy fields selected explicitly by replacement or scalar setters.
+    /// Inherited values and additions to inherited lists do not establish missing history.
+    #[doc(hidden)]
+    pub fn explicit_policy_fields(&self) -> &BTreeSet<&'static str> {
+        &self.policy_fields
     }
 
     /// Enable or disable networking.
@@ -282,27 +367,39 @@ impl NetworkBuilder {
     /// )
     /// ```
     pub fn dns(mut self, f: impl FnOnce(DnsBuilder) -> DnsBuilder) -> Self {
-        self.config.dns = f(DnsBuilder::new()).build();
+        let builder = f(DnsBuilder::new());
+        self.policy_fields
+            .extend(builder.policy_fields.iter().copied());
+        self.config.dns = builder.build();
         self
     }
 
     /// Configure DNS starting from the current values instead of defaults.
     #[doc(hidden)]
     pub fn dns_overlay(mut self, f: impl FnOnce(DnsBuilder) -> DnsBuilder) -> Self {
-        self.config.dns = f(DnsBuilder::from_config(self.config.dns)).build();
+        let builder = f(DnsBuilder::from_config(self.config.dns));
+        self.policy_fields
+            .extend(builder.policy_fields.iter().copied());
+        self.config.dns = builder.build();
         self
     }
 
     /// Configure TLS interception via a closure.
     pub fn tls(mut self, f: impl FnOnce(TlsBuilder) -> TlsBuilder) -> Self {
-        self.config.tls = f(TlsBuilder::new()).build();
+        let builder = f(TlsBuilder::new());
+        self.policy_fields
+            .extend(builder.policy_fields.iter().copied());
+        self.config.tls = builder.build();
         self
     }
 
     /// Configure TLS interception starting from the current values instead of defaults.
     #[doc(hidden)]
     pub fn tls_overlay(mut self, f: impl FnOnce(TlsBuilder) -> TlsBuilder) -> Self {
-        self.config.tls = f(TlsBuilder::from_config(self.config.tls)).build();
+        let builder = f(TlsBuilder::from_config(self.config.tls));
+        self.policy_fields
+            .extend(builder.policy_fields.iter().copied());
+        self.config.tls = builder.build();
         self
     }
 
@@ -321,13 +418,35 @@ impl NetworkBuilder {
     ///     .allow("api.openai.com")
     /// )
     /// ```
-    pub fn secret(self, f: impl FnOnce(SecretBuilder) -> SecretBuilder) -> Self {
-        self.secret_entry(f(SecretBuilder::new()).build())
+    pub fn secret(mut self, f: impl FnOnce(SecretBuilder) -> SecretBuilder) -> Self {
+        match f(SecretBuilder::new()).build_at(self.config.secrets.secrets.len()) {
+            Ok(entry) => self.secret_entry(entry),
+            Err(error) => {
+                self.errors.push(error);
+                self
+            }
+        }
     }
 
     /// Add a materialized secret entry.
     pub fn secret_entry(mut self, entry: SecretEntry) -> Self {
         self.config.secrets.secrets.push(entry);
+        self
+    }
+
+    /// Configure sandbox-wide secret defaults.
+    pub fn secrets(mut self, f: impl FnOnce(SecretsBuilder) -> SecretsBuilder) -> Self {
+        let defaults = f(SecretsBuilder::default());
+        if !defaults.passthrough_hosts.is_empty() {
+            self.config
+                .secrets
+                .passthrough_hosts
+                .get_or_insert_with(Vec::new)
+                .extend(defaults.passthrough_hosts);
+        }
+        if let Some(action) = defaults.violation_action {
+            self = self.secret_violation_action(action);
+        }
         self
     }
 
@@ -435,6 +554,7 @@ impl NetworkBuilder {
     /// Set the default action for blocked secret placeholders.
     pub fn secret_violation_action(mut self, action: SecretViolationAction) -> Self {
         self.config.secrets.violation_action = action;
+        self.secret_policy_override = true;
         self
     }
 
@@ -538,10 +658,12 @@ impl NetworkBuilder {
 
     /// Configure HTTP responses to denied requests.
     pub fn http(mut self, configure: impl FnOnce(HttpBuilder) -> HttpBuilder) -> Self {
-        self.config.http = configure(HttpBuilder {
+        let http = configure(HttpBuilder {
             config: self.config.http,
-        })
-        .build();
+            explicit: false,
+        });
+        self.http_override |= http.explicit;
+        self.config.http = http.build();
         self
     }
 
@@ -610,6 +732,11 @@ impl NetworkBuilder {
             }
         }
         self.config.secrets.validate()?;
+        for entry in &mut self.config.secrets.secrets {
+            if let Some(SecretSource::File { path }) = &mut entry.source {
+                *path = super::host_file::resolve_file_secret_path(path);
+            }
+        }
         Ok(self.config)
     }
 }
@@ -619,16 +746,21 @@ impl DnsBuilder {
     pub fn new() -> Self {
         Self {
             config: DnsConfig::default(),
+            policy_fields: DNS_POLICY_FIELDS.into_iter().collect(),
         }
     }
 
     fn from_config(config: DnsConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            policy_fields: BTreeSet::new(),
+        }
     }
 
     /// Enable or disable DNS rebinding protection. Default: true.
     pub fn rebind_protection(mut self, enabled: bool) -> Self {
         self.config.rebind_protection = enabled;
+        self.policy_fields.insert("dns.rebind_protection");
         self
     }
 
@@ -644,12 +776,14 @@ impl DnsBuilder {
         I::Item: Into<Nameserver>,
     {
         self.config.nameservers = nameservers.into_iter().map(Into::into).collect();
+        self.policy_fields.insert("dns.nameservers");
         self
     }
 
     /// Set the per-DNS-query timeout in milliseconds. Default: 5000.
     pub fn query_timeout_ms(mut self, ms: u64) -> Self {
         self.config.query_timeout_ms = ms;
+        self.policy_fields.insert("dns.query_timeout_ms");
         self
     }
 
@@ -673,16 +807,21 @@ impl TlsBuilder {
                 enabled: true,
                 ..TlsConfig::default()
             },
+            policy_fields: TLS_POLICY_FIELDS.into_iter().collect(),
         }
     }
 
     fn from_config(config: TlsConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            policy_fields: BTreeSet::new(),
+        }
     }
 
     /// Enable or disable TLS interception while retaining the remaining TLS settings.
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.config.enabled = enabled;
+        self.policy_fields.insert("tls.enabled");
         self
     }
 
@@ -695,6 +834,7 @@ impl TlsBuilder {
     /// Enable or disable upstream server certificate verification.
     pub fn verify_upstream(mut self, verify: bool) -> Self {
         self.config.verify_upstream = verify;
+        self.policy_fields.insert("tls.verify_upstream");
         self
     }
 
@@ -716,12 +856,14 @@ impl TlsBuilder {
     /// Set the ports to intercept.
     pub fn intercepted_ports(mut self, ports: Vec<u16>) -> Self {
         self.config.intercepted_ports = ports;
+        self.policy_fields.insert("tls.intercepted_ports");
         self
     }
 
     /// Enable or disable QUIC blocking on intercepted ports.
     pub fn block_quic(mut self, block: bool) -> Self {
         self.config.block_quic_on_intercept = block;
+        self.policy_fields.insert("tls.block_quic_on_intercept");
         self
     }
 
@@ -757,12 +899,14 @@ impl TlsBuilder {
     /// Set a custom interception CA certificate PEM file path.
     pub fn intercept_ca_cert(mut self, path: impl Into<PathBuf>) -> Self {
         self.config.intercept_ca.cert_path = Some(path.into());
+        self.policy_fields.insert("tls.intercept_ca.cert_path");
         self
     }
 
     /// Set a custom interception CA private key PEM file path.
     pub fn intercept_ca_key(mut self, path: impl Into<PathBuf>) -> Self {
         self.config.intercept_ca.key_path = Some(path.into());
+        self.policy_fields.insert("tls.intercept_ca.key_path");
         self
     }
 
@@ -772,10 +916,37 @@ impl TlsBuilder {
     }
 }
 
+impl SecretsBuilder {
+    /// Set the default action for placeholders that cannot be substituted or passed through.
+    pub fn violation_action(mut self, action: SecretViolationAction) -> Self {
+        self.violation_action = Some(action);
+        self
+    }
+
+    /// Allow a host to receive unchanged secret placeholders by default.
+    ///
+    /// Exact hosts, `*.example.com`, and `*` are accepted. Repeated calls are
+    /// additive. An explicit per-secret blocking action overrides this default.
+    pub fn allow_placeholders_for(self, host: impl AsRef<str>) -> Self {
+        self.passthrough_hosts([host])
+    }
+
+    /// Add several hosts to the sandbox-wide placeholder passthrough list.
+    pub fn passthrough_hosts(mut self, hosts: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.passthrough_hosts.extend(
+            hosts
+                .into_iter()
+                .map(|host| HostPattern::parse(host.as_ref())),
+        );
+        self
+    }
+}
+
 impl SecretBuilder {
     /// Start building a secret.
     pub fn new() -> Self {
         Self {
+            error: None,
             env_var: None,
             value: None,
             source: None,
@@ -799,20 +970,21 @@ impl SecretBuilder {
 
     /// Set the secret value inline (mutually exclusive with [`source`](Self::source)).
     ///
-    /// Prefer [`source`](Self::source) for durable configs: an inline value is
-    /// persisted verbatim in the sandbox spec, whereas a source reference is
-    /// resolved host-side at spawn time and never stored at rest.
+    /// Prefer [`source`](Self::source) for durable local configs: an inline
+    /// value is persisted verbatim in the sandbox spec, whereas a local sandbox
+    /// keeps only the source reference.
     pub fn value(mut self, value: impl Into<String>) -> Self {
         self.value = Some(value.into());
         self
     }
 
-    /// Resolve the value from a host-side source reference at spawn time
+    /// Resolve the value from a host-side source reference
     /// (mutually exclusive with [`value`](Self::value)).
     ///
-    /// The durable config records only the reference; the plaintext is read
-    /// from the host environment when the sandbox starts, so it never lands
-    /// in the database.
+    /// A local sandbox config records only the reference, and the value is
+    /// read from the host environment when the sandbox starts. On microsandbox
+    /// cloud, the value is read from the caller's environment when the sandbox
+    /// is created and sent like a value set with [`value`](Self::value).
     pub fn source(mut self, source: SecretSource) -> Self {
         self.source = Some(source);
         self
@@ -837,17 +1009,19 @@ impl SecretBuilder {
 
     /// Add a host allowed to receive the substituted secret value.
     ///
-    /// On this host the placeholder is replaced in the enabled substitution
-    /// scopes; the same placeholder in a disabled scope is forwarded unchanged.
+    /// Once the secret's host and TLS identity checks pass, this host may also
+    /// receive unchanged placeholders outside enabled substitution locations.
     ///
     /// `*.example.com` matches the domain and its subdomains. Use
     /// [`allow_any_host_dangerous`](Self::allow_any_host_dangerous) for `*`.
     pub fn allow(mut self, host: impl AsRef<str>) -> Self {
         let host = host.as_ref();
-        assert!(
-            host != "*",
-            "SecretBuilder: use .allow_any_host_dangerous(true) for an explicit any-host secret"
-        );
+        if host == "*" {
+            self.error = Some(BuildError::InvalidSecretDeclaration(
+                "use .allow_any_host_dangerous(true) for an explicit any-host secret",
+            ));
+            return self;
+        }
         self.allowed_hosts.push(HostPattern::parse(host));
         self
     }
@@ -937,25 +1111,27 @@ impl SecretBuilder {
     /// Exactly one of [`value`](Self::value) or [`source`](Self::source) must
     /// be set. A source-backed entry carries an empty durable value; it is
     /// resolved host-side at spawn time.
-    ///
-    /// # Panics
-    /// Panics if `env` or at least one allowed host was not set, or if neither
-    /// (or both) of `value`/`source` was set.
-    pub fn build(self) -> SecretEntry {
-        let env_var = self.env_var.expect("SecretBuilder: .env() is required");
-        assert!(
-            self.value.is_some() ^ self.source.is_some(),
-            "SecretBuilder: exactly one of .value() or .source() is required"
-        );
-        assert!(
-            !self.allowed_hosts.is_empty(),
-            "SecretBuilder: at least one allowed host is required; use .allow_any_host_dangerous(true) for an explicit any-host secret"
-        );
+    pub fn build(self) -> Result<SecretEntry, BuildError> {
+        self.build_at(0)
+    }
+
+    fn build_at(self, index: usize) -> Result<SecretEntry, BuildError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        let env_var = self
+            .env_var
+            .ok_or(BuildError::InvalidSecretDeclaration(".env() is required"))?;
+        if self.value.is_some() == self.source.is_some() {
+            return Err(BuildError::InvalidSecretDeclaration(
+                "exactly one of .value() or .source() is required",
+            ));
+        }
         let placeholder = self
             .placeholder
             .unwrap_or_else(|| microsandbox_utils::secret::default_placeholder(&env_var));
 
-        SecretEntry {
+        let entry = SecretEntry {
             env_var,
             value: Zeroizing::new(self.value.unwrap_or_default()),
             source: self.source,
@@ -965,7 +1141,9 @@ impl SecretBuilder {
             passthrough_hosts: self.passthrough_hosts,
             violation_action: self.violation_action,
             require_tls_identity: self.require_tls_identity,
-        }
+        };
+        entry.validate(index)?;
+        Ok(entry)
     }
 }
 
@@ -1508,7 +1686,8 @@ mod tests {
             .allow_placeholder_for("api.anthropic.com")
             .allow_passthrough_for("*.anthropic.com")
             .violation_action(SecretViolationAction::BlockAndTerminate)
-            .build();
+            .build()
+            .unwrap();
 
         assert_eq!(
             secret.violation_action,
@@ -1524,12 +1703,37 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "SecretBuilder: at least one allowed host is required")]
+    fn secret_declaration_errors_reach_the_parent_builder() {
+        for secret in [
+            SecretBuilder::new().value("redacted").allow("example.com"),
+            SecretBuilder::new().env("TOKEN").allow("example.com"),
+            SecretBuilder::new()
+                .env("TOKEN")
+                .value("redacted")
+                .allow("*")
+                .allow("example.com"),
+        ] {
+            let error = NetworkBuilder::new()
+                .secret(|_| secret)
+                .build()
+                .unwrap_err();
+            assert!(matches!(error, BuildError::InvalidSecretDeclaration(_)));
+            assert!(!error.to_string().contains("redacted"));
+        }
+    }
+
+    #[test]
     fn secret_builder_rejects_empty_allowed_hosts() {
-        let _ = SecretBuilder::new()
+        let error = SecretBuilder::new()
             .env("TOKEN")
             .value("secret-value")
-            .build();
+            .build()
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("at least one allowed host is required")
+        );
     }
 
     #[test]
@@ -1540,7 +1744,8 @@ mod tests {
                 var: "HOST_API_KEY".into(),
             })
             .allow("api.example.com")
-            .build();
+            .build()
+            .unwrap();
 
         assert!(secret.value.is_empty());
         assert_eq!(
@@ -1556,16 +1761,21 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "exactly one of .value() or .source()")]
     fn secret_builder_rejects_both_value_and_source() {
-        let _ = SecretBuilder::new()
+        let error = SecretBuilder::new()
             .env("API_KEY")
             .value("inline")
             .source(SecretSource::Env {
                 var: "HOST_API_KEY".into(),
             })
             .allow("api.example.com")
-            .build();
+            .build()
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("exactly one of .value() or .source()")
+        );
     }
 
     #[test]

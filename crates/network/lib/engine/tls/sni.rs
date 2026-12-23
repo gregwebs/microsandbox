@@ -118,8 +118,6 @@ fn parse_sni_extension(data: &[u8], first_name_only: bool) -> Option<String> {
                 return None;
             }
             let name = String::from_utf8(name.to_vec()).ok()?;
-            // A control byte or whitespace in the SNI would let the guest smuggle
-            // framing into anything that echoes or logs the name; refuse it.
             if name
                 .bytes()
                 .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())

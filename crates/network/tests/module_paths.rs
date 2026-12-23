@@ -58,6 +58,7 @@ fn upstream_network_constructor_signature_is_pinned() {
         microsandbox_network::ResolvedNetworkConfig,
         u16,
         microsandbox_types::DeploymentProfile,
+        &microsandbox_network::network::MultiTenantConfig,
     ) -> Result<
         microsandbox_network::network::SmoltcpNetwork,
         microsandbox_network::network::NetworkInitError,

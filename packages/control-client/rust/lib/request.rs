@@ -5,11 +5,12 @@ use microsandbox_protocol::{
         BranchCreate, BranchResult, Capabilities, CheckpointCreate, CheckpointResult, ControlError,
         CpuState, CpuTarget, DiskCheckpointCreate, DiskCheckpointState, DiskCompact, Empty,
         MemoryState, MemoryTarget, NetworkPolicyReplace, NetworkPolicyResult, Pause, PauseState,
-        RootDiskGrow, RootDiskState, RuntimeCapabilities, SecretChange, SecretsResult,
+        RootDiskGrow, RootDiskState, RuntimeCapabilities, RuntimeCapabilitiesGenerationThree,
+        SecretChange, SecretsResult,
     },
     wire,
 };
-use microsandbox_protocol_client::{EncodedMessage, Message, Request};
+use microsandbox_protocol_client::{ClientError, EncodedMessage, ErrorKind, Message, Request};
 use microsandbox_utils::size::Mebibytes;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -80,9 +81,20 @@ pub struct CompactDisks(pub DiskCompact);
 #[derive(Debug, Clone)]
 pub struct ReplaceNetworkPolicy(pub NetworkPolicyReplace);
 
+/// Read the generation-three capability record, including policy update flags.
+#[derive(Debug, Clone)]
+pub struct GetRuntimeCapabilitiesGenerationThree;
+
 /// Capability-probed managed-job extension. No legacy mutation fallback exists.
 #[derive(Debug, Clone)]
 pub struct ManageJob(pub microsandbox_protocol::jobs::JobRequest);
+
+/// Capability-gated resize tracking; select support before sending this request.
+#[derive(Debug, Clone)]
+pub struct ManageResize(pub microsandbox_protocol::resize::ResizeRequest);
+/// Read support or update labels through the runtime-owned metadata extension.
+#[derive(Debug, Clone)]
+pub struct ManageLabels(pub microsandbox_protocol::labels::LabelsRequest);
 
 //--------------------------------------------------------------------------------------------------
 // Methods
@@ -119,6 +131,29 @@ impl UpdateSecrets {
 // Trait Implementations
 //--------------------------------------------------------------------------------------------------
 
+impl Request<ControlProtocol> for ManageResize {
+    type Response = microsandbox_protocol::resize::ResizeResponse;
+    type Error = ControlClientError;
+    fn message(&self) -> ControlClientResult<EncodedMessage> {
+        prepared(microsandbox_protocol::resize::RESIZE_REQUEST, &self.0)
+    }
+    fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
+        checked(response, 2, microsandbox_protocol::resize::RESIZE_RESPONSE)
+    }
+}
+
+impl CompatibleControlRequest for ManageResize {
+    fn min_generation(&self) -> u8 {
+        2
+    }
+    fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
+        Err(ControlClientError::UnsupportedMode)
+    }
+    fn decode_compatibility_json(&self, _reply: JsonReply) -> ControlClientResult<Self::Response> {
+        Err(ControlClientError::UnsupportedMode)
+    }
+}
+
 impl Request<ControlProtocol> for ManageJob {
     type Response = microsandbox_protocol::jobs::JobResponse;
     type Error = ControlClientError;
@@ -131,6 +166,29 @@ impl Request<ControlProtocol> for ManageJob {
 }
 
 impl CompatibleControlRequest for ManageJob {
+    fn min_generation(&self) -> u8 {
+        2
+    }
+    fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
+        Err(ControlClientError::UnsupportedMode)
+    }
+    fn decode_compatibility_json(&self, _reply: JsonReply) -> ControlClientResult<Self::Response> {
+        Err(ControlClientError::UnsupportedMode)
+    }
+}
+
+impl Request<ControlProtocol> for ManageLabels {
+    type Response = microsandbox_protocol::labels::LabelsResponse;
+    type Error = ControlClientError;
+    fn message(&self) -> ControlClientResult<EncodedMessage> {
+        prepared(microsandbox_protocol::labels::LABELS_REQUEST, &self.0)
+    }
+    fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
+        checked(response, 2, microsandbox_protocol::labels::LABELS_RESPONSE)
+    }
+}
+
+impl CompatibleControlRequest for ManageLabels {
     fn min_generation(&self) -> u8 {
         2
     }
@@ -318,7 +376,7 @@ impl Request<ControlProtocol> for ReplaceNetworkPolicy {
 
     fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
         // A replacement can never report the launch revision.
-        checked_with(response, 2, "control.network-policy.result", |bytes| {
+        checked_with(response, 3, "control.network-policy.result", |bytes| {
             let result = wire::decode_record::<NetworkPolicyResult>(bytes)?;
             if result.revision < 2 {
                 return Err(wire::WireError::InvalidRecord);
@@ -355,8 +413,13 @@ impl Request<ControlProtocol> for GetPauseState {
 }
 
 macro_rules! compatible_v2 {
-    ($request:ty, $json:expr, $decode:expr) => {
+    ($request:ty, $json:expr, $decode:expr $(, $configuration:expr, $storage:expr, $block:expr, $exec_limits:expr, $freeze:expr)?) => {
         impl CompatibleControlRequest for $request {
+            $(fn requires_configuration_capture(&self) -> bool { ($configuration)(self) }
+              fn requires_configuration_storage(&self) -> bool { ($storage)(self) }
+              fn requires_configuration_block_capacity(&self) -> bool { ($block)(self) }
+              fn requires_configuration_exec_limits(&self) -> bool { ($exec_limits)(self) }
+              fn requires_configuration_freeze_resources(&self) -> bool { ($freeze)(self) })?
             fn min_generation(&self) -> u8 {
                 2
             }
@@ -392,23 +455,69 @@ compatible_v2!(
 
 compatible_v2!(
     CreateCheckpoint,
-    |request: &CreateCheckpoint| serde_json::json!({
-        "op": "checkpoint_create",
-        "guest_flush": request.0.guest_flush,
-        "record_integrity": request.0.record_integrity,
-        "checkpoint_id": request.0.checkpoint_id,
-        "intent": request.0.intent,
-    }),
-    decode_checkpoint_json
+    |request: &CreateCheckpoint| {
+        let mut value = serde_json::json!({
+            "op": "checkpoint_create",
+            "guest_flush": request.0.guest_flush,
+            "record_integrity": request.0.record_integrity,
+            "checkpoint_id": request.0.checkpoint_id,
+            "intent": request.0.intent,
+        });
+        if let Some(retain) = request.0.retain_configuration {
+            value["retain_configuration"] = retain.into();
+        }
+        if let Some(block) = request.0.retain_configuration_block_capacity {
+            value["retain_configuration_block_capacity"] = block.into();
+        }
+        if let Some(limits) = request.0.retain_configuration_exec_limits {
+            value["retain_configuration_exec_limits"] = limits.into();
+        }
+        if let Some(freeze) = request.0.retain_configuration_freeze_resources {
+            value["retain_configuration_freeze_resources"] = freeze.into();
+        }
+        if let Some(storage) = request.0.retain_configuration_storage {
+            value["retain_configuration_storage"] = storage.into();
+        }
+        value
+    },
+    decode_checkpoint_json,
+    |request: &CreateCheckpoint| request.0.retain_configuration == Some(true),
+    |request: &CreateCheckpoint| request.0.retain_configuration_storage == Some(true),
+    |request: &CreateCheckpoint| request.0.retain_configuration_block_capacity == Some(true),
+    |request: &CreateCheckpoint| request.0.retain_configuration_exec_limits == Some(true),
+    |request: &CreateCheckpoint| request.0.retain_configuration_freeze_resources == Some(true)
 );
 compatible_v2!(
     CreateDiskCheckpoint,
-    |request: &CreateDiskCheckpoint| serde_json::json!({
-        "op": "disk_checkpoint_create",
-        "guest_flush": request.0.guest_flush,
-        "checkpoint_id": request.0.checkpoint_id,
-    }),
-    |reply| decode_json_field(reply, "disk_checkpoint")
+    |request: &CreateDiskCheckpoint| {
+        let mut value = serde_json::json!({
+            "op": "disk_checkpoint_create",
+            "guest_flush": request.0.guest_flush,
+            "checkpoint_id": request.0.checkpoint_id,
+        });
+        if let Some(retain) = request.0.retain_configuration {
+            value["retain_configuration"] = retain.into();
+        }
+        if let Some(block) = request.0.retain_configuration_block_capacity {
+            value["retain_configuration_block_capacity"] = block.into();
+        }
+        if let Some(limits) = request.0.retain_configuration_exec_limits {
+            value["retain_configuration_exec_limits"] = limits.into();
+        }
+        if let Some(freeze) = request.0.retain_configuration_freeze_resources {
+            value["retain_configuration_freeze_resources"] = freeze.into();
+        }
+        if let Some(storage) = request.0.retain_configuration_storage {
+            value["retain_configuration_storage"] = storage.into();
+        }
+        value
+    },
+    |reply| decode_json_field(reply, "disk_checkpoint"),
+    |request: &CreateDiskCheckpoint| request.0.retain_configuration == Some(true),
+    |request: &CreateDiskCheckpoint| request.0.retain_configuration_storage == Some(true),
+    |request: &CreateDiskCheckpoint| request.0.retain_configuration_block_capacity == Some(true),
+    |request: &CreateDiskCheckpoint| request.0.retain_configuration_exec_limits == Some(true),
+    |request: &CreateDiskCheckpoint| request.0.retain_configuration_freeze_resources == Some(true)
 );
 compatible_v2!(
     CreateBranch,
@@ -448,13 +557,53 @@ compatible_v2!(
     |reply| decode_json_field(reply, "compaction")
 );
 
-compatible_v2!(
-    ReplaceNetworkPolicy,
-    |request: &ReplaceNetworkPolicy| serde_json::json!({
-        "op": "network_policy_replace", "policy": request.0.policy,
-    }),
-    decode_network_policy_json
-);
+impl CompatibleControlRequest for ReplaceNetworkPolicy {
+    fn min_generation(&self) -> u8 {
+        3
+    }
+    fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
+        let mut value = serde_json::json!({
+            "op": "network_policy_replace", "policy": self.0.policy,
+        });
+        if let Some(hosts) = &self.0.placeholder_passthrough_hosts {
+            value["placeholder_passthrough_hosts"] = serde_json::json!(hosts);
+        }
+        Ok(Zeroizing::new(
+            serde_json::to_vec(&value).map_err(|_| ClientError::new(ErrorKind::Encode))?,
+        ))
+    }
+    fn decode_compatibility_json(&self, reply: JsonReply) -> ControlClientResult<Self::Response> {
+        decode_network_policy_json(reply)
+    }
+}
+
+impl Request<ControlProtocol> for GetRuntimeCapabilitiesGenerationThree {
+    type Response = RuntimeCapabilitiesGenerationThree;
+    type Error = ControlClientError;
+
+    fn message(&self) -> ControlClientResult<EncodedMessage> {
+        prepared("control.capabilities", &Empty {})
+    }
+
+    fn decode(&self, response: Message) -> ControlClientResult<Self::Response> {
+        checked(response, 3, "control.capabilities.result")
+    }
+}
+
+impl CompatibleControlRequest for GetRuntimeCapabilitiesGenerationThree {
+    fn min_generation(&self) -> u8 {
+        3
+    }
+    fn compatibility_json_bytes(&self) -> ControlClientResult<Zeroizing<Vec<u8>>> {
+        json_operation("capabilities")
+    }
+    fn decode_compatibility_json(&self, reply: JsonReply) -> ControlClientResult<Self::Response> {
+        reply.checked(|value| {
+            let capabilities = value.get("capabilities")?;
+            crate::json_reply::capabilities_generation_three(capabilities)
+        })
+    }
+}
 
 impl CompatibleControlRequest for ResumeRuntime {
     fn min_generation(&self) -> u8 {

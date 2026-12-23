@@ -5,11 +5,12 @@
 //! type the runtime creates from config, wires into the VM builder, and starts
 //! the networking stack.
 
-use std::net::{Ipv4Addr, Ipv6Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
+use if_addrs::{IfAddr, get_if_addrs};
 use ipnetwork::{Ipv4Network, Ipv6Network};
 use microsandbox_protocol::bootstrap::{
     BootstrapEnvVar, BootstrapIpv4, BootstrapIpv6, BootstrapNetwork,
@@ -17,10 +18,15 @@ use microsandbox_protocol::bootstrap::{
 use microsandbox_protocol::{ENV_HOST_ALIAS, ENV_NET, ENV_NET_IPV4, ENV_NET_IPV6};
 use microsandbox_types::{
     DeploymentProfile, NetworkRateLimitDirection, RateLimitConfigError, RateLimiterConfig,
+    SecretSource,
 };
 use msb_krun::backends::net::NetBackend;
 
-use crate::config::{ConnectionLimit, NetworkConfig, PortProtocol, ResolvedNetworkConfig};
+pub use crate::config::MultiTenantConfig;
+use crate::config::{
+    AutoPublishConfig, ConnectionLimit, IpFamilies, NetworkConfig, ResolvedNetworkConfig,
+};
+use crate::dns::Nameserver;
 use crate::engine::tls::state::{TlsState, TlsStateError};
 use crate::extensions::NetworkExtensions;
 use crate::netstack::{
@@ -30,7 +36,7 @@ use crate::netstack::{
 };
 use crate::policy::handle::NetworkPolicyHandle;
 use crate::policy::{NetworkPolicy, NetworkProfile};
-use crate::ports::publisher::PortCommand;
+use crate::ports::{BoundPublishedPorts, PortCommand, PublishedPortBindError};
 use crate::proxy::OutboundRouting;
 use crate::refusal::RefusalSink;
 use crate::secrets::credential::{ResolvedHeaderCredential, validate_resolved_header_credentials};
@@ -45,6 +51,17 @@ const DEFAULT_MULTI_TENANT_MAX_TCP_CONNECTIONS: NonZeroUsize = NonZeroUsize::new
 
 /// Default UDP cap for multi-tenant deployments; explicit settings override it.
 const DEFAULT_MULTI_TENANT_MAX_UDP_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(1024).unwrap();
+
+/// Public resolvers used by multi-tenant deployments unless the operator
+/// overrides them. Multi-tenant sandboxes never use the host's own resolvers,
+/// which may answer for private infrastructure names.
+const DEFAULT_MULTI_TENANT_NAMESERVERS: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+    IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
+];
+
+/// Port used for multi-tenant upstream resolvers.
+const MULTI_TENANT_DNS_PORT: u16 = 53;
 
 //--------------------------------------------------------------------------------------------------
 // Types
@@ -100,10 +117,14 @@ pub struct SmoltcpNetwork {
     outbound_routing: Arc<OutboundRouting>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Default)]
 struct HostRoutes {
     ipv4: bool,
     ipv6: bool,
+    host_ipv4: Vec<Ipv4Addr>,
+    host_ipv4_networks: Vec<Ipv4Network>,
+    host_ipv6: Vec<Ipv6Addr>,
+    host_ipv6_networks: Vec<Ipv6Network>,
 }
 
 /// Host-local integrations that are never part of serialized configuration.
@@ -114,7 +135,7 @@ struct HostRoutes {
 /// feature: these extras are orthogonal and all optional.
 #[derive(Default)]
 pub struct HostIntegrations {
-    /// Authorized-route request extension adapters (TLS interception).
+    /// Outbound-connection and authorized-request extension adapters.
     pub extensions: NetworkExtensions,
     /// Launch-only resolved header credentials; must match the durable
     /// definitions in `config.secrets.header_credentials` one-to-one.
@@ -172,6 +193,20 @@ pub enum NetworkInitError {
     #[error("invalid network rate limiter: at least one of egress or ingress is required")]
     EmptyNetworkRateLimiter,
 
+    /// The operator supplied an empty multi-tenant DNS resolver list.
+    #[error("multi-tenant nameserver list must not be empty")]
+    EmptyMultiTenantNameservers,
+    /// Configured auto-publish polling would busy-loop.
+    #[error(
+        "auto-publish poll interval {poll_interval_ms} ms is below the minimum of {minimum_ms} ms"
+    )]
+    InvalidAutoPublishPollInterval {
+        /// Configured interval.
+        poll_interval_ms: u64,
+        /// Required minimum.
+        minimum_ms: u64,
+    },
+
     /// A stored secret configuration failed validation.
     #[error("invalid network secret configuration: {source}")]
     InvalidSecretConfig {
@@ -179,6 +214,13 @@ pub enum NetworkInitError {
         #[source]
         source: microsandbox_types::SecretConfigError,
     },
+
+    /// Active request interception (`network.intercept`) is refused under the
+    /// multi-tenant profile. See [request interception](https://docs.microsandbox.dev/sandboxes/intercept).
+    #[error(
+        "multi-tenant deployment profile refuses active request interception (`network.intercept`); see /sandboxes/intercept"
+    )]
+    InterceptUnsupportedUnderMultiTenant,
 
     /// Header credentials were configured while networking is disabled.
     #[error("header credentials require networking to be enabled")]
@@ -199,6 +241,20 @@ pub enum NetworkInitError {
         /// The origin port that is not intercepted.
         port: u16,
     },
+}
+
+fn validate_auto_publish(config: &NetworkConfig) -> Result<(), NetworkInitError> {
+    let Some(auto_publish) = &config.auto_publish else {
+        return Ok(());
+    };
+    let minimum_ms = AutoPublishConfig::MIN_POLL_INTERVAL_MS;
+    if auto_publish.poll_interval_ms < minimum_ms {
+        return Err(NetworkInitError::InvalidAutoPublishPollInterval {
+            poll_interval_ms: auto_publish.poll_interval_ms,
+            minimum_ms,
+        });
+    }
+    Ok(())
 }
 
 /// Validate the launch-only resolved credentials against the durable
@@ -254,7 +310,7 @@ pub struct TerminationHandle {
     shared: Arc<SharedState>,
 }
 
-/// Read-only view of aggregate network byte counters.
+/// Read-only view of aggregate network counters.
 #[derive(Clone)]
 pub struct MetricsHandle {
     shared: Arc<SharedState>,
@@ -267,8 +323,15 @@ pub struct NetworkActivationHandle {
 }
 
 struct NetworkActivationGate {
-    active: Mutex<bool>,
+    state: Mutex<NetworkActivationState>,
     changed: Condvar,
+}
+
+#[derive(Default)]
+struct NetworkActivationState {
+    active: bool,
+    reserved: Option<(BoundPublishedPorts, tokio::runtime::Handle)>,
+    failure: Option<Arc<PublishedPortBindError>>,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -277,10 +340,85 @@ struct NetworkActivationGate {
 
 impl HostRoutes {
     fn detect() -> Self {
-        Self {
-            ipv4: host_has_ipv4_route(),
-            ipv6: host_has_ipv6_route(),
+        let IpFamilies { ipv4, ipv6 } = IpFamilies::host_routes();
+        let mut routes = Self {
+            ipv4,
+            ipv6,
+            ..Self::default()
+        };
+        let interfaces = match get_if_addrs() {
+            Ok(interfaces) => interfaces,
+            Err(_) => {
+                // Interface discovery is security-sensitive. If IPv6 routing
+                // exists but enumeration fails, fail closed for IPv6 policy
+                // classification rather than treating every destination as
+                // public.
+                if routes.ipv6 {
+                    routes.host_ipv6_networks.push(
+                        Ipv6Network::new(Ipv6Addr::UNSPECIFIED, 0)
+                            .expect("unspecified IPv6 /0 must be valid"),
+                    );
+                }
+                return routes;
+            }
+        };
+
+        for interface in interfaces {
+            match interface.addr {
+                IfAddr::V4(addr) => {
+                    routes.host_ipv4.push(addr.ip);
+                    if addr.prefixlen > 0
+                        && let Ok(network) = Ipv4Network::new(addr.ip, addr.prefixlen)
+                    {
+                        routes.host_ipv4_networks.push(network);
+                    }
+                }
+                IfAddr::V6(addr) => {
+                    routes.host_ipv6.push(addr.ip);
+                    // Most hosts advertise a /64 while cloud guests can expose
+                    // a /128 address with a wider on-link route. Use the
+                    // reported prefix when available and conservatively model
+                    // a /64 for that cloud form.
+                    let prefix_len = if addr.prefixlen == 128 {
+                        64
+                    } else {
+                        addr.prefixlen
+                    };
+                    if prefix_len > 0
+                        && let Ok(network) = Ipv6Network::new(addr.ip, prefix_len)
+                    {
+                        routes.host_ipv6_networks.push(network);
+                    }
+                }
+            }
         }
+
+        if routes.ipv6 && routes.host_ipv6_networks.is_empty() {
+            routes.host_ipv6_networks.push(
+                Ipv6Network::new(Ipv6Addr::UNSPECIFIED, 0)
+                    .expect("unspecified IPv6 /0 must be valid"),
+            );
+        }
+
+        routes
+    }
+}
+
+impl MultiTenantConfig {
+    /// Use the operator's resolver list, or the built-in public resolvers.
+    fn resolve_nameservers(&self) -> Result<Vec<Nameserver>, NetworkInitError> {
+        let addresses = self
+            .nameservers
+            .as_deref()
+            .unwrap_or(&DEFAULT_MULTI_TENANT_NAMESERVERS);
+        if addresses.is_empty() {
+            return Err(NetworkInitError::EmptyMultiTenantNameservers);
+        }
+
+        Ok(addresses
+            .iter()
+            .map(|ip| Nameserver::Addr(SocketAddr::new(*ip, MULTI_TENANT_DNS_PORT)))
+            .collect())
     }
 }
 
@@ -314,6 +452,9 @@ impl SmoltcpNetwork {
     /// remains separate and is intersected with the platform's public-network
     /// policy by the poll loop.
     ///
+    /// `multi_tenant` carries operator-owned settings. Default settings use
+    /// public DNS resolvers. These settings are ignored for `SingleTenant`.
+    ///
     /// # Errors
     ///
     /// Returns an error when the effective network configuration would allocate
@@ -322,11 +463,13 @@ impl SmoltcpNetwork {
         config: ResolvedNetworkConfig,
         slot: u16,
         deployment_profile: DeploymentProfile,
+        multi_tenant: &MultiTenantConfig,
     ) -> Result<Self, NetworkInitError> {
         Self::with_host(
             config,
             slot,
             deployment_profile,
+            multi_tenant,
             HostIntegrations::default(),
         )
     }
@@ -336,19 +479,30 @@ impl SmoltcpNetwork {
         config: ResolvedNetworkConfig,
         slot: u16,
         deployment_profile: DeploymentProfile,
+        multi_tenant: &MultiTenantConfig,
         host: HostIntegrations,
     ) -> Result<Self, NetworkInitError> {
-        Self::build(config, slot, deployment_profile, host, HostRoutes::detect())
+        Self::build(
+            config,
+            slot,
+            deployment_profile,
+            multi_tenant,
+            host,
+            HostRoutes::detect(),
+        )
     }
 
     fn build(
         mut config: ResolvedNetworkConfig,
         slot: u16,
         deployment_profile: DeploymentProfile,
-        host: HostIntegrations,
+        multi_tenant: &MultiTenantConfig,
+        mut host: HostIntegrations,
         host_routes: HostRoutes,
     ) -> Result<Self, NetworkInitError> {
-        enforce_deployment_profile(&mut config, deployment_profile);
+        enforce_deployment_profile(&mut config, deployment_profile, multi_tenant)?;
+        sanitize_host_integrations(deployment_profile, &mut host);
+        validate_auto_publish(config.config())?;
         // Capture the outbound proxy source exactly once, after profile
         // sanitization and explicit-proxy precedence make this startup eligible.
         let outbound_routing = Arc::new(OutboundRouting::capture(&config));
@@ -363,28 +517,24 @@ impl SmoltcpNetwork {
         let gateway_mac = derive_gateway_mac(slot);
         let mtu = config.interface.mtu.unwrap_or(1500);
 
-        // Preserve existing family selection, including IPv6-only TCP targets. If
-        // startup would leave the guest without any IP, supply the private addresses
-        // needed for published ports: TCP can bridge families and uses IPv4, while
-        // UDP needs the host bind's family. Neither requires an external host route.
-        let no_guest_address = !host_routes.ipv4
-            && !host_routes.ipv6
-            && config.interface.ipv4_address.is_none()
-            && config.interface.ipv6_address.is_none();
-        let published_ipv4 = no_guest_address
-            && config
+        let guest_families = IpFamilies {
+            ipv4: host_routes.ipv4,
+            ipv6: host_routes.ipv6,
+        }
+        .for_guest(
+            IpFamilies {
+                ipv4: config.interface.ipv4_address.is_some(),
+                ipv6: config.interface.ipv6_address.is_some(),
+            },
+            config
                 .ports
                 .iter()
-                .any(|port| port.protocol == PortProtocol::Tcp || port.host_bind.is_ipv4());
-        let published_ipv6 = no_guest_address
-            && config
-                .ports
-                .iter()
-                .any(|port| port.protocol == PortProtocol::Udp && port.host_bind.is_ipv6());
+                .map(|port| (port.host_bind, port.protocol)),
+        );
 
         let guest_ipv4 = match config.interface.ipv4_address {
             Some(address) => Some(address),
-            None if host_routes.ipv4 || published_ipv4 => Some(derive_guest_ipv4(
+            None if guest_families.ipv4 => Some(derive_guest_ipv4(
                 config
                     .interface
                     .ipv4_pool
@@ -396,7 +546,7 @@ impl SmoltcpNetwork {
         let gateway_ipv4 = guest_ipv4.map(gateway_from_guest_ipv4);
         let guest_ipv6 = match config.interface.ipv6_address {
             Some(address) => Some(address),
-            None if host_routes.ipv6 || published_ipv6 => Some(derive_guest_ipv6(
+            None if guest_families.ipv6 => Some(derive_guest_ipv6(
                 config
                     .interface
                     .ipv6_pool
@@ -407,9 +557,25 @@ impl SmoltcpNetwork {
         };
         let gateway_ipv6 = guest_ipv6.map(gateway_from_guest_ipv6);
 
+        let tcp_nagle = config.tcp_nagle.unwrap_or(false);
+        if tcp_nagle {
+            tracing::info!("Nagle enabled for guest-facing TCP relays");
+        }
+
         // Packet queue capacity is independent of the optional connection cap:
         // a large cap must not allocate a correspondingly large packet queue.
-        let shared = Arc::new(SharedState::new(DEFAULT_QUEUE_CAPACITY));
+        let shared = Arc::new(
+            SharedState::builder(DEFAULT_QUEUE_CAPACITY)
+                .tcp_nagle(tcp_nagle)
+                .build(),
+        );
+        shared.set_host_networks(
+            host_routes.host_ipv4.clone(),
+            host_routes.host_ipv4_networks.clone(),
+            host_routes.host_ipv6.clone(),
+            host_routes.host_ipv6_networks.clone(),
+        );
+
         shared.set_http_config(config.http.clone());
         if let Some(sink) = &host.refusals {
             shared.set_refusal_sink(Arc::clone(sink));
@@ -503,18 +669,17 @@ impl SmoltcpNetwork {
         })
     }
 
-    /// Hold network processing and published-port creation behind an explicit one-shot gate.
+    /// Defer packet processing and port forwarding until explicitly activated.
     ///
-    /// This must be selected before [`start`](Self::start). It is used by checkpoint restore so
-    /// ingress cannot reach the child until guest activation has completed. The gate is consumed
-    /// once at poll-thread startup and adds no checks to steady-state packet processing.
+    /// Select this before [`start`](Self::start). Startup still claims host ports immediately.
+    /// Activation replaces those sockets to discard traffic queued during restore.
     pub fn defer_activation(&mut self) -> NetworkActivationHandle {
         assert!(
             self.poll_handle.is_none(),
             "network activation can only be deferred before start"
         );
         let gate = Arc::new(NetworkActivationGate {
-            active: Mutex::new(false),
+            state: Mutex::new(NetworkActivationState::default()),
             changed: Condvar::new(),
         });
         self.activation_gate = Some(Arc::clone(&gate));
@@ -538,11 +703,18 @@ impl SmoltcpNetwork {
         }
     }
 
-    /// Start the smoltcp poll thread.
+    /// Claim published host ports and start the smoltcp poll thread.
     ///
     /// Must be called before VM boot. Requires a tokio runtime handle for
     /// spawning proxy tasks, DNS resolution, and published port listeners.
-    pub fn start(&mut self, tokio_handle: tokio::runtime::Handle) {
+    ///
+    /// # Errors
+    ///
+    /// Fails if a published host port cannot be claimed. No poll thread starts in that case.
+    pub fn start(
+        &mut self,
+        tokio_handle: tokio::runtime::Handle,
+    ) -> Result<(), PublishedPortBindError> {
         let shared = self.shared.clone();
         let poll_config = PollLoopConfig {
             gateway_mac: self.gateway_mac,
@@ -557,12 +729,33 @@ impl SmoltcpNetwork {
         let platform_policy = self.platform_policy.clone();
         let dns_config = config.dns.clone();
         let tls_state = self.tls_state.clone();
-        let published_ports = config.ports.clone();
+        let tcp_accept_queue_size = config.tcp_accept_queue_size.unwrap_or_default();
+        let published_ports = {
+            // Install reservations under the same lock used to activate them.
+            let mut activation = self
+                .activation_gate
+                .as_ref()
+                .map(|gate| gate.state.lock().unwrap());
+            let ports = BoundPublishedPorts::bind(
+                &config.ports,
+                tcp_accept_queue_size,
+                self.guest_ipv4,
+                self.guest_ipv6,
+                self.gateway_ipv4,
+                self.gateway_ipv6,
+                &tokio_handle,
+            )?;
+            if let Some(state) = activation.as_mut() {
+                state.reserved = Some((ports, tokio_handle.clone()));
+                None
+            } else {
+                Some(ports)
+            }
+        };
         let strict = config.strict;
         let max_tcp_connections = config.max_tcp_connections.and_then(ConnectionLimit::cap);
         let max_udp_connections = config.max_udp_connections;
         let max_inbound_tcp_connections = config.max_inbound_tcp_connections;
-        let tcp_accept_queue_size = config.tcp_accept_queue_size.unwrap_or_default();
         let secrets = self.secrets.clone();
         let activation_gate = self.activation_gate.take();
         let outbound_routing = Arc::clone(&self.outbound_routing);
@@ -573,9 +766,14 @@ impl SmoltcpNetwork {
             std::thread::Builder::new()
                 .name("smoltcp-poll".into())
                 .spawn(move || {
-                    if let Some(gate) = activation_gate {
-                        gate.wait();
-                    }
+                    let published_ports = if let Some(gate) = activation_gate {
+                        let Some(ports) = gate.wait() else {
+                            return;
+                        };
+                        ports
+                    } else {
+                        published_ports.expect("cold network owns its published ports")
+                    };
                     poll::smoltcp_poll_loop(
                         shared,
                         poll_config,
@@ -587,7 +785,6 @@ impl SmoltcpNetwork {
                         strict,
                         max_tcp_connections,
                         max_udp_connections,
-                        tcp_accept_queue_size,
                         max_inbound_tcp_connections,
                         tokio_handle,
                         secrets,
@@ -600,6 +797,8 @@ impl SmoltcpNetwork {
                 })
                 .expect("failed to spawn smoltcp poll thread"),
         );
+
+        Ok(())
     }
 
     /// Take the `NetBackend` for `VmBuilder::net()`. One-shot.
@@ -744,7 +943,7 @@ impl SmoltcpNetwork {
         }
     }
 
-    /// Create a handle for reading aggregate network byte counters.
+    /// Create a handle for reading aggregate network counters.
     pub fn metrics_handle(&self) -> MetricsHandle {
         MetricsHandle {
             shared: self.shared.clone(),
@@ -767,22 +966,44 @@ impl SmoltcpNetwork {
 }
 
 impl NetworkActivationHandle {
-    /// Release a deferred network exactly once. Repeated calls are harmless.
-    pub fn activate(&self) {
-        let mut active = self.gate.active.lock().unwrap();
-        if !*active {
-            *active = true;
-            self.gate.changed.notify_all();
+    /// Replace startup sockets and release a deferred network exactly once.
+    ///
+    /// # Errors
+    ///
+    /// If replacement fails, all reservations are released and later calls return
+    /// the same error. Traffic remains disabled.
+    pub fn activate(&self) -> Result<(), Arc<PublishedPortBindError>> {
+        let mut state = self.gate.state.lock().unwrap();
+        if let Some(error) = &state.failure {
+            return Err(Arc::clone(error));
         }
+        if state.active {
+            return Ok(());
+        }
+
+        if let Some((mut ports, runtime)) = state.reserved.take() {
+            if let Err(error) = ports.replace(&runtime) {
+                let error = Arc::new(error);
+                state.failure = Some(Arc::clone(&error));
+                self.gate.changed.notify_all();
+                return Err(error);
+            }
+            state.reserved = Some((ports, runtime));
+        }
+
+        state.active = true;
+        self.gate.changed.notify_all();
+        Ok(())
     }
 }
 
 impl NetworkActivationGate {
-    fn wait(&self) {
-        let mut active = self.active.lock().unwrap();
-        while !*active {
-            active = self.changed.wait(active).unwrap();
+    fn wait(&self) -> Option<BoundPublishedPorts> {
+        let mut state = self.state.lock().unwrap();
+        while !state.active && state.failure.is_none() {
+            state = self.changed.wait(state).unwrap();
         }
+        state.reserved.take().map(|(ports, _)| ports)
     }
 }
 
@@ -803,11 +1024,32 @@ impl MetricsHandle {
     pub fn rx_bytes(&self) -> u64 {
         self.shared.rx_bytes()
     }
+
+    /// Published TCP connections rejected by the bounded admission queue.
+    pub fn inbound_tcp_rejected(&self) -> u64 {
+        self.shared.inbound_tcp_rejected()
+    }
+
+    /// Outbound TCP connections rejected because this sandbox reached its active cap.
+    pub fn outbound_tcp_rejected(&self) -> u64 {
+        self.shared.outbound_tcp_rejected()
+    }
+
+    /// Outbound UDP sessions evicted because this sandbox reached its session cap.
+    pub fn outbound_udp_evicted(&self) -> u64 {
+        self.shared.outbound_udp_evicted()
+    }
 }
 
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
+
+fn sanitize_host_integrations(profile: DeploymentProfile, host: &mut HostIntegrations) {
+    if profile != DeploymentProfile::SingleTenant {
+        host.resolved_header_credentials.clear();
+    }
+}
 
 /// Apply the platform-owned configuration floor before network resources are created.
 ///
@@ -815,9 +1057,19 @@ impl MetricsHandle {
 /// the platform public-network policy and the tenant policy independently so a
 /// broad tenant allow can never outrank the platform floor, while a tenant deny
 /// still remains effective.
-fn enforce_deployment_profile(config: &mut ResolvedNetworkConfig, profile: DeploymentProfile) {
+///
+/// `multi_tenant` contains the operator-owned settings.
+fn enforce_deployment_profile(
+    config: &mut ResolvedNetworkConfig,
+    profile: DeploymentProfile,
+    multi_tenant: &MultiTenantConfig,
+) -> Result<(), NetworkInitError> {
     if profile == DeploymentProfile::SingleTenant {
-        return;
+        return Ok(());
+    }
+
+    if config.config().intercept.is_active() {
+        return Err(NetworkInitError::InterceptUnsupportedUnderMultiTenant);
     }
 
     config.clear_outbound_proxy();
@@ -845,14 +1097,30 @@ fn enforce_deployment_profile(config: &mut ResolvedNetworkConfig, profile: Deplo
     let trusted_host_cas = config.trust_host_cas;
     let had_outbound_proxy = config.outbound_proxy.is_some();
     let had_proxy_from_env = config.proxy_from_env;
+    let had_auto_publish = config.auto_publish.is_some();
+    let had_header_credentials = !config.secrets.header_credentials.is_empty();
+    let had_file_secrets = config
+        .secrets
+        .secrets
+        .iter()
+        .any(|entry| matches!(entry.source, Some(SecretSource::File { .. })));
     config.interface = Default::default();
     config.ports.clear();
-    config.dns.nameservers.clear();
+    config.dns.nameservers = multi_tenant.resolve_nameservers()?;
     config.dns.rebind_protection = true;
     config.trust_host_cas = false;
     // Clear ambient intent before discovery so a tenant never inherits the
     // server's host proxy settings.
     config.proxy_from_env = false;
+    // Tenant configuration cannot publish host ports implicitly, read host
+    // files, or inject host-resolved headers. Active interception is rejected
+    // before this point rather than silently removed.
+    config.auto_publish = None;
+    config.secrets.header_credentials.clear();
+    config
+        .secrets
+        .secrets
+        .retain(|entry| !matches!(entry.source, Some(SecretSource::File { .. })));
     if interface_overridden
         || had_published_ports
         || had_custom_nameservers
@@ -860,6 +1128,9 @@ fn enforce_deployment_profile(config: &mut ResolvedNetworkConfig, profile: Deplo
         || trusted_host_cas
         || had_outbound_proxy
         || had_proxy_from_env
+        || had_auto_publish
+        || had_header_credentials
+        || had_file_secrets
     {
         tracing::warn!(
             interface_overridden,
@@ -869,9 +1140,14 @@ fn enforce_deployment_profile(config: &mut ResolvedNetworkConfig, profile: Deplo
             trusted_host_cas,
             had_outbound_proxy,
             had_proxy_from_env,
+            had_auto_publish,
+            had_header_credentials,
+            had_file_secrets,
             "multi-tenant deployment profile overrode unsafe network configuration"
         );
     }
+
+    Ok(())
 }
 
 /// Derive a guest MAC address from the sandbox slot.
@@ -955,33 +1231,13 @@ fn format_mac(mac: [u8; 6]) -> String {
     )
 }
 
-/// Returns true if the host kernel can select an IPv4 route.
-///
-/// `UdpSocket::connect` performs a local routing-table lookup against the
-/// TEST-NET-1 (`192.0.2.1`) address; it does not send packets or wait on
-/// the network.
-fn host_has_ipv4_route() -> bool {
-    UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-        .and_then(|socket| socket.connect((Ipv4Addr::new(192, 0, 2, 1), 443)))
-        .is_ok()
-}
-
-/// Returns true if the host kernel can select an IPv6 route. Probes a
-/// `2001:db8::/32` documentation address via `UdpSocket::connect` (no packet
-/// is sent).
-fn host_has_ipv6_route() -> bool {
-    UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
-        .and_then(|socket| socket.connect((Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), 443)))
-        .is_ok()
-}
-
 //--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
 #[path = "network/test_support.rs"]
-mod test_support;
+pub(super) mod test_support;
 
 #[cfg(test)]
 #[path = "network/tcp_connect_tests.rs"]
@@ -993,21 +1249,43 @@ mod published_ports_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use microsandbox_types::{
+        HostPattern, InterceptConfig, InterceptRule, NetworkRefusal, RefusalSite, SecretEntry,
+        SecretSubstitution,
+    };
 
-    use microsandbox_types::{NetworkRefusal, RefusalSite};
+    use std::cell::Cell;
 
     use super::*;
     use crate::config::{EnvNetworkSecretResolver, NetworkConfig, PortProtocol, PublishedPort};
     use crate::dns::Nameserver;
     use crate::proxy::OutboundProxy;
-
     fn resolved(config: NetworkConfig) -> ResolvedNetworkConfig {
         config.resolve(&EnvNetworkSecretResolver).unwrap()
     }
 
+    #[test]
+    fn auto_publish_rejects_below_minimum_poll_interval() {
+        let mut config = NetworkConfig {
+            auto_publish: Some(AutoPublishConfig {
+                poll_interval_ms: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let error = validate_auto_publish(&config).unwrap_err();
+        assert!(error.to_string().contains("below the minimum"), "{error}");
+        config.auto_publish.as_mut().unwrap().poll_interval_ms =
+            AutoPublishConfig::MIN_POLL_INTERVAL_MS;
+        assert!(validate_auto_publish(&config).is_ok());
+    }
+
     fn routes(ipv4: bool, ipv6: bool) -> HostRoutes {
-        HostRoutes { ipv4, ipv6 }
+        HostRoutes {
+            ipv4,
+            ipv6,
+            ..HostRoutes::default()
+        }
     }
 
     #[test]
@@ -1019,6 +1297,7 @@ mod tests {
             resolved(source_config),
             7,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(true, true),
         )
@@ -1032,6 +1311,7 @@ mod tests {
                 resolved(config.clone()),
                 slot,
                 DeploymentProfile::SingleTenant,
+                &MultiTenantConfig::default(),
                 HostIntegrations::default(),
                 routes(true, true),
             )
@@ -1066,6 +1346,7 @@ mod tests {
             resolved(NetworkConfig::default()),
             8,
             DeploymentProfile::SingleTenant,
+            &crate::config::MultiTenantConfig::default(),
             HostIntegrations {
                 refusals: Some(Arc::clone(&sink)),
                 ..Default::default()
@@ -1083,6 +1364,7 @@ mod tests {
             resolved(NetworkConfig::default()),
             8,
             DeploymentProfile::SingleTenant,
+            &crate::config::MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(true, true),
         )
@@ -1097,6 +1379,7 @@ mod tests {
                 resolved(NetworkConfig::default()),
                 8,
                 DeploymentProfile::SingleTenant,
+                &MultiTenantConfig::default(),
                 HostIntegrations::default(),
                 routes(true, true),
             )
@@ -1114,6 +1397,7 @@ mod tests {
             resolved(NetworkConfig::default()),
             0,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(true, false),
         )
@@ -1122,7 +1406,7 @@ mod tests {
         let gate = Arc::clone(network.activation_gate.as_ref().unwrap());
         let (released_tx, released_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            gate.wait();
+            let _ = gate.wait();
             released_tx.send(()).unwrap();
         });
 
@@ -1132,7 +1416,7 @@ mod tests {
                 .is_err(),
             "deferred network became active before explicit release"
         );
-        handle.activate();
+        handle.activate().unwrap();
         released_rx
             .recv_timeout(std::time::Duration::from_secs(1))
             .unwrap();
@@ -1173,15 +1457,43 @@ mod tests {
         });
         config.max_tcp_connections = Some(ConnectionLimit::from(257));
         config.policy = NetworkPolicy::allow_all();
+        config.auto_publish = Some(AutoPublishConfig::default());
+        let (header_credential, resolved_header) = credential_definition_and_resolution(443);
+        config.secrets.header_credentials.push(header_credential);
+        config.secrets.secrets.push(SecretEntry {
+            env_var: "FILE_KEY".into(),
+            value: zeroize::Zeroizing::new(String::new()),
+            source: Some(SecretSource::File {
+                path: "/host/secret".into(),
+            }),
+            placeholder: "__FILE__".into(),
+            allowed_hosts: vec![HostPattern::Exact("api.example.com".into())],
+            substitution: SecretSubstitution::default(),
+            passthrough_hosts: Vec::new(),
+            violation_action: None,
+            require_tls_identity: true,
+        });
+        let mut host = HostIntegrations {
+            resolved_header_credentials: vec![resolved_header],
+            ..Default::default()
+        };
         let mut resolved = resolved(config);
 
-        enforce_deployment_profile(&mut resolved, DeploymentProfile::MultiTenant);
+        enforce_deployment_profile(
+            &mut resolved,
+            DeploymentProfile::MultiTenant,
+            &MultiTenantConfig::default(),
+        )
+        .unwrap();
         let config = resolved.config();
 
         assert!(config.interface.mac.is_none());
         assert!(config.interface.mtu.is_none());
         assert!(config.ports.is_empty());
-        assert!(config.dns.nameservers.is_empty());
+        assert_eq!(
+            config.dns.nameservers,
+            ["1.1.1.1:53".parse().unwrap(), "1.0.0.1:53".parse().unwrap()]
+        );
         assert!(config.dns.rebind_protection);
         assert!(!config.trust_host_cas);
         assert!(config.outbound_proxy.is_none());
@@ -1189,9 +1501,81 @@ mod tests {
         assert_eq!(config.max_tcp_connections, Some(ConnectionLimit::from(257)));
         assert!(resolved.config().outbound_proxy.is_none());
         assert!(resolved.outbound_proxy().is_none());
+        assert!(config.auto_publish.is_none());
+        assert!(config.secrets.header_credentials.is_empty());
+        assert!(config.secrets.secrets.is_empty());
+        sanitize_host_integrations(DeploymentProfile::MultiTenant, &mut host);
+        assert!(host.resolved_header_credentials.is_empty());
         // Tenant policy stays intact and is intersected with the platform
         // policy at evaluation time instead of being reordered or flattened.
         assert!(config.policy.default_egress.is_allow());
+    }
+
+    #[test]
+    fn multi_tenant_profile_refuses_active_interception() {
+        let config = NetworkConfig {
+            intercept: InterceptConfig {
+                rules: vec![InterceptRule {
+                    host: "api.example.com".into(),
+                    method: "GET".into(),
+                    path_prefix: "/".into(),
+                    dispatch_on_headers: false,
+                }],
+                hook: Some(vec!["/bin/true".into()]),
+                max_request_bytes: 1024,
+            },
+            ..Default::default()
+        };
+        let mut resolved = resolved(config);
+
+        let error = enforce_deployment_profile(
+            &mut resolved,
+            DeploymentProfile::MultiTenant,
+            &MultiTenantConfig::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            NetworkInitError::InterceptUnsupportedUnderMultiTenant
+        ));
+        assert!(resolved.config().intercept.is_active());
+    }
+
+    #[test]
+    fn multi_tenant_profile_uses_operator_nameservers() {
+        let operator = MultiTenantConfig {
+            nameservers: Some(vec![
+                "9.9.9.9".parse().unwrap(),
+                "2620:fe::fe".parse().unwrap(),
+            ]),
+        };
+        let mut config = NetworkConfig::default();
+        config.dns.nameservers = vec!["10.0.0.53".parse().unwrap()];
+        let mut config = resolved(config);
+
+        enforce_deployment_profile(&mut config, DeploymentProfile::MultiTenant, &operator).unwrap();
+
+        assert_eq!(
+            config.config().dns.nameservers,
+            vec![
+                "9.9.9.9:53".parse::<Nameserver>().unwrap(),
+                "[2620:fe::fe]:53".parse::<Nameserver>().unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn multi_tenant_nameservers_reject_an_empty_operator_list() {
+        let config = MultiTenantConfig {
+            nameservers: Some(vec![]),
+        };
+        let result = config.resolve_nameservers();
+
+        assert!(matches!(
+            result,
+            Err(NetworkInitError::EmptyMultiTenantNameservers)
+        ));
     }
 
     #[test]
@@ -1207,7 +1591,8 @@ mod tests {
                 let mut config = resolved(config);
                 // Exercise the serialized runtime launch boundary as well.
                 config = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
-                enforce_deployment_profile(&mut config, profile);
+                enforce_deployment_profile(&mut config, profile, &MultiTenantConfig::default())
+                    .unwrap();
                 let expected = requested
                     .or(match profile {
                         DeploymentProfile::SingleTenant => None,
@@ -1222,7 +1607,8 @@ mod tests {
                     expected
                 );
                 // Applying the profile again must preserve the resolved value.
-                enforce_deployment_profile(&mut config, profile);
+                enforce_deployment_profile(&mut config, profile, &MultiTenantConfig::default())
+                    .unwrap();
                 assert_eq!(
                     config
                         .config()
@@ -1252,9 +1638,11 @@ mod tests {
                         DeploymentProfile::MultiTenant => Some(1024),
                     })
                     .map(ConnectionLimit::from);
-                enforce_deployment_profile(&mut config, profile);
+                enforce_deployment_profile(&mut config, profile, &MultiTenantConfig::default())
+                    .unwrap();
                 assert_eq!(config.config().max_udp_connections, expected);
-                enforce_deployment_profile(&mut config, profile);
+                enforce_deployment_profile(&mut config, profile, &MultiTenantConfig::default())
+                    .unwrap();
                 assert_eq!(config.config().max_udp_connections, expected);
             }
         }
@@ -1265,6 +1653,7 @@ mod tests {
         let mut config = NetworkConfig::default();
         config.interface.mtu = Some(9000);
         config.dns.rebind_protection = false;
+        config.dns.nameservers = vec!["dns.example:5353".parse().unwrap()];
         config.trust_host_cas = true;
         config.outbound_proxy = Some(OutboundProxy::Socks5 {
             address: "127.0.0.1:1080".parse().unwrap(),
@@ -1272,11 +1661,19 @@ mod tests {
         });
 
         let mut resolved = resolved(config);
-        enforce_deployment_profile(&mut resolved, DeploymentProfile::SingleTenant);
+        let operator = MultiTenantConfig {
+            nameservers: Some(vec!["9.9.9.9".parse().unwrap()]),
+        };
+        enforce_deployment_profile(&mut resolved, DeploymentProfile::SingleTenant, &operator)
+            .unwrap();
         let config = resolved.config();
 
         assert_eq!(config.interface.mtu, Some(9000));
         assert!(!config.dns.rebind_protection);
+        assert_eq!(
+            config.dns.nameservers,
+            ["dns.example:5353".parse::<Nameserver>().unwrap()]
+        );
         assert!(config.trust_host_cas);
         assert!(config.outbound_proxy.is_some());
     }
@@ -1310,7 +1707,12 @@ mod tests {
             proxy_from_env: true,
             ..Default::default()
         });
-        enforce_deployment_profile(&mut multi_tenant, DeploymentProfile::MultiTenant);
+        enforce_deployment_profile(
+            &mut multi_tenant,
+            DeploymentProfile::MultiTenant,
+            &MultiTenantConfig::default(),
+        )
+        .unwrap();
         assert!(!multi_tenant.config().proxy_from_env);
         assert_eq!(count_calls(&multi_tenant), 0);
     }
@@ -1425,6 +1827,7 @@ mod tests {
             resolved(NetworkConfig::default()),
             0,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(true, false),
         )
@@ -1446,6 +1849,7 @@ mod tests {
             resolved(NetworkConfig::default()),
             0,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(true, true),
         )
@@ -1466,6 +1870,7 @@ mod tests {
             resolved(NetworkConfig::default()),
             0,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(true, false),
         )
@@ -1481,6 +1886,7 @@ mod tests {
             resolved(NetworkConfig::default()),
             0,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(false, true),
         )
@@ -1501,6 +1907,7 @@ mod tests {
             resolved(config),
             0,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(true, false),
         )
@@ -1592,6 +1999,7 @@ mod tests {
                 resolved(config),
                 7,
                 profile,
+                &MultiTenantConfig::default(),
                 HostIntegrations::default(),
                 host_routes,
             )
@@ -1618,6 +2026,7 @@ mod tests {
             resolved(NetworkConfig::default()),
             0,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(false, false),
         )
@@ -1635,6 +2044,7 @@ mod tests {
             resolved(NetworkConfig::default()),
             7,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(true, true),
         )
@@ -1656,6 +2066,7 @@ mod tests {
             resolved(NetworkConfig::default()),
             0,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(false, false),
         )
@@ -1677,6 +2088,7 @@ mod tests {
                 resolved(config),
                 0,
                 DeploymentProfile::MultiTenant,
+                &MultiTenantConfig::default(),
                 HostIntegrations::default(),
                 routes(true, false),
             );
@@ -1704,6 +2116,7 @@ mod tests {
             resolved(config),
             0,
             DeploymentProfile::SingleTenant,
+            &MultiTenantConfig::default(),
             HostIntegrations::default(),
             routes(true, false),
         ) {
@@ -1787,7 +2200,7 @@ mod tests {
 
         let mut no_network = NetworkConfig {
             enabled: false,
-            ..NetworkConfig::default()
+            ..Default::default()
         };
         no_network
             .secrets
@@ -1799,13 +2212,8 @@ mod tests {
             NetworkInitError::HeaderCredentialRequiresNetwork
         ));
 
-        let mut no_tls = NetworkConfig {
-            tls: microsandbox_types::TlsConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            ..NetworkConfig::default()
-        };
+        let mut no_tls = NetworkConfig::default();
+        no_tls.tls.enabled = false;
         no_tls.secrets.header_credentials.push(definition);
         assert!(matches!(
             validate_launch_header_credentials(&no_tls, &[resolved]).unwrap_err(),

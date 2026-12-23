@@ -43,7 +43,7 @@ use microsandbox_protocol::network::{
 use tokio::io::{AsyncReadExt, BufReader};
 use tokio::net::{TcpListener, UnixStream};
 use tokio::sync::mpsc::UnboundedSender;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 
 //--------------------------------------------------------------------------------------------------
 // Constants
@@ -57,6 +57,15 @@ const INITIAL_RESTART_BACKOFF: Duration = Duration::from_millis(100);
 /// Ceiling on the supervisor's exponential backoff between
 /// `run()` restarts.
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Upper bound on one guest `/proc/net/tcp{,6}` maintenance read.
+const PROC_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Largest guest proc file accepted before closing and reconnecting.
+const MAX_PROC_READ_BYTES: usize = 1024 * 1024;
+
+/// Host listeners mirrored for one sandbox at a time.
+const MAX_MIRRORED_PORTS: usize = 1024;
 
 /// Reserved broadcast id (re-export of the protocol constant) that
 /// the IdCounter must never emit — a request id colliding with the
@@ -262,6 +271,7 @@ pub fn spawn(
                 &*event_broadcast,
                 &mut active,
                 &explicit_guest_ports,
+                &mut backoff,
             )
             .await
             {
@@ -290,7 +300,13 @@ fn is_stream_error(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
     matches!(
         e.kind(),
-        BrokenPipe | UnexpectedEof | ConnectionReset | ConnectionAborted | NotConnected | WriteZero
+        BrokenPipe
+            | UnexpectedEof
+            | ConnectionReset
+            | ConnectionAborted
+            | NotConnected
+            | WriteZero
+            | TimedOut
     )
 }
 
@@ -305,6 +321,7 @@ async fn run(
     broadcast: &dyn EventBroadcast,
     active: &mut HashMap<u16, ActiveMapping>,
     explicit_guest_ports: &HashSet<u16>,
+    backoff: &mut Duration,
 ) -> std::io::Result<()> {
     // Connect a loopback client to the relay and consume the handshake it
     // sends to every client before the Ready frame:
@@ -331,27 +348,29 @@ async fn run(
     debug_assert_eq!(ready.t, MessageType::Ready);
     drop(read_half_tmp);
 
-    // Auto-publish is a generation-11 feature: `LoopbackForward` and
-    // `core.port.event` do not exist before it. Against an upstream
-    // generation-10 agentd, a pre-sync fork agentd advertising generation 10,
-    // or any older build, stay inert rather than erroring per port — the host
-    // cannot deliver the events and the request would be refused locally
-    // anyway. Logged once; the supervisor treats `Ok(())` as a clean stop and
-    // does not reconnect.
-    if ready.v < MessageType::LoopbackForward.min_protocol_version() {
+    // Auto-publish requires generation 14: internal maintenance FS requests
+    // use `core.fs.maintenance` so polling does not refresh the guest idle
+    // timer. Stay inert against older guests rather than erroring per port or
+    // keeping them alive with ordinary FS requests. Logged once; the supervisor
+    // treats `Ok(())` as a clean stop and does not reconnect.
+    if ready.v < MessageType::FsMaintenance.min_protocol_version() {
         tracing::info!(
             guest_generation = ready.v,
-            required = MessageType::LoopbackForward.min_protocol_version(),
-            "auto-publish: guest predates the feature; staying inert"
+            required = MessageType::FsMaintenance.min_protocol_version(),
+            "auto-publish: guest predates generation 14; staying inert"
         );
         return Ok(());
     }
-
     let (mut read_half, mut write_half) = stream.into_split();
     let mut buf_read = BufReader::new(&mut read_half);
 
     let host_bind: IpAddr = cfg.host_bind;
-    let poll = Duration::from_millis(cfg.poll_interval_ms);
+    // The network builder rejects values below the minimum; clamp again so a
+    // runtime-only or restored config can never enter a busy loop.
+    let poll = Duration::from_millis(
+        cfg.poll_interval_ms
+            .max(AutoPublishConfig::MIN_POLL_INTERVAL_MS),
+    );
 
     // ID counter confined to our assigned slot `[id_min, id_max)`. IdCounter
     // also clamps away from `PORT_EVENT_BROADCAST_ID` so we can't collide with
@@ -361,7 +380,7 @@ async fn run(
     loop {
         sleep(poll).await;
 
-        let tcp4 = match read_proc(
+        let tcp4 = match read_proc_bounded(
             "/proc/net/tcp",
             &mut next_req_id,
             &mut write_half,
@@ -372,7 +391,7 @@ async fn run(
             Ok(s) => s,
             // Stream-level errors → bubble up to the supervisor so
             // it reconnects. App-level errors (agentd refused the
-            // FsRequest, transient procfs glitch, CBOR decode bug)
+            // FsMaintenance request, transient procfs glitch, CBOR decode bug)
             // → log and try next poll on the same connection.
             Err(e) if is_stream_error(&e) => return Err(e),
             Err(e) => {
@@ -380,7 +399,10 @@ async fn run(
                 continue;
             }
         };
-        let tcp6 = match read_proc(
+        // A completed poll proves the connection is healthy; start future
+        // reconnects from the initial delay again.
+        *backoff = INITIAL_RESTART_BACKOFF;
+        let tcp6 = match read_proc_bounded(
             "/proc/net/tcp6",
             &mut next_req_id,
             &mut write_half,
@@ -452,11 +474,20 @@ async fn run(
 
         // ADD: ports newly listening that we haven't mirrored yet
         // (including ones torn down above by the RECONCILE pass).
-        let new_ports: Vec<(u16, WantedFamily)> = wanted
+        let available = MAX_MIRRORED_PORTS.saturating_sub(active.len());
+        let mut new_ports: Vec<(u16, WantedFamily)> = wanted
             .iter()
             .filter(|(p, _)| !active.contains_key(p))
             .map(|(p, wf)| (*p, *wf))
             .collect();
+        if new_ports.len() > available {
+            tracing::warn!(
+                guest_ports = new_ports.len(),
+                available,
+                "auto-publish: mirrored-port cap reached; ignoring excess guest listeners",
+            );
+            new_ports.truncate(available);
+        }
         for (guest_port, family) in new_ports {
             // For loopback-only guest LISTENs we need agentd to
             // bring up an in-guest forwarder. Two addresses matter:
@@ -656,6 +687,31 @@ async fn connect_with_retry(path: &PathBuf) -> std::io::Result<UnixStream> {
     UnixStream::connect(path).await
 }
 
+async fn read_proc_bounded(
+    path: &str,
+    next_req_id: &mut IdCounter,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    read_half: &mut BufReader<&mut tokio::net::unix::OwnedReadHalf>,
+) -> std::io::Result<String> {
+    read_proc_with_timeout(path, next_req_id, write_half, read_half, PROC_READ_TIMEOUT).await
+}
+
+async fn read_proc_with_timeout(
+    path: &str,
+    next_req_id: &mut IdCounter,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    read_half: &mut BufReader<&mut tokio::net::unix::OwnedReadHalf>,
+    limit: Duration,
+) -> std::io::Result<String> {
+    match timeout(limit, read_proc(path, next_req_id, write_half, read_half)).await {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("auto-publish: timed out reading {path}"),
+        )),
+    }
+}
+
 async fn read_proc(
     path: &str,
     next_req_id: &mut IdCounter,
@@ -682,9 +738,8 @@ async fn read_proc(
             },
         },
     };
-    let mut msg =
-        Message::with_payload(MessageType::FsRequest, open_id, &open_req).map_err(io_err)?;
-    msg.maintenance = true;
+    let msg =
+        Message::with_payload(MessageType::FsMaintenance, open_id, &open_req).map_err(io_err)?;
     write_message(write_half, &msg)
         .await
         .map_err(protocol_err)?;
@@ -716,9 +771,8 @@ async fn read_proc(
             len: None,
         },
     };
-    let mut msg =
-        Message::with_payload(MessageType::FsRequest, read_id, &read_req).map_err(io_err)?;
-    msg.maintenance = true;
+    let msg =
+        Message::with_payload(MessageType::FsMaintenance, read_id, &read_req).map_err(io_err)?;
     write_message(write_half, &msg)
         .await
         .map_err(protocol_err)?;
@@ -733,6 +787,12 @@ async fn read_proc(
         match msg.t {
             MessageType::FsData => {
                 let chunk: FsData = msg.payload().map_err(io_err)?;
+                if out.len().saturating_add(chunk.data.len()) > MAX_PROC_READ_BYTES {
+                    read_err = Some(format!(
+                        "proc file exceeds {MAX_PROC_READ_BYTES} byte bound"
+                    ));
+                    break;
+                }
                 out.extend_from_slice(&chunk.data);
             }
             MessageType::FsResponse => {
@@ -752,8 +812,7 @@ async fn read_proc(
         bulk: None,
         op: FsOp::CloseHandle { handle },
     };
-    if let Ok(mut msg) = Message::with_payload(MessageType::FsRequest, close_id, &close_req) {
-        msg.maintenance = true;
+    if let Ok(msg) = Message::with_payload(MessageType::FsMaintenance, close_id, &close_req) {
         let _ = write_message(write_half, &msg).await;
         loop {
             match read_message(read_half).await {
@@ -811,6 +870,46 @@ async fn send_loopback_cancel(
 }
 
 async fn send_loopback_req<T: serde::Serialize>(
+    msg_type: MessageType,
+    payload: &T,
+    next_req_id: &mut IdCounter,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    read_half: &mut BufReader<&mut tokio::net::unix::OwnedReadHalf>,
+) -> std::io::Result<()> {
+    send_loopback_req_with_timeout(
+        msg_type,
+        payload,
+        next_req_id,
+        write_half,
+        read_half,
+        PROC_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn send_loopback_req_with_timeout<T: serde::Serialize>(
+    msg_type: MessageType,
+    payload: &T,
+    next_req_id: &mut IdCounter,
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    read_half: &mut BufReader<&mut tokio::net::unix::OwnedReadHalf>,
+    limit: Duration,
+) -> std::io::Result<()> {
+    match timeout(
+        limit,
+        send_loopback_req_inner(msg_type, payload, next_req_id, write_half, read_half),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "auto-publish: timed out waiting for loopback reply",
+        )),
+    }
+}
+
+async fn send_loopback_req_inner<T: serde::Serialize>(
     msg_type: MessageType,
     payload: &T,
     next_req_id: &mut IdCounter,
@@ -933,6 +1032,46 @@ fn exclude_explicit_ports(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn proc_read_is_bounded_by_deadline() {
+        let (client, _server) = tokio::net::UnixStream::pair().unwrap();
+        let (mut reader, mut writer) = client.into_split();
+        let mut buffered = BufReader::new(&mut reader);
+        let mut ids = IdCounter::new(1, 100);
+        let error = read_proc_with_timeout(
+            "/proc/net/tcp",
+            &mut ids,
+            &mut writer,
+            &mut buffered,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(is_stream_error(&error));
+    }
+
+    #[tokio::test]
+    async fn loopback_request_is_bounded_by_deadline() {
+        let (client, _server) = tokio::net::UnixStream::pair().unwrap();
+        let (mut reader, mut writer) = client.into_split();
+        let mut buffered = BufReader::new(&mut reader);
+        let mut ids = IdCounter::new(1, 100);
+        let req = LoopbackForwardCancelReq { port: 8080 };
+        let error = send_loopback_req_with_timeout(
+            MessageType::LoopbackForwardCancel,
+            &req,
+            &mut ids,
+            &mut writer,
+            &mut buffered,
+            Duration::from_millis(20),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(is_stream_error(&error));
+    }
 
     #[test]
     fn collapse_marks_v4_loopback() {

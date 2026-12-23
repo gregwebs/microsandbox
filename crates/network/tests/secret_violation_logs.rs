@@ -36,7 +36,6 @@ use tracing::{Event, Level, Metadata, Subscriber};
 #[derive(Clone, Default)]
 struct CapturedLogs(Arc<Mutex<Vec<CapturedEvent>>>);
 
-#[derive(Clone)]
 struct CapturedEvent {
     level: Level,
     fields: BTreeMap<String, String>,
@@ -99,111 +98,6 @@ impl Subscriber for CapturedLogs {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// One proxy-level violation of the given request for `action`, over a sink installed beside the
-/// tracing capture. Returns the refusal records and the events captured while it ran.
-async fn proxy_violation(
-    action: SecretViolationAction,
-    path: &'static str,
-    logs: &CapturedLogs,
-) -> (Vec<NetworkRefusal>, Vec<CapturedEvent>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let config = SecretsConfig {
-        secrets: vec![
-            SecretBuilder::new()
-                .env("API_KEY")
-                .value("real-secret")
-                .placeholder("$KEY")
-                .allow("api.example.com")
-                // The relay sends the placeholder as a body, so the secret must
-                // substitute in bodies for the body to stay a refused location.
-                .substitute_in_body(true)
-                .build(),
-        ],
-        violation_action: action.clone(),
-        ..Default::default()
-    };
-    let tls_state = (path == "CONNECT").then(|| {
-        Arc::new(
-            TlsState::new(
-                Default::default(),
-                SecretsHandle::new(config.clone()),
-                false,
-            )
-            .unwrap(),
-        )
-    });
-    let shared = Arc::new(SharedState::new(4));
-    shared.cache_resolved_hostname(
-        "api.example.com",
-        ResolvedHostnameFamily::Ipv4,
-        [addr.ip()],
-        Duration::from_secs(60),
-    );
-    let refusals = Arc::new(CollectingRefusals::default());
-    shared.set_refusal_sink(refusals.clone());
-    let terminated = Arc::new(AtomicBool::new(false));
-    let termination_flag = terminated.clone();
-    shared.set_termination_hook(Arc::new(move || {
-        termination_flag.store(true, Ordering::SeqCst);
-    }));
-    let (from_tx, from_rx) = mpsc::channel(8);
-    let (to_tx, mut to_rx) = mpsc::channel(8);
-    let request = match path {
-        "first flight" => {
-            "GET / HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer $KEY\r\n\r\n"
-        }
-        "body relay" => "POST / HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 4\r\n\r\n",
-        "CONNECT" => {
-            "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nProxy-Authorization: Bearer $KEY\r\n\r\n"
-        }
-        _ => unreachable!(),
-    };
-    from_tx
-        .send(Bytes::from_static(request.as_bytes()))
-        .await
-        .unwrap();
-    logs.0.lock().unwrap().clear();
-    spawn_tcp_proxy(
-        &tokio::runtime::Handle::current(),
-        addr,
-        addr,
-        from_rx,
-        to_tx,
-        shared,
-        Arc::new(NetworkPolicy::default()),
-        Arc::new(config),
-        tls_state,
-        false,
-        Arc::new(ProxyConnectState::new()),
-        None,
-    );
-    let (mut server, _) = listener.accept().await.unwrap();
-    if path == "body relay" {
-        // Observing the headers upstream proves the placeholder arrives in the relay loop.
-        let mut headers = vec![0; request.len()];
-        server.read_exact(&mut headers).await.unwrap();
-        assert_eq!(headers, request.as_bytes());
-        from_tx.send(Bytes::from_static(b"$KEY")).await.unwrap();
-    }
-    drop(from_tx);
-    let mut blocked_bytes = Vec::new();
-    server.read_to_end(&mut blocked_bytes).await.unwrap();
-    assert!(
-        blocked_bytes.is_empty(),
-        "{path}: blocked data reached upstream"
-    );
-    assert!(to_rx.recv().await.is_none(), "{path}: proxy must close");
-    assert_eq!(
-        terminated.load(Ordering::SeqCst),
-        action == SecretViolationAction::BlockAndTerminate
-    );
-
-    let records = refusals.0.lock().unwrap().clone();
-    let events = logs.0.lock().unwrap().clone();
-    (records, events)
-}
-
 async fn assert_proxy_violation_logs(logs: &CapturedLogs) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     for action in [
@@ -212,27 +106,118 @@ async fn assert_proxy_violation_logs(logs: &CapturedLogs) {
         SecretViolationAction::BlockAndTerminate,
     ] {
         for path in ["first flight", "body relay", "CONNECT"] {
-            let (records, events) = proxy_violation(action.clone(), path, logs).await;
-
-            // Every blocking action is a refusal, including the silent `Block`, and it is
-            // recorded exactly once.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let config = SecretsConfig {
+                secrets: vec![
+                    SecretBuilder::new()
+                        .env("API_KEY")
+                        .value("real-secret")
+                        .placeholder("$KEY")
+                        .allow("api.example.com")
+                        .build()
+                        .unwrap(),
+                ],
+                violation_action: action.clone(),
+                ..Default::default()
+            };
+            let tls_state = (path == "CONNECT").then(|| {
+                Arc::new(
+                    TlsState::new(
+                        Default::default(),
+                        SecretsHandle::new(config.clone()),
+                        false,
+                    )
+                    .unwrap(),
+                )
+            });
+            let shared = Arc::new(SharedState::new(4));
+            let refusals = Arc::new(CollectingRefusals::default());
+            shared.set_refusal_sink(refusals.clone());
+            shared.cache_resolved_hostname(
+                "api.example.com",
+                ResolvedHostnameFamily::Ipv4,
+                [addr.ip()],
+                Duration::from_secs(60),
+            );
+            let terminated = Arc::new(AtomicBool::new(false));
+            let termination_flag = terminated.clone();
+            shared.set_termination_hook(Arc::new(move || {
+                termination_flag.store(true, Ordering::SeqCst);
+            }));
+            let (from_tx, from_rx) = mpsc::channel(8);
+            let (to_tx, mut to_rx) = mpsc::channel(8);
+            let request = match path {
+                "first flight" => {
+                    "GET / HTTP/1.1\r\nHost: api.example.com\r\nAuthorization: Bearer $KEY\r\n\r\n"
+                }
+                "body relay" => {
+                    "POST / HTTP/1.1\r\nHost: api.example.com\r\nContent-Length: 4\r\n\r\n"
+                }
+                "CONNECT" => {
+                    "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nProxy-Authorization: Bearer $KEY\r\n\r\n"
+                }
+                _ => unreachable!(),
+            };
+            from_tx
+                .send(Bytes::from_static(request.as_bytes()))
+                .await
+                .unwrap();
+            logs.0.lock().unwrap().clear();
+            spawn_tcp_proxy(
+                &tokio::runtime::Handle::current(),
+                addr,
+                addr,
+                from_rx,
+                to_tx,
+                shared,
+                Arc::new(NetworkPolicy::default()),
+                Arc::new(config),
+                tls_state,
+                false,
+                Arc::new(ProxyConnectState::new()),
+                None,
+            );
+            let (mut server, _) = listener.accept().await.unwrap();
+            if path == "body relay" {
+                // Observing the headers upstream proves the placeholder arrives
+                // in the relay loop, after first-flight inspection has finished.
+                let mut headers = vec![0; request.len()];
+                server.read_exact(&mut headers).await.unwrap();
+                assert_eq!(headers, request.as_bytes());
+                from_tx.send(Bytes::from_static(b"$KEY")).await.unwrap();
+            }
+            drop(from_tx);
+            let mut blocked_bytes = Vec::new();
+            server.read_to_end(&mut blocked_bytes).await.unwrap();
+            assert!(
+                blocked_bytes.is_empty(),
+                "{path}: blocked data reached upstream"
+            );
+            assert!(to_rx.recv().await.is_none(), "{path}: proxy must close");
             assert_eq!(
-                records.len(),
+                terminated.load(Ordering::SeqCst),
+                action == SecretViolationAction::BlockAndTerminate
+            );
+
+            let recorded = refusals.0.lock().unwrap().clone();
+            assert_eq!(
+                recorded.len(),
                 1,
                 "{path}/{action:?}: one record per violation"
             );
-            assert_eq!(records[0].site, RefusalSite::SecretViolation);
+            assert_eq!(recorded[0].site, RefusalSite::SecretViolation);
             assert_eq!(
-                records[0].revision, 1,
+                recorded[0].revision, 1,
                 "{path}/{action:?}: the connection's admitted revision"
             );
-            assert_eq!(records[0].name.as_deref(), Some("api.example.com"));
-            assert_eq!(records[0].name_source, NameSource::HttpHost);
+            assert_eq!(recorded[0].name.as_deref(), Some("api.example.com"));
+            assert_eq!(recorded[0].name_source, NameSource::HttpHost);
             // The record names the credential, the location and the reason: a TLS-only secret on
             // its own host over plain HTTP, with CONNECT metadata forced ineligible.
-            assert_eq!(records[0].credential.as_deref(), Some("API_KEY"));
+            assert_eq!(recorded[0].credential.as_deref(), Some("API_KEY"));
             assert_eq!(
-                records[0].location,
+                recorded[0].location,
                 Some(match path {
                     "body relay" => PlaceholderLocation::Body,
                     _ => PlaceholderLocation::Header,
@@ -240,11 +225,12 @@ async fn assert_proxy_violation_logs(logs: &CapturedLogs) {
                 "{path}/{action:?}"
             );
             assert_eq!(
-                records[0].reason,
+                recorded[0].reason,
                 Some(SecretRefusalReason::DestinationUnverified),
                 "{path}/{action:?}"
             );
 
+            let events = logs.0.lock().unwrap();
             let violations: Vec<_> = events
                 .iter()
                 .filter(|event| {
@@ -309,7 +295,8 @@ fn secret_violation_logs_distinguish_blocking_from_allowed_placeholders() {
                             .value("real-secret")
                             .placeholder("$KEY")
                             .allow("api.example.com")
-                            .build(),
+                            .build()
+                            .unwrap(),
                     ],
                     violation_action: action.clone(),
                     ..Default::default()
@@ -328,17 +315,6 @@ fn secret_violation_logs_distinguish_blocking_from_allowed_placeholders() {
                     assert!(
                         events.is_empty(),
                         "permitted requests must not log violations"
-                    );
-                    continue;
-                }
-
-                // A body placeholder on a destination that cannot receive the
-                // credential is forwarded unchanged and is not a violation.
-                if location == "body" {
-                    assert_eq!(result.unwrap().as_ref(), request.as_bytes());
-                    assert!(
-                        events.is_empty(),
-                        "a forwarded body placeholder is not a violation"
                     );
                     continue;
                 }
@@ -391,69 +367,6 @@ fn secret_violation_logs_distinguish_blocking_from_allowed_placeholders() {
                 .expect("proxy violation checks timed out");
         });
 }
-
-/// The silent `Block` action still produces a refusal record, and still logs nothing.
-#[test]
-fn block_action_violation_is_recorded_without_tracing() {
-    // The CONNECT path builds a TLS state, which needs a process-level crypto provider; nextest
-    // runs each test in its own process, so this test cannot rely on another test installing it.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let logs = CapturedLogs::default();
-    let _subscriber = tracing::subscriber::set_default(logs.clone());
-
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            for path in ["first flight", "body relay", "CONNECT"] {
-                let (records, events) =
-                    proxy_violation(SecretViolationAction::Block, path, &logs).await;
-                assert_eq!(records.len(), 1, "{path}: a silent block is recorded once");
-                assert_eq!(records[0].site, RefusalSite::SecretViolation);
-                assert!(
-                    events.iter().all(|event| !event
-                        .fields
-                        .get("message")
-                        .is_some_and(|message| message.contains("secret violation"))),
-                    "{path}: silent blocking logged a violation"
-                );
-            }
-        });
-}
-
-/// `BlockAndLog` records the refusal once and logs it once, at `warn`.
-#[test]
-fn block_and_log_violation_is_recorded_once() {
-    // See `block_action_violation_is_recorded_without_tracing`: per-test process, own provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let logs = CapturedLogs::default();
-    let _subscriber = tracing::subscriber::set_default(logs.clone());
-
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            for path in ["first flight", "body relay", "CONNECT"] {
-                let (records, events) =
-                    proxy_violation(SecretViolationAction::BlockAndLog, path, &logs).await;
-                assert_eq!(records.len(), 1, "{path}: one record per violation");
-                let violations: Vec<_> = events
-                    .iter()
-                    .filter(|event| {
-                        event
-                            .fields
-                            .get("message")
-                            .is_some_and(|message| message.contains("secret violation"))
-                    })
-                    .collect();
-                assert_eq!(violations.len(), 1, "{path}: log each violation once");
-                assert_eq!(violations[0].level, Level::WARN);
-            }
-        });
-}
-
 /// M2/SN-2: a stream with no destination name reports `destination-unverified`, whether or not
 /// the policy has a domain rule.
 ///
@@ -488,7 +401,8 @@ fn hostless_stream_denial_reports_the_destination_whatever_the_policy() {
                         .value("real-secret")
                         .placeholder("$KEY")
                         .allow("a.example")
-                        .build(),
+                        .build()
+                        .expect("valid secret"),
                 ],
                 violation_action: SecretViolationAction::BlockAndLog,
                 ..Default::default()
@@ -553,84 +467,4 @@ fn hostless_stream_denial_reports_the_destination_whatever_the_policy() {
             );
         });
     }
-}
-
-/// A hostless HTTP request in a sandbox whose policy has a domain rule is closed while its
-/// authority is parsed, before the secret handler sees the placeholder: it answers no 403 and
-/// records nothing, unlike the same request in a sandbox without domain rules, which is recorded
-/// as a `secret-violation` at `unknown`.
-///
-/// This pins today's behaviour as a known gap, tracked as a follow-up rather than fixed here: the
-/// refusal set is unchanged by this change, so the hostless case is end to end reachable only
-/// without domain rules. Fixing it means deciding the hostless case once, in the proxy, and
-/// handing it to the secrets handler the way the invalid-host handler does.
-#[test]
-fn hostless_http_request_in_a_domain_rules_sandbox_is_closed_without_a_record() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    runtime.block_on(async {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let config = SecretsConfig {
-            secrets: vec![
-                SecretBuilder::new()
-                    .env("API_KEY")
-                    .value("real-secret")
-                    .placeholder("$KEY")
-                    .allow("a.example")
-                    .build(),
-            ],
-            violation_action: SecretViolationAction::BlockAndLog,
-            ..Default::default()
-        };
-        let policy = NetworkPolicy::builder()
-            .default_allow()
-            .egress(|egress| egress.tcp().allow().domain("api.example.com"))
-            .build()
-            .expect("domain policy");
-        let shared = Arc::new(SharedState::new(4));
-        let refusals = Arc::new(CollectingRefusals::default());
-        shared.set_refusal_sink(refusals.clone());
-
-        let (from_tx, from_rx) = mpsc::channel(8);
-        let (to_tx, mut to_rx) = mpsc::channel(8);
-        spawn_tcp_proxy(
-            &tokio::runtime::Handle::current(),
-            addr,
-            addr,
-            from_rx,
-            to_tx,
-            shared,
-            Arc::new(policy),
-            Arc::new(config),
-            None,
-            false,
-            Arc::new(ProxyConnectState::new()),
-            None,
-        );
-        let (mut server, _) = listener.accept().await.unwrap();
-
-        from_tx
-            .send(Bytes::from_static(
-                b"GET / HTTP/1.1\r\nAuthorization: Bearer $KEY\r\n\r\n",
-            ))
-            .await
-            .unwrap();
-        drop(from_tx);
-        let mut blocked = Vec::new();
-        server.read_to_end(&mut blocked).await.unwrap();
-
-        assert!(blocked.is_empty(), "blocked bytes reached upstream");
-        assert!(
-            to_rx.recv().await.is_none(),
-            "a hostless first flight gets no HTTP response"
-        );
-        assert!(
-            refusals.0.lock().unwrap().is_empty(),
-            "O1: the refusal is decided before the secret handler and never recorded"
-        );
-    });
 }

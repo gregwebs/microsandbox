@@ -21,7 +21,7 @@ use microsandbox_image::{
 
 use crate::{
     MicrosandboxError, MicrosandboxResult,
-    backend::LocalBackend,
+    context::LocalContext,
     db::entity::{
         config as config_entity, image_ref as image_ref_entity, layer as layer_entity,
         manifest as manifest_entity, manifest_layer as manifest_layer_entity,
@@ -103,25 +103,6 @@ pub struct ImageLayerDetail {
     pub position: i32,
 }
 
-/// Summary of artifacts removed by an image prune operation.
-#[derive(Debug, Clone, Default)]
-pub struct ImagePruneReport {
-    /// Cached image references removed from the local image index.
-    pub image_refs_removed: u32,
-    /// OCI manifests removed from the local image index.
-    pub manifests_removed: u32,
-    /// Layer records removed from the local image index.
-    pub layers_removed: u32,
-    /// Merged fsmeta EROFS artifacts removed from disk.
-    pub fsmeta_removed: u32,
-    /// VMDK descriptor artifacts removed from disk.
-    pub vmdk_removed: u32,
-    /// Best-effort count of bytes reclaimed from deleted on-disk artifacts.
-    pub bytes_reclaimed: Option<u64>,
-    /// Independently locked image references, manifests, or layers skipped because they are busy.
-    pub skipped_in_use: u32,
-}
-
 //--------------------------------------------------------------------------------------------------
 // Methods: ImageHandle
 //--------------------------------------------------------------------------------------------------
@@ -184,7 +165,7 @@ impl Image {
     /// This avoids ~25–30 redundant write statements per cached create
     /// and keeps SQLite's single-writer lock free for other work.
     pub async fn persist(
-        local: &LocalBackend,
+        local: &LocalContext,
         reference: &str,
         metadata: CachedImageMetadata,
     ) -> MicrosandboxResult<i32> {
@@ -206,7 +187,9 @@ impl Image {
             return Ok(image_ref_id);
         }
 
-        db.transaction(|txn| {
+        // Wait for the writer before entering the upsert, where an existing
+        // manifest can make the initial insert a no-op.
+        db.transaction_immediate(|txn| {
             let reference = reference.clone();
             let metadata = metadata.clone();
             async move {
@@ -268,7 +251,7 @@ impl Image {
 
     /// Get an image handle by reference from the active local backend.
     pub async fn get(reference: &str) -> MicrosandboxResult<ImageHandle> {
-        let backend = crate::backend::default_backend();
+        let backend = crate::context::configured_context_async().await;
         let local = backend
             .as_local()
             .ok_or_else(|| MicrosandboxError::local_only(Operation::ImageGet))?;
@@ -277,7 +260,7 @@ impl Image {
 
     /// List all cached images from the active local backend, ordered by creation time.
     pub async fn list() -> MicrosandboxResult<Vec<ImageHandle>> {
-        let backend = crate::backend::default_backend();
+        let backend = crate::context::configured_context_async().await;
         let local = backend
             .as_local()
             .ok_or_else(|| MicrosandboxError::local_only(Operation::ImageList))?;
@@ -286,7 +269,7 @@ impl Image {
 
     /// Get full detail for an image from the active local backend.
     pub async fn inspect(reference: &str) -> MicrosandboxResult<ImageDetail> {
-        let backend = crate::backend::default_backend();
+        let backend = crate::context::configured_context_async().await;
         let local = backend
             .as_local()
             .ok_or_else(|| MicrosandboxError::local_only(Operation::ImageInspect))?;
@@ -299,23 +282,11 @@ impl Image {
     /// sandboxes and snapshots. Active storage operations always return
     /// [`MicrosandboxError::ImageInUse`], including with `force`.
     pub async fn remove(reference: &str, force: bool) -> MicrosandboxResult<()> {
-        let backend = crate::backend::default_backend();
+        let backend = crate::context::configured_context_async().await;
         let local = backend
             .as_local()
             .ok_or_else(|| MicrosandboxError::local_only(Operation::ImageRemove))?;
         Self::remove_local(local, reference, force).await
-    }
-
-    /// Remove cached image data that is not used by any sandbox or indexed snapshot.
-    ///
-    /// If a later cleanup batch fails, the error message includes removal counts from
-    /// completed batches. The failing batch may have made additional progress.
-    pub async fn prune() -> MicrosandboxResult<ImagePruneReport> {
-        let backend = crate::backend::default_backend();
-        let local = backend
-            .as_local()
-            .ok_or_else(|| MicrosandboxError::local_only(Operation::ImagePrune))?;
-        Self::prune_local(local).await
     }
 
     /// Load images from a local archive into the active local backend's cache.
@@ -324,7 +295,7 @@ impl Image {
     /// applies extra references to the first image in the archive. Returns a
     /// handle for every image reference imported.
     pub async fn load(input: &Path, tags: Vec<String>) -> MicrosandboxResult<Vec<ImageHandle>> {
-        let backend = crate::backend::default_backend();
+        let backend = crate::context::configured_context_async().await;
         let local = backend
             .as_local()
             .ok_or_else(|| MicrosandboxError::local_only(Operation::ImageLoad))?;
@@ -340,7 +311,7 @@ impl Image {
         output: &Path,
         format: ImageArchiveFormat,
     ) -> MicrosandboxResult<()> {
-        let backend = crate::backend::default_backend();
+        let backend = crate::context::configured_context_async().await;
         let local = backend
             .as_local()
             .ok_or_else(|| MicrosandboxError::local_only(Operation::ImageSave))?;
@@ -349,7 +320,7 @@ impl Image {
 
     /// Get an image handle by reference from an explicit local backend.
     pub async fn get_local(
-        local: &LocalBackend,
+        local: &LocalContext,
         reference: &str,
     ) -> MicrosandboxResult<ImageHandle> {
         let db = local.db().await?.read();
@@ -369,7 +340,7 @@ impl Image {
     }
 
     /// List all cached images from an explicit local backend, ordered by creation time.
-    pub async fn list_local(local: &LocalBackend) -> MicrosandboxResult<Vec<ImageHandle>> {
+    pub async fn list_local(local: &LocalContext) -> MicrosandboxResult<Vec<ImageHandle>> {
         let db = local.db().await?.read();
 
         let models = image_ref_entity::Entity::find()
@@ -387,7 +358,7 @@ impl Image {
 
     /// Get full detail for an image from an explicit local backend.
     pub async fn inspect_local(
-        local: &LocalBackend,
+        local: &LocalContext,
         reference: &str,
     ) -> MicrosandboxResult<ImageDetail> {
         let db = local.db().await?.read();
@@ -485,7 +456,7 @@ impl Image {
     /// applies extra references to the first image in the archive. Each loaded
     /// image is persisted to the database and returned as an [`ImageHandle`].
     pub async fn load_local(
-        local: &LocalBackend,
+        local: &LocalContext,
         input: &Path,
         tags: Vec<String>,
     ) -> MicrosandboxResult<Vec<ImageHandle>> {
@@ -519,7 +490,7 @@ impl Image {
     /// If any reference is missing from the local cache, returns
     /// [`MicrosandboxError::ImageNotFound`].
     pub async fn save_local(
-        local: &LocalBackend,
+        local: &LocalContext,
         references: &[String],
         output: &Path,
         format: ImageArchiveFormat,
@@ -819,14 +790,24 @@ async fn try_persist_fast_path(
 }
 
 //--------------------------------------------------------------------------------------------------
+// Re-Exports
+//--------------------------------------------------------------------------------------------------
+
+pub use cleanup::{ImagePruneOptions, ImagePruneReport};
+
+//--------------------------------------------------------------------------------------------------
 // Tests
 //--------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::time::Duration;
 
+    use microsandbox_db::{DbWriteConnection, retry::IsSqliteBusy};
     use microsandbox_image::{CachedImageMetadata, ImageConfig};
+    use microsandbox_utils::{DB_FILENAME, DB_SUBDIR};
+    use sea_orm::{SqliteTransactionMode, TransactionOptions, TransactionTrait};
 
     use super::*;
 
@@ -847,12 +828,11 @@ mod tests {
     #[tokio::test]
     async fn persist_preserves_oci_labels_for_inspection() {
         let temp = tempfile::tempdir().unwrap();
-        let local = LocalBackend::builder()
+        let local = LocalContext::builder()
             .config_path(temp.path().join("config.json"))
             .managed_config_path(temp.path().join("managed.json"))
             .home(temp.path())
             .build()
-            .await
             .unwrap();
         let reference = "registry.example.com/acme/labeled-image:latest";
         let metadata = CachedImageMetadata {
@@ -878,5 +858,54 @@ mod tests {
                 "org.example.feature": "enabled"
             }))
         );
+    }
+
+    #[tokio::test]
+    async fn persist_reports_busy_when_another_writer_outlasts_retries() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = LocalContext::builder()
+            .config_path(temp.path().join("config.json"))
+            .managed_config_path(temp.path().join("managed.json"))
+            .home(temp.path())
+            .busy_timeout_secs(0)
+            .build()
+            .unwrap();
+        local.db().await.unwrap();
+
+        let db_path = temp.path().join(DB_SUBDIR).join(DB_FILENAME);
+        let holder =
+            DbWriteConnection::open(&db_path, Duration::from_secs(5), Duration::from_secs(5))
+                .await
+                .unwrap();
+        let held = holder
+            .inner()
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let reference = "registry.example.com/acme/contended-image:latest";
+        let metadata = CachedImageMetadata {
+            manifest_digest:
+                "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            config_digest:
+                "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            raw_manifest_json: r#"{"schemaVersion":2,"layers":[]}"#.into(),
+            raw_config_json: r#"{"config":{}}"#.into(),
+            config: ImageConfig::default(),
+            layers: Vec::new(),
+        };
+
+        let error = Image::persist(&local, reference, metadata.clone())
+            .await
+            .unwrap_err();
+        assert!(error.is_sqlite_busy(), "expected SQLite busy, got {error}");
+
+        held.rollback().await.unwrap();
+        let image_id = Image::persist(&local, reference, metadata).await.unwrap();
+        let detail = Image::inspect_local(&local, reference).await.unwrap();
+        assert_eq!(detail.handle.db_id, image_id);
     }
 }

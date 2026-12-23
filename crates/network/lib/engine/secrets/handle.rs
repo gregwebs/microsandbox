@@ -39,6 +39,13 @@ pub enum SecretsUpdateError {
         /// Secret identity (the guest environment variable name).
         name: String,
     },
+
+    /// A live passthrough host pattern is not a valid hostname or wildcard.
+    #[error("invalid placeholder passthrough host pattern: {pattern}")]
+    InvalidHostPattern {
+        /// The rejected pattern without any secret material.
+        pattern: String,
+    },
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -47,6 +54,10 @@ pub enum SecretsUpdateError {
 
 impl SecretsHandle {
     /// Create a handle over the boot-time secrets configuration.
+    ///
+    /// File-backed paths are pinned by configuration or launch admission before
+    /// reaching the engine; the handle must preserve the admitted path so a
+    /// later ancestor swap cannot relocate the anchor.
     pub fn new(config: SecretsConfig) -> Self {
         Self {
             inner: Arc::new(RwLock::new(Arc::new(config))),
@@ -76,6 +87,39 @@ impl SecretsHandle {
         let mut config = (**guard).clone();
         config.secrets.retain(|entry| entry.env_var != name);
         *guard = Arc::new(config);
+    }
+
+    /// Replace the sandbox-wide placeholder passthrough hosts for future connections.
+    ///
+    /// All patterns are validated before the snapshot changes. Existing connections
+    /// keep the snapshot they loaded; new connections observe the replacement.
+    pub fn set_passthrough_hosts(
+        &self,
+        hosts: Option<Vec<HostPattern>>,
+    ) -> Result<(), SecretsUpdateError> {
+        if let Some(hosts) = &hosts {
+            self.validate_passthrough_hosts(hosts)?;
+        }
+        let mut guard = self.inner.write().expect("secrets lock poisoned");
+        let mut config = (**guard).clone();
+        config.passthrough_hosts = hosts;
+        *guard = Arc::new(config);
+        Ok(())
+    }
+
+    /// Validate sandbox-wide passthrough host patterns without mutating any state.
+    pub fn validate_passthrough_hosts(
+        &self,
+        hosts: &[HostPattern],
+    ) -> Result<(), SecretsUpdateError> {
+        for pattern in hosts {
+            if !valid_host_pattern(pattern) {
+                return Err(SecretsUpdateError::InvalidHostPattern {
+                    pattern: display_host_pattern(pattern),
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Replace the allowed hosts of an existing secret.
@@ -111,6 +155,34 @@ impl SecretsHandle {
         mutate(entry);
         *guard = Arc::new(config);
         Ok(())
+    }
+}
+
+fn valid_host_pattern(pattern: &HostPattern) -> bool {
+    match pattern {
+        HostPattern::Any => true,
+        HostPattern::Exact(host) => {
+            valid_host_label(host) && host != "*" && !host.starts_with("*.")
+        }
+        HostPattern::Wildcard(host) => host
+            .strip_prefix("*.")
+            .is_some_and(|suffix| valid_host_label(suffix) && !suffix.contains('*')),
+    }
+}
+
+fn valid_host_label(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 255
+        && !bytes
+            .iter()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+}
+
+fn display_host_pattern(pattern: &HostPattern) -> String {
+    match pattern {
+        HostPattern::Any => "*".to_string(),
+        HostPattern::Exact(host) | HostPattern::Wildcard(host) => host.clone(),
     }
 }
 

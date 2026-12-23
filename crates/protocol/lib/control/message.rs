@@ -31,6 +31,10 @@ pub const CONTROL_GENERATION_TWO_MESSAGES: &[&str] = &[
     "control.root-disk.state",
     "control.disk.compact",
     "control.disk.compact.result",
+];
+
+/// Application messages introduced by framed control generation three.
+pub const CONTROL_GENERATION_THREE_MESSAGES: &[&str] = &[
     "control.network-policy.replace",
     "control.network-policy.result",
 ];
@@ -111,7 +115,7 @@ pub enum ControlOperation {
     RootDiskGrow(RootDiskGrow),
     /// Compact selected owned disk chains.
     DiskCompact(DiskCompact),
-    /// Replace the running tenant network policy.
+    /// Replace the running tenant network policy and optional placeholder passthrough.
     NetworkPolicyReplace(NetworkPolicyReplace),
 }
 
@@ -184,10 +188,7 @@ impl ControlOperation {
                 }
                 Self::DiskCompact(value.deserialized().map_err(|_| WireError::InvalidRecord)?)
             }
-            "control.network-policy.replace" if generation >= 2 => {
-                // The policy and its rules are nested records. Check the layers the policy type
-                // knows about so a duplicate key is reported as the precise `DuplicateKey`.
-                // Unknown field values stay opaque.
+            "control.network-policy.replace" if generation >= 3 => {
                 let value = decode_value(&envelope.p)?;
                 validate_policy_records(&value)?;
                 Self::NetworkPolicyReplace(
@@ -204,7 +205,18 @@ impl ControlOperation {
 ///
 /// Unknown extension names remain caller-owned and therefore return `None`.
 pub fn control_message_min_generation(name: &str) -> Option<u8> {
-    if matches!(name, "control.jobs" | "control.jobs.result") {
+    if CONTROL_GENERATION_THREE_MESSAGES.contains(&name) {
+        return Some(3);
+    }
+    if matches!(
+        name,
+        "control.jobs"
+            | "control.jobs.result"
+            | "control.resize"
+            | "control.resize.result"
+            | "control.labels"
+            | "control.labels.result"
+    ) {
         return Some(2);
     }
     if CONTROL_GENERATION_TWO_MESSAGES.contains(&name) {
@@ -224,13 +236,6 @@ pub fn control_message_min_generation(name: &str) -> Option<u8> {
     })
 }
 
-/// Validate the record layers of a replacement, leaving unknown values opaque.
-///
-/// The duplicate is rejected either way: serde's derive refuses a repeated struct field or a
-/// repeated multi-key enum key, so no collapsed policy can reach the engine. Checking the known
-/// layers here buys the precise `DuplicateKey` error instead of the generic `InvalidRecord` serde
-/// would produce, and stops the walk at the layers the type knows about: an unknown future field
-/// may legally carry a map with non-text keys, which [`validate_record`] would refuse.
 fn validate_policy_records(value: &Value) -> Result<(), WireError> {
     validate_record(value)?;
     let Value::Map(fields) = value else {

@@ -15,13 +15,18 @@ pub mod compat;
 mod guest_flush;
 #[doc(hidden)]
 pub mod helpers;
+pub mod memory_cache;
 pub mod modify;
 mod network_log;
+#[doc(hidden)]
+#[cfg(feature = "progress")]
+pub mod pull_progress;
 mod registry;
 mod secret;
 #[doc(hidden)]
 pub mod secret_plan;
 pub mod snapshot;
+pub mod startup_progress;
 mod validation;
 
 #[cfg(feature = "ts")]
@@ -35,20 +40,25 @@ pub use microsandbox_types_macros::ConfigPatch;
 
 pub use cloud::{
     CLOUD_MODIFICATION_FAILED, CLOUD_MODIFICATION_IN_PROGRESS, CLOUD_MODIFICATION_REFUSED,
-    CLOUD_MODIFICATION_UNSUPPORTED, CloudChangeKind, CloudConfigPlannedChange,
-    CloudCreateSandboxRequest, CloudCreateSandboxResponse, CloudCreateSnapshotRequest,
-    CloudDiskImageFormat, CloudErrorBody, CloudErrorDetails, CloudHostPattern,
-    CloudMessageResponse, CloudModificationConflict, CloudModificationDisposition,
-    CloudModificationRejection, CloudModificationWarning, CloudNetworkSpec, CloudPaginated,
-    CloudPatch, CloudPlannedChange, CloudPullPolicy, CloudResourceConvergenceState,
-    CloudResourceKind, CloudResourceResizeStatus, CloudRlimit, CloudRlimitResource,
-    CloudRootfsSource, CloudSandboxComputeResources, CloudSandboxModificationApplyRequest,
+    CLOUD_MODIFICATION_UNSUPPORTED, CloudChangeKind, CloudCheckpointRemoveResult, CloudCompute,
+    CloudComputeType, CloudConfigPlannedChange, CloudCreateSandboxRequest,
+    CloudCreateSandboxResponse, CloudCreateServiceRequest, CloudCreateSnapshotRequest,
+    CloudDiskImageFormat, CloudErrorBody, CloudErrorDetails, CloudHeadUpdate,
+    CloudHeadUpdateReason, CloudHostPattern, CloudMessageResponse, CloudModificationConflict,
+    CloudModificationDisposition, CloudModificationRejection, CloudModificationWarning,
+    CloudNetworkSpec, CloudPaginated, CloudPatch, CloudPlannedChange, CloudPullPolicy,
+    CloudRemovedCheckpoint, CloudResourceConvergenceState, CloudResourceKind,
+    CloudResourceResizeStatus, CloudRlimit, CloudRlimitResource, CloudRootfsSource,
+    CloudSandboxComputeResources, CloudSandboxModificationApplyRequest,
     CloudSandboxModificationPlan, CloudSandboxModificationPlanRequest, CloudSandboxResources,
     CloudSandboxRuntimeOptions, CloudSandboxSpec, CloudSandboxStatus, CloudSandboxStatusReason,
     CloudSecretApplyEntry, CloudSecretChangeKind, CloudSecretEntry, CloudSecretMaterial,
     CloudSecretPlanEntry, CloudSecretPlannedChange, CloudSecretSource, CloudSecretValue,
-    CloudSecretsConfig, CloudSnapshot, CloudSnapshotDetails, CloudSnapshotKind,
-    CloudSnapshotLocation, CloudSnapshotOperation, CloudSnapshotOperationStatus, CloudSnapshotSpec,
+    CloudSecretsConfig, CloudService, CloudServiceStatus, CloudServiceTarget, CloudSnapshot,
+    CloudSnapshotDetails, CloudSnapshotGroupInfo, CloudSnapshotGroupRemoveResult,
+    CloudSnapshotGroupTarget, CloudSnapshotKind, CloudSnapshotLocation, CloudSnapshotOperation,
+    CloudSnapshotOperationStatus, CloudSnapshotSourceBinding, CloudSnapshotSourceStatus,
+    CloudSnapshotSpec, CloudUpdateServiceRequest, CloudUpdateSnapshotGroupRequest,
     CloudViolationAction, CloudVolumeMount,
 };
 #[doc(hidden)]
@@ -74,7 +84,8 @@ pub use domain::{
     SecretsConfigPatch, SecurityProfile, SnapshotSpec, Socks5Credentials, StatVirtualization,
     TlsConfig, TlsConfigPatch, TokenBucketConfig, TransparentHugePagePolicy, VolumeKind,
     VolumeMount, VolumeSpec, VsockRouteSpec, VsockSocketType, VsockSpec, VsockSpecPatch,
-    WELL_KNOWN_NAT64_PREFIX, canonicalize_volume_mounts, owned_volume_mount_id,
+    WELL_KNOWN_NAT64_PREFIX, canonical_guest_mount_path, canonicalize_volume_mounts,
+    owned_volume_mount_id,
 };
 pub use error::{SnapshotManifestError, SnapshotManifestResult, TypesError, TypesResult};
 pub use exec::{EXEC_OUTPUT_EVENT_OVERHEAD, ExecLimits};

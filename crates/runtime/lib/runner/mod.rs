@@ -17,12 +17,14 @@ pub mod heartbeat;
 pub(crate) mod jobs;
 pub(crate) mod logging;
 pub mod metrics;
+pub(crate) mod metrics_memory;
 #[cfg(feature = "net")]
 pub(crate) mod network_log;
 pub mod policy;
 pub(crate) mod progress;
 pub mod relay;
 pub(crate) mod startup;
+pub(crate) mod storage_observation;
 pub mod vm;
 pub(crate) mod workload_control;
 pub(crate) mod writeback;

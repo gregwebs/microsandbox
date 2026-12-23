@@ -1,20 +1,28 @@
 //! Runtime-owned serialization and fencing for host control mutations.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use microsandbox_protocol::bootstrap::GuestBootstrap;
+use microsandbox_protocol::control::ControlError as FramedControlError;
+use microsandbox_protocol::resize::{ResizeRequest, ResizeResponse, ResizeTarget};
+use microsandbox_types::modify::{ResourceConvergenceState, ResourceKind, ResourceResizeStatus};
 use rand::Rng as _;
 use sha2::{Digest as _, Sha256};
 
+use super::resize::ResizeTracker;
+use super::resize_observer::ResizeObserver;
 use crate::checkpoint::{CheckpointCoordinator, CheckpointResult, UserPause};
 use crate::control::*;
+use crate::metrics::ConfirmedMemoryLimit;
 use crate::relay::RelayIdleState;
 use crate::runner::jobs::JobManager;
 use crate::vm::VmConfig;
-use microsandbox_protocol::bootstrap::GuestBootstrap;
+
+#[path = "executor/labels.rs"]
+mod labels;
 use microsandbox_protocol::control::ErrorEffect;
 
 //--------------------------------------------------------------------------------------------------
@@ -31,44 +39,45 @@ const RUNTIME_BOOT_ID_FILE: &str = "runtime-boot-id";
 
 /// One in-process authority for all host-owned runtime mutations.
 pub struct RuntimeControlExecutor {
-    signal_runtime: tokio::runtime::Handle,
+    pub(super) signal_runtime: tokio::runtime::Handle,
     signal_workload: std::sync::Arc<crate::runner::workload_control::WorkloadControl>,
     jobs: Arc<JobManager>,
     pause_observation: std::sync::RwLock<ControlResponse>,
     resident_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    vm: msb_krun::VmControl,
+    pub(super) vm: msb_krun::VmControl,
+    pub(super) agent_sock: PathBuf,
     #[cfg(feature = "net")]
     secrets: Option<microsandbox_network::secrets::handle::SecretsHandle>,
+    /// Whether the boot configuration had secrets that live rotation can address.
+    #[cfg(feature = "net")]
+    secrets_configured: bool,
     /// Live tenant policy, absent when this build or boot has no network stack to hold one.
     #[cfg(feature = "net")]
     network_policy: Option<microsandbox_network::policy::handle::NetworkPolicyHandle>,
-    state: Mutex<ExecutorState>,
+    pub(super) state: Mutex<ExecutorState>,
+    pub(super) resize_observer: ResizeObserver,
+    retention_db: microsandbox_db::DbWriteConnection,
+    runtime_script_root: Option<std::fs::File>,
+    mounted_filesystems: crate::retention::MountedStorageEvidence,
+    managed_block_mounts: BTreeMap<String, String>,
 }
 
-struct ExecutorState {
+pub(super) struct ExecutorState {
     runtime_boot_id: String,
+    pub(super) resize: ResizeTracker,
     revision: u64,
-    lifecycle: RuntimeLifecycle,
+    pub(super) lifecycle: RuntimeLifecycle,
     dedup: BTreeMap<String, DedupEntry>,
     dedup_order: VecDeque<String>,
     checkpoint: CheckpointCoordinator,
-    user_pause: Option<UserPause>,
+    pub(super) user_pause: Option<UserPause>,
+    retention: crate::retention::RetentionJournal,
 }
 
 #[derive(Clone)]
 struct DedupEntry {
     fingerprint: [u8; 32],
     response: ControlEnvelopeResponse,
-}
-
-/// What one mutation attempt leaves behind: the lifecycle and revision it ends at, and its reply.
-///
-/// Passed by value so the gate, the preflight, the dispatch and the increment can be exercised as
-/// one unit without borrowing the executor's real state.
-struct MutationOutcome {
-    lifecycle: RuntimeLifecycle,
-    revision: u64,
-    response: ControlResponse,
 }
 
 //--------------------------------------------------------------------------------------------------
@@ -100,12 +109,18 @@ impl RuntimeControlExecutor {
         workload_control: std::sync::Arc<crate::runner::workload_control::WorkloadControl>,
         resident_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
         inherited_memory: Option<crate::checkpoint::LocalMemoryPin>,
-        owned_directory_checkpoints: BTreeMap<
-            String,
-            microsandbox_filesystem::OwnedDirectoryCheckpoint,
-        >,
+        device_bindings: crate::checkpoint::CheckpointDeviceBindings,
+        memory_limit: ConfirmedMemoryLimit,
+        runtime_script_root: Option<std::fs::File>,
+        mounted_filesystems: crate::runner::storage_observation::MountedFilesystemInventory,
+        retention: crate::retention::RetentionJournal,
+        retention_db: microsandbox_db::DbWriteConnection,
     ) -> Result<Self, String> {
-        let runtime_boot_id = new_runtime_boot_id();
+        #[cfg(feature = "net")]
+        let secrets_configured = secrets
+            .as_ref()
+            .is_some_and(|handle| !handle.load().secrets.is_empty());
+        let runtime_boot_id = retention.record().owner.runtime_boot_id.clone();
         let jobs = crate::runner::jobs::JobManager::open(
             runtime_boot_id.clone(),
             runtime_dir
@@ -124,10 +139,17 @@ impl RuntimeControlExecutor {
             runtime.clone(),
             agent_sock,
             workload_control.clone(),
-            owned_directory_checkpoints,
+            device_bindings,
         )?;
         checkpoint.inherit_local_memory(inherited_memory);
         Ok(Self {
+            mounted_filesystems: mounted_filesystems.guest_evidence(guest_bootstrap),
+            managed_block_mounts: crate::runner::storage_observation::managed_block_mounts(
+                &vm_config.disks,
+                guest_bootstrap,
+            ),
+            runtime_script_root,
+            retention_db,
             signal_runtime: runtime.clone(),
             signal_workload: std::sync::Arc::clone(&workload_control),
             jobs,
@@ -142,11 +164,20 @@ impl RuntimeControlExecutor {
             }),
             resident_paused,
             vm,
+            agent_sock: agent_sock.to_path_buf(),
             #[cfg(feature = "net")]
             secrets,
             #[cfg(feature = "net")]
+            secrets_configured,
+            resize_observer: ResizeObserver::new(
+                vm_config.memory_mib,
+                vm_config.max_memory_mib,
+                memory_limit,
+            ),
+            #[cfg(feature = "net")]
             network_policy,
             state: Mutex::new(ExecutorState {
+                resize: ResizeTracker::new(runtime_boot_id.clone()),
                 runtime_boot_id,
                 revision: 0,
                 lifecycle: RuntimeLifecycle::Running,
@@ -154,8 +185,34 @@ impl RuntimeControlExecutor {
                 dedup_order: VecDeque::new(),
                 checkpoint,
                 user_pause: None,
+                retention,
             }),
         })
+    }
+
+    /// Confirm activation under the same authority used by both legacy and framed mutations.
+    pub(crate) fn confirm_activation(
+        &self,
+        source: Option<crate::retention::RetentionSource>,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        state
+            .retention
+            .confirm_start(
+                source.map(|source| source.configuration),
+                self.signal_workload.boot_init(),
+            )
+            .map_err(|error| {
+                format!(
+                    "active configuration confirmation failed after guest activation; \
+                     outcome uncertain and runtime termination requested: {error}"
+                )
+            })
+    }
+
+    /// Generate the shared startup/control identity before any guest activation.
+    pub(crate) fn new_boot_identity() -> String {
+        new_runtime_boot_id()
     }
 
     /// Execute a legacy command through the same exclusive mutation path.
@@ -166,7 +223,7 @@ impl RuntimeControlExecutor {
             return self.pause_observation.read().unwrap().clone();
         }
         let mut state = self.state.lock().unwrap();
-        let response = self.execute_locked(&mut state, command);
+        let response = self.execute_locked(&mut state, command, None);
         *self.pause_observation.write().unwrap() = pause_response(&state);
         response
     }
@@ -231,7 +288,7 @@ impl RuntimeControlExecutor {
         }
 
         let request_id = envelope.request_id;
-        let response = self.execute_locked(&mut state, envelope.command);
+        let response = self.execute_locked(&mut state, envelope.command, None);
         *self.pause_observation.write().unwrap() = pause_response(&state);
         let response = ControlEnvelopeResponse {
             request_id: request_id.clone(),
@@ -240,6 +297,142 @@ impl RuntimeControlExecutor {
         };
         remember_response(&mut state, request_id, fingerprint, response.clone());
         response
+    }
+
+    /// Read or apply an operation under the same authority as legacy setters.
+    pub(crate) fn resize_request(
+        &self,
+        request: ResizeRequest,
+    ) -> Result<ResizeResponse, FramedControlError> {
+        let mut state = self.state.lock().unwrap();
+        let (boot, id) = match &request {
+            ResizeRequest::Hello => (None, None),
+            ResizeRequest::Read {
+                runtime_boot_id,
+                id,
+            } => (Some(runtime_boot_id), Some(id)),
+            ResizeRequest::Apply {
+                runtime_boot_id, ..
+            }
+            | ResizeRequest::ApplyPair {
+                runtime_boot_id, ..
+            } => (Some(runtime_boot_id), None),
+            ResizeRequest::Current { runtime_boot_id } => (Some(runtime_boot_id), None),
+        };
+        if boot.is_some_and(|boot| boot != &state.runtime_boot_id) {
+            return Err(FramedControlError::rejected(
+                "runtime_changed",
+                "resize history belongs to a different runtime incarnation",
+            ));
+        }
+        if id.is_some_and(|id| !valid_control_id(id)) {
+            return Err(FramedControlError::rejected(
+                "invalid_identifier",
+                "resize identity must be nonempty printable ASCII of at most 128 bytes",
+            ));
+        }
+        // The dispatcher serializes ordinary requests across connections. Releasing
+        // `state` before a synchronous guest query would still block that queue. Reads
+        // return retained evidence and coalesce a wake for the existing observer instead.
+        if matches!(
+            &request,
+            ResizeRequest::Read { .. } | ResizeRequest::Current { .. }
+        ) {
+            if state.lifecycle != RuntimeLifecycle::Running || state.user_pause.is_some() {
+                state.resize.mark_pending_paused();
+            }
+            self.resize_observer.wake.notify_one();
+        }
+        let operations = match request {
+            ResizeRequest::Hello => Vec::new(),
+            ResizeRequest::Apply { target, .. } => {
+                vec![self.apply_tracked_target(&mut state, target)?]
+            }
+            ResizeRequest::ApplyPair {
+                online, total_mib, ..
+            } => {
+                let cpu = ResizeTarget::Cpus { online };
+                let memory = ResizeTarget::Memory { total_mib };
+                if self.vm.cpu_state().is_none() || self.vm.memory_state().is_none() {
+                    return Err(FramedControlError::rejected(
+                        "resize_unavailable",
+                        "both devices must support live resize",
+                    ));
+                }
+                if !state.resize.admits(&cpu)
+                    || !state.resize.admits(&memory)
+                    || state.revision.checked_add(2).is_none()
+                {
+                    return Err(FramedControlError::rejected(
+                        "resize_generation_exhausted",
+                        "unable to record both resize operations",
+                    ));
+                }
+                // The memory setter checks fresh pressure before touching either device.
+                // Keep the lock through both admissions so no control request interleaves.
+                let memory = self.apply_tracked_target(&mut state, memory)?;
+                let cpu = self
+                    .apply_tracked_target(&mut state, cpu)
+                    .map_err(|mut error| {
+                        error.effect = microsandbox_protocol::control::ErrorEffect::Unknown;
+                        error.message = format!(
+                            "memory target was accepted before CPU update failed: {}",
+                            error.message
+                        );
+                        error
+                    })?;
+                vec![cpu, memory]
+            }
+            ResizeRequest::Read { id, .. } => {
+                if state.resize.get(&id).is_none() {
+                    return Err(FramedControlError::rejected(
+                        "resize_history_unavailable",
+                        "resize identity is unknown or no longer retained in this runtime",
+                    ));
+                }
+                vec![state.resize.get(&id).unwrap().clone()]
+            }
+            ResizeRequest::Current { .. } => state.resize.current(),
+        };
+        Ok(ResizeResponse {
+            tracking: state.resize.tracking(),
+            operations,
+        })
+    }
+
+    fn apply_tracked_target(
+        &self,
+        state: &mut ExecutorState,
+        target: ResizeTarget,
+    ) -> Result<microsandbox_protocol::resize::ResizeOperation, FramedControlError> {
+        let id = format!("resize-{}", new_runtime_boot_id());
+        let command = match target {
+            ResizeTarget::Cpus { online } => ControlRequest::CpuTarget { online },
+            ResizeTarget::Memory { total_mib } => ControlRequest::MemoryTarget { total_mib },
+        };
+        let result = self.execute_locked(state, command, Some(id.clone()));
+        if !result.ok {
+            if result.error_code.as_deref() == Some("memory_pressure") {
+                return Err(FramedControlError::rejected(
+                    "memory_pressure",
+                    result
+                        .error
+                        .unwrap_or_else(|| "insufficient available guest memory".into()),
+                ));
+            }
+            return Err(FramedControlError {
+                code: result.error_code.unwrap_or_else(|| "resize_failed".into()),
+                message: result
+                    .error
+                    .unwrap_or_else(|| "resize was not accepted".into()),
+                effect: microsandbox_protocol::control::ErrorEffect::Unknown,
+            });
+        }
+        Ok(state
+            .resize
+            .get(&id)
+            .expect("successful resize is recorded before reply")
+            .clone())
     }
 
     /// Return the current immutable boot identity and mutation revision.
@@ -257,6 +450,7 @@ impl RuntimeControlExecutor {
             request.operation,
             microsandbox_protocol::jobs::JobOperation::Hello
                 | microsandbox_protocol::jobs::JobOperation::Start { .. }
+                | microsandbox_protocol::jobs::JobOperation::StartWithBindings { .. }
         ) && !self
             .signal_workload
             .ordinary_writer()
@@ -288,6 +482,7 @@ impl RuntimeControlExecutor {
             && matches!(
                 request.operation,
                 microsandbox_protocol::jobs::JobOperation::Start { .. }
+                    | microsandbox_protocol::jobs::JobOperation::StartWithBindings { .. }
                     | microsandbox_protocol::jobs::JobOperation::Write { .. }
                     | microsandbox_protocol::jobs::JobOperation::Eof { .. }
             )
@@ -326,7 +521,40 @@ impl RuntimeControlExecutor {
         &self,
         state: &mut ExecutorState,
         request: ControlRequest,
+        resize_id: Option<String>,
     ) -> ControlResponse {
+        let resize_target = match &request {
+            ControlRequest::CpuTarget { online } => Some(ResizeTarget::Cpus { online: *online }),
+            ControlRequest::MemoryTarget { total_mib } => Some(ResizeTarget::Memory {
+                total_mib: *total_mib,
+            }),
+            _ => None,
+        };
+        if resize_target
+            .as_ref()
+            .is_some_and(|target| !state.resize.admits(target))
+        {
+            return control_error(
+                "resize_generation_exhausted",
+                "resize generation cannot advance",
+            );
+        }
+        if self.signal_workload.exec_defaults_pending()
+            && matches!(
+                request,
+                ControlRequest::CheckpointCreate { .. }
+                    | ControlRequest::DiskCheckpointCreate { .. }
+                    | ControlRequest::BranchCreate { .. }
+                    | ControlRequest::BranchCreateMemfd { .. }
+                    | ControlRequest::Pause
+                    | ControlRequest::PauseWithGuestFlush { .. }
+            )
+        {
+            return control_error(
+                "runtime_busy",
+                "sandbox exec defaults are still being applied",
+            );
+        }
         // Capturing an active job without its host ownership would restore an unattachable
         // process. Gate every full-capture entry point, including legacy and descriptor forms.
         if matches!(
@@ -393,53 +621,117 @@ impl RuntimeControlExecutor {
                     | ControlRequest::BranchCreate { .. }
                     | ControlRequest::BranchCreateMemfd { .. }
             );
-        // The gate, the revision preflight, the dispatch and the bookkeeping tail run through one
-        // function so their order is exercised by a test, not just by review.
-        let outcome = admit_mutation(
+        if let Some(refused) = mutation_preflight_refusal(
             mutation,
             resident_operation,
             state.lifecycle,
             state.revision,
-            &self.resident_paused,
-            || {
-                let pause_policy = match &request {
-                    ControlRequest::PauseWithGuestFlush { guest_flush } => Some(*guest_flush),
-                    _ => None,
-                };
-                let response = self.dispatch(state, request, pause_policy, memory_backing);
-                (state.lifecycle, response)
-            },
-        );
-        state.lifecycle = outcome.lifecycle;
-        state.revision = outcome.revision;
-        outcome.response
-    }
+            state.retention.record().pending,
+        ) {
+            return refused;
+        }
 
-    /// Run one request that the executor has already admitted past its lifecycle gate.
-    ///
-    /// A `return` inside this function leaves `dispatch`, not `execute_locked`: the
-    /// `resident_paused` store and the revision-increment check in `admit_mutation` still run for
-    /// it, exactly as they do for a normal return. An early-return arm added here therefore keeps
-    /// that bookkeeping; give it different semantics only by returning a different lifecycle and
-    /// response, never by skipping the tail.
-    fn dispatch(
-        &self,
-        state: &mut ExecutorState,
-        request: ControlRequest,
-        pause_policy: Option<microsandbox_types::GuestFlush>,
-        memory_backing: Option<Arc<std::fs::File>>,
-    ) -> ControlResponse {
-        match request {
+        if let ControlRequest::MemoryTarget { total_mib } = &request
+            && let Some(reason) = self.unsafe_memory_shrink(*total_mib)
+        {
+            return control_error("memory_pressure", reason);
+        }
+
+        if mutation {
+            // Even a failed capture can pause and resume the VM without advancing the public
+            // revision. Invalidate in-flight guest evidence before attempting any mutation.
+            state.resize.invalidate_observation();
+            self.resize_observer.wake.notify_one();
+        }
+        let pause_policy = match &request {
+            ControlRequest::PauseWithGuestFlush { guest_flush } => Some(*guest_flush),
+            _ => None,
+        };
+        let configuration_change = matches!(
+            request,
+            ControlRequest::CpuTarget { .. }
+                | ControlRequest::MemoryTarget { .. }
+                | ControlRequest::RootDiskGrow { .. }
+                | ControlRequest::SecretsUpdate { .. }
+        );
+        let mut next_source = if configuration_change {
+            let source = state
+                .retention
+                .record()
+                .confirmed
+                .as_ref()
+                .filter(|confirmed| confirmed.owner == state.retention.record().owner)
+                .and_then(|confirmed| confirmed.source.clone());
+            let next_source = source.and_then(|source| retained_source_after(source, &request));
+            if let Err(error) = state.retention.begin_modify() {
+                return control_error(
+                    "configuration_not_applied",
+                    format!(
+                        "change refused before application: cannot record configuration transition: {error}"
+                    ),
+                );
+            }
+            next_source
+        } else {
+            None
+        };
+        let response = match request {
             ControlRequest::DiskCheckpointCreate {
+                retain_configuration,
+                retain_configuration_block_capacity,
+                retain_configuration_exec_limits,
+                retain_configuration_freeze_resources,
+                retain_configuration_storage,
                 checkpoint_id,
                 guest_flush,
             } => {
+                if retain_configuration_block_capacity == Some(true)
+                    && retain_configuration_storage != Some(true)
+                {
+                    return control_error(
+                        "invalid_request",
+                        "block capacity requires mounted storage evidence",
+                    );
+                }
+                if (retain_configuration_storage == Some(true)
+                    || retain_configuration_exec_limits == Some(true)
+                    || retain_configuration_freeze_resources == Some(true))
+                    && retain_configuration != Some(true)
+                {
+                    return control_error(
+                        "invalid_request",
+                        "optional evidence requires configuration capture",
+                    );
+                }
                 state.lifecycle = RuntimeLifecycle::Quiescing;
+                let configuration = retain_configuration.unwrap_or(false).then(|| {
+                    crate::retention::ConfigurationCaptureContext::new(
+                        &state.retention,
+                        &self.retention_db,
+                        self.runtime_script_root.as_ref(),
+                        (retain_configuration_storage == Some(true))
+                            .then_some(&self.mounted_filesystems),
+                        (retain_configuration_block_capacity == Some(true))
+                            .then_some(&self.managed_block_mounts),
+                        // Ready belongs to this executor's guest and the policy is immutable.
+                        // Older guests omit it; never manufacture current defaults as evidence.
+                        (retain_configuration_exec_limits == Some(true))
+                            .then(|| {
+                                self.signal_workload
+                                    .ready()
+                                    .ok()
+                                    .and_then(|(_, ready)| ready.public.exec_limits)
+                            })
+                            .flatten(),
+                        retain_configuration_freeze_resources == Some(true),
+                    )
+                });
                 match state.checkpoint.capture_disk(
                     &self.vm,
                     &checkpoint_id,
                     state.user_pause.as_ref(),
                     guest_flush,
+                    configuration.as_ref(),
                 ) {
                     Ok(result) => {
                         state.lifecycle = if state.user_pause.is_some() {
@@ -454,6 +746,12 @@ impl RuntimeControlExecutor {
                         }
                     }
                     Err(error) => {
+                        tracing::warn!(
+                            checkpoint_id = %checkpoint_id,
+                            keep_paused = error.keep_paused,
+                            error = %error,
+                            "disk checkpoint control request failed"
+                        );
                         if error.keep_paused {
                             state.user_pause = None;
                         }
@@ -593,6 +891,13 @@ impl RuntimeControlExecutor {
                         }
                     }
                     Err(error) => {
+                        tracing::warn!(
+                            branch_id = %branch_id,
+                            child = %child_name,
+                            keep_paused = error.keep_paused,
+                            error = %error,
+                            "branch control request failed"
+                        );
                         if error.keep_paused {
                             state.user_pause = None;
                         }
@@ -606,12 +911,57 @@ impl RuntimeControlExecutor {
                 }
             }
             ControlRequest::CheckpointCreate {
+                retain_configuration,
+                retain_configuration_block_capacity,
+                retain_configuration_exec_limits,
+                retain_configuration_freeze_resources,
+                retain_configuration_storage,
                 guest_flush,
                 checkpoint_id,
                 intent,
                 record_integrity,
             } => {
+                if retain_configuration_block_capacity == Some(true)
+                    && retain_configuration_storage != Some(true)
+                {
+                    return control_error(
+                        "invalid_request",
+                        "block capacity requires mounted storage evidence",
+                    );
+                }
+                if (retain_configuration_storage == Some(true)
+                    || retain_configuration_exec_limits == Some(true)
+                    || retain_configuration_freeze_resources == Some(true))
+                    && retain_configuration != Some(true)
+                {
+                    return control_error(
+                        "invalid_request",
+                        "optional evidence requires configuration capture",
+                    );
+                }
                 state.lifecycle = RuntimeLifecycle::Quiescing;
+                let configuration = retain_configuration.unwrap_or(false).then(|| {
+                    crate::retention::ConfigurationCaptureContext::new(
+                        &state.retention,
+                        &self.retention_db,
+                        self.runtime_script_root.as_ref(),
+                        (retain_configuration_storage == Some(true))
+                            .then_some(&self.mounted_filesystems),
+                        (retain_configuration_block_capacity == Some(true))
+                            .then_some(&self.managed_block_mounts),
+                        // Ready belongs to this executor's guest and the policy is immutable.
+                        // Older guests omit it; never manufacture current defaults as evidence.
+                        (retain_configuration_exec_limits == Some(true))
+                            .then(|| {
+                                self.signal_workload
+                                    .ready()
+                                    .ok()
+                                    .and_then(|(_, ready)| ready.public.exec_limits)
+                            })
+                            .flatten(),
+                        retain_configuration_freeze_resources == Some(true),
+                    )
+                });
                 match state.checkpoint.capture(
                     &self.vm,
                     &checkpoint_id,
@@ -629,6 +979,7 @@ impl RuntimeControlExecutor {
                     state.user_pause.as_ref(),
                     record_integrity,
                     guest_flush,
+                    configuration.as_ref(),
                 ) {
                     Ok(result) => {
                         state.lifecycle = if state.user_pause.is_some() {
@@ -639,6 +990,12 @@ impl RuntimeControlExecutor {
                         checkpoint_response(Some(result), true, None, None)
                     }
                     Err(error) => {
+                        tracing::warn!(
+                            checkpoint_id = %checkpoint_id,
+                            keep_paused = error.keep_paused,
+                            error = %error,
+                            "checkpoint control request failed"
+                        );
                         // A failed rebind can invalidate the user's original pause authority.
                         // Recovery-owned suspension must never be released by ordinary resume.
                         if error.keep_paused {
@@ -659,7 +1016,102 @@ impl RuntimeControlExecutor {
                 }
             }
             request => self.handle_request(request),
+        };
+        self.resident_paused.store(
+            state.lifecycle != RuntimeLifecycle::Running,
+            std::sync::atomic::Ordering::Release,
+        );
+        // A partially applied secret batch changes authoritative state too.
+        let partial = matches!(
+            response.secret_result,
+            Some(microsandbox_protocol::control::SecretsResult::Failed {
+                applied_count: 1..,
+                ..
+            })
+        );
+        if response.ok
+            && let Some(target) = resize_target
+        {
+            let (accepted, status) = match &target {
+                ResizeTarget::Cpus { online } => {
+                    let observed = response
+                        .cpu
+                        .as_ref()
+                        .expect("CPU setter returns its accepted state");
+                    (
+                        ResizeTarget::Cpus {
+                            online: observed.requested_online,
+                        },
+                        ResourceResizeStatus {
+                            resource: ResourceKind::Cpus,
+                            requested: online.to_string(),
+                            actual: observed.actual_online.to_string(),
+                            enforced: observed.enforced.to_string(),
+                            state: ResourceConvergenceState::Accepted,
+                        },
+                    )
+                }
+                ResizeTarget::Memory { total_mib } => {
+                    let observed = response
+                        .memory
+                        .as_ref()
+                        .expect("memory setter returns its accepted state");
+                    (
+                        ResizeTarget::Memory {
+                            total_mib: observed.target_mib,
+                        },
+                        ResourceResizeStatus {
+                            resource: ResourceKind::Memory,
+                            requested: format!("{total_mib} MiB"),
+                            actual: format!("{} MiB", observed.current_mib),
+                            enforced: format!("{} MiB", observed.target_mib),
+                            state: ResourceConvergenceState::Accepted,
+                        },
+                    )
+                }
+            };
+            let id = resize_id.unwrap_or_else(|| format!("legacy-{}", new_runtime_boot_id()));
+            state.resize.accepted(id, target, accepted, status);
         }
+        if let Some(refused) = commit_mutation_revision(
+            mutation,
+            response.ok || partial,
+            &mut state.revision,
+            &mut state.lifecycle,
+        ) {
+            return refused;
+        }
+        if configuration_change && response.ok {
+            // Native setters clamp/round requests. Persist their accepted target, not the
+            // caller's unbounded number and not guest convergence/plugged capacity.
+            if let Some(source) = next_source.as_mut() {
+                if let Some(memory) = response.memory {
+                    source["resources"]["memory_mib"] = memory.target_mib.into();
+                }
+                if let Some(cpu) = response.cpu {
+                    source["resources"]["cpus"] = cpu.enforced.into();
+                }
+            }
+            if let Err(error) = state.retention.confirm(next_source) {
+                // The revision already advanced because the effect happened. Preserve the pending
+                // fence and report through the existing envelope, including to legacy JSON callers.
+                return ControlResponse {
+                    ok: false,
+                    error_code: Some("configuration_outcome_unknown".into()),
+                    error: Some(format!(
+                        "change may have applied but configuration confirmation failed; \
+                         outcome uncertain; the runtime remains running: {error}"
+                    )),
+                    // A Complete secret result otherwise takes precedence over ok=false in
+                    // framed projection and would hide the failed durable confirmation.
+                    secret_result: None,
+                    ..response
+                };
+            }
+        }
+        // Failed operations retain the pending fence. In particular, a partial secret batch
+        // cannot turn the previous confirmed configuration back into current evidence.
+        response
     }
 
     fn handle_request(&self, request: ControlRequest) -> ControlResponse {
@@ -701,6 +1153,12 @@ impl RuntimeControlExecutor {
                 control_protocols: Some(vec!["json".into(), "cbor".into()]),
                 ok: true,
                 capabilities: Some(ControlCapabilities {
+                    resize_operations: true,
+                    configuration_capture: true,
+                    configuration_block_capacity: true,
+                    configuration_exec_limits: true,
+                    configuration_freeze_resources: true,
+                    configuration_storage: true,
                     cpu_resize: self.vm.cpu_resize_supported(),
                     memory_resize: self.vm.memory_resize_supported(),
                     secrets_update: self.secrets_update_supported(),
@@ -715,6 +1173,7 @@ impl RuntimeControlExecutor {
                     root_disk_grow: true,
                     pause_resume: self.vm.clock_sync_supported(),
                     network_policy_update: self.network_policy_update_supported(),
+                    placeholder_passthrough_update: self.placeholder_passthrough_update_supported(),
                 }),
                 ..Default::default()
             },
@@ -733,9 +1192,10 @@ impl RuntimeControlExecutor {
             }
             ControlRequest::CpuState => cpu(self.vm.cpu_state()),
             ControlRequest::SecretsUpdate { changes } => self.handle_secrets_update(changes),
-            ControlRequest::NetworkPolicyReplace { policy } => {
-                self.handle_network_policy_replace(policy)
-            }
+            ControlRequest::NetworkPolicyReplace {
+                policy,
+                placeholder_passthrough_hosts,
+            } => self.handle_network_policy_replace(policy, placeholder_passthrough_hosts),
             ControlRequest::CheckpointCreate { .. }
             | ControlRequest::DiskCheckpointCreate { .. }
             | ControlRequest::BranchCreate { .. }
@@ -754,7 +1214,7 @@ impl RuntimeControlExecutor {
     fn secrets_update_supported(&self) -> bool {
         #[cfg(feature = "net")]
         {
-            self.secrets.is_some()
+            self.secrets_configured
         }
         #[cfg(not(feature = "net"))]
         {
@@ -774,18 +1234,37 @@ impl RuntimeControlExecutor {
         }
     }
 
+    /// Whether live placeholder passthrough hosts can be updated with a policy replacement.
+    fn placeholder_passthrough_update_supported(&self) -> bool {
+        #[cfg(feature = "net")]
+        {
+            self.network_policy.is_some() && self.secrets.is_some()
+        }
+        #[cfg(not(feature = "net"))]
+        {
+            false
+        }
+    }
+
     #[cfg(feature = "net")]
     fn handle_network_policy_replace(
         &self,
         policy: microsandbox_types::NetworkPolicy,
+        placeholder_passthrough_hosts: Option<Vec<microsandbox_types::HostPattern>>,
     ) -> ControlResponse {
-        super::handler::apply_network_policy_replace(self.network_policy.as_ref(), policy)
+        super::handler::apply_network_policy_replace(
+            self.network_policy.as_ref(),
+            self.secrets.as_ref(),
+            policy,
+            placeholder_passthrough_hosts,
+        )
     }
 
     #[cfg(not(feature = "net"))]
     fn handle_network_policy_replace(
         &self,
         _policy: microsandbox_types::NetworkPolicy,
+        _placeholder_passthrough_hosts: Option<Vec<microsandbox_types::HostPattern>>,
     ) -> ControlResponse {
         // The same refusal a `net` runtime with no handle gives: nothing was mutated, so the peer
         // must not read the effect as unknown.
@@ -849,75 +1328,126 @@ impl RuntimeControlExecutor {
 // Functions
 //--------------------------------------------------------------------------------------------------
 
-/// Run the mutation gate, the revision preflight, one dispatch and the bookkeeping tail, in that
-/// order.
+fn retained_source_after(
+    mut source: serde_json::Value,
+    request: &ControlRequest,
+) -> Option<serde_json::Value> {
+    match request {
+        ControlRequest::CpuTarget { online } => {
+            *source.get_mut("resources")?.get_mut("cpus")? = (*online).into();
+        }
+        ControlRequest::MemoryTarget { total_mib } => {
+            *source.get_mut("resources")?.get_mut("memory_mib")? = (*total_mib).into();
+        }
+        ControlRequest::RootDiskGrow { size_bytes } => {
+            let image = source.get_mut("image")?.get_mut("Oci")?;
+            if image
+                .get("root_disk")
+                .is_none_or(serde_json::Value::is_null)
+            {
+                image["root_disk"] = serde_json::json!({"kind": "managed"});
+            }
+            let root = image.get_mut("root_disk")?;
+            if !matches!(root.get("kind")?.as_str()?, "managed" | "flat") {
+                return None;
+            }
+            if size_bytes % (1024 * 1024) != 0 {
+                return None;
+            }
+            root["size_mib"] = (size_bytes / (1024 * 1024)).into();
+        }
+        ControlRequest::SecretsUpdate { changes } => {
+            if changes.is_empty() {
+                return Some(source);
+            }
+            let secrets = source.get_mut("network")?.get_mut("secrets")?;
+            let mut config: microsandbox_types::SecretsConfig =
+                serde_json::from_value(secrets.clone()).ok()?;
+            for change in changes {
+                match change {
+                    SecretLiveChange::Remove { name } => {
+                        config.secrets.retain(|entry| entry.env_var != *name);
+                    }
+                    SecretLiveChange::SetAllowedHosts { name, hosts } => {
+                        let entry = config
+                            .secrets
+                            .iter_mut()
+                            .find(|entry| entry.env_var == *name)?;
+                        entry.allowed_hosts = hosts
+                            .iter()
+                            .map(|host| microsandbox_types::HostPattern::parse(host))
+                            .collect();
+                    }
+                    SecretLiveChange::Rotate { .. } => {
+                        // Legacy control carries resolved values, not source-reference provenance.
+                        // Never persist that plaintext as user-declared source or keep a stale
+                        // reference. The source-aware mutation handoff must supply this evidence.
+                        return None;
+                    }
+                }
+            }
+            *secrets = serde_json::to_value(config).ok()?;
+        }
+        _ => {}
+    }
+    Some(source)
+}
+
+/// Commit the bookkeeping half of a dispatched mutation.
 ///
-/// Split out of `execute_locked` so the order itself is testable: a test can hand this function a
-/// terminal revision and a dispatcher that would change real state, and prove the dispatcher never
-/// ran. `dispatch` reports the lifecycle it leaves behind, because the resident-pause flag mirrors
-/// the lifecycle the request ended at.
-fn admit_mutation<F>(
+/// Production dispatch and the control-path tests call this same function, so revision
+/// exhaustion cannot be tested against a divergent copy of the lifecycle transition.
+fn commit_mutation_revision(
+    mutation: bool,
+    applied: bool,
+    revision: &mut u64,
+    lifecycle: &mut RuntimeLifecycle,
+) -> Option<ControlResponse> {
+    if !mutation || !applied {
+        return None;
+    }
+    match revision.checked_add(1) {
+        Some(next) => {
+            *revision = next;
+            None
+        }
+        None => {
+            *lifecycle = RuntimeLifecycle::Retiring;
+            Some(control_error(
+                "revision_exhausted",
+                "runtime mutation revision is exhausted",
+            ))
+        }
+    }
+}
+
+/// Shared preflight for mutation admission and revision exhaustion.
+///
+/// Production dispatch and the test seam call this same gate so tests cannot
+/// drift from the lifecycle and refusal behavior they claim to cover.
+fn mutation_preflight_refusal(
     mutation: bool,
     resident_operation: bool,
     lifecycle: RuntimeLifecycle,
     revision: u64,
-    resident_paused: &std::sync::atomic::AtomicBool,
-    dispatch: F,
-) -> MutationOutcome
-where
-    F: FnOnce() -> (RuntimeLifecycle, ControlResponse),
-{
+    pending: Option<crate::retention::RetentionTransition>,
+) -> Option<ControlResponse> {
+    if mutation && pending == Some(crate::retention::RetentionTransition::Start) {
+        return Some(control_error(
+            "runtime_busy",
+            "runtime activation has not confirmed its configuration",
+        ));
+    }
     if mutation && lifecycle != RuntimeLifecycle::Running && !resident_operation {
-        return MutationOutcome {
-            lifecycle,
-            revision,
-            response: control_error(
-                "runtime_busy",
-                "runtime lifecycle does not currently admit mutations",
-            ),
-        };
+        return Some(control_error(
+            "runtime_busy",
+            "runtime lifecycle does not currently admit mutations",
+        ));
     }
-    // Refuse an exhausted bookkeeping revision before dispatch, so a swap can never be applied and
-    // then reported as a failure that loses the new revision. This moves the `u64::MAX` refusal
-    // ahead of dispatch for every mutation, which is unreachable in practice.
-    if let Some(refused) = exhausted_mutation_refusal(mutation, revision) {
-        return MutationOutcome {
-            lifecycle: RuntimeLifecycle::Retiring,
-            revision,
-            response: refused,
-        };
-    }
-
-    let (lifecycle, response) = dispatch();
-    resident_paused.store(
-        lifecycle != RuntimeLifecycle::Running,
-        std::sync::atomic::Ordering::Release,
-    );
-    // A partially applied secret batch changes authoritative state too.
-    let partial = matches!(
-        response.secret_result,
-        Some(microsandbox_protocol::control::SecretsResult::Failed {
-            applied_count: 1..,
-            ..
-        })
-    );
-    let revision = if mutation && (response.ok || partial) {
-        // The preflight above proved this cannot overflow.
-        revision + 1
-    } else {
-        revision
-    };
-    MutationOutcome {
-        lifecycle,
-        revision,
-        response,
-    }
+    exhausted_mutation_refusal(mutation, revision)
 }
 
 /// Refusal for a mutation whose bookkeeping revision cannot advance.
-///
-/// Runs under the state mutex after the lifecycle gate and before dispatch, so a refusal can
-/// never follow a change. `effect: none` tells the framed peer nothing was mutated.
 fn exhausted_mutation_refusal(mutation: bool, revision: u64) -> Option<ControlResponse> {
     if !mutation || revision.checked_add(1).is_some() {
         return None;
@@ -971,6 +1501,7 @@ fn checkpoint_response(
     error: Option<String>,
 ) -> ControlResponse {
     let checkpoint = result.map(|result| CheckpointControlState {
+        configuration: result.configuration,
         checkpoint_id: result.checkpoint_id,
         checkpoint_root: result.checkpoint_root,
         path: result.path,
@@ -992,13 +1523,10 @@ fn checkpoint_response(
 }
 
 fn persist_runtime_boot_id(runtime_dir: &Path, boot_id: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(runtime_dir)?;
+    microsandbox_utils::private_file::create_private_dir_all(runtime_dir)?;
     let target = runtime_dir.join(RUNTIME_BOOT_ID_FILE);
     let temporary = unique_temporary_path(runtime_dir, RUNTIME_BOOT_ID_FILE);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
+    let mut file = microsandbox_utils::private_file::create_new(&temporary)?;
     file.write_all(boot_id.as_bytes())?;
     file.write_all(b"\n")?;
     // This file is diagnostic/live discovery, not a restart journal. Fencing uses the new
@@ -1087,6 +1615,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retained_projection_preserves_ceilings_and_does_not_invent_secret_provenance() {
+        let source = serde_json::json!({
+            "resources": {"cpus": 1, "memory_mib": 256, "max_cpus": 4, "max_memory_mib": 1024},
+            "image": {"Oci": {"reference": "alpine"}}
+        });
+        let cpu = retained_source_after(source.clone(), &ControlRequest::CpuTarget { online: 2 })
+            .unwrap();
+        assert_eq!(cpu["resources"]["cpus"], 2);
+        assert_eq!(cpu["resources"]["max_cpus"], 4);
+        let memory = retained_source_after(
+            source.clone(),
+            &ControlRequest::MemoryTarget { total_mib: 512 },
+        )
+        .unwrap();
+        assert_eq!(memory["resources"]["memory_mib"], 512);
+        assert_eq!(memory["resources"]["max_memory_mib"], 1024);
+        let disk = retained_source_after(
+            source.clone(),
+            &ControlRequest::RootDiskGrow {
+                size_bytes: 8192 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+        assert_eq!(disk["image"]["Oci"]["root_disk"]["kind"], "managed");
+        assert_eq!(disk["image"]["Oci"]["root_disk"]["size_mib"], 8192);
+        assert!(
+            retained_source_after(source, &ControlRequest::SecretsUpdate { changes: vec![] })
+                .is_some()
+        );
+    }
+
+    #[test]
     fn unsupported_pause_and_resume_refuse_before_idempotent_mutation() {
         for request in [ControlRequest::Pause, ControlRequest::Resume] {
             let refused = unsupported_lifecycle_request(&request, false).unwrap();
@@ -1121,14 +1681,13 @@ mod tests {
 
     /// A refused preflight never reaches the swap point, so the policy keeps its revision.
     ///
-    /// The dispatcher is the real one (`apply_network_policy_replace` against a real handle), and
-    /// it reports whether it ran at all: if the preflight were dropped or moved after dispatch,
-    /// the policy would change here and the test would see it.
+    /// The production preflight and revision bookkeeping functions are used directly with the
+    /// real dispatcher (`apply_network_policy_replace` against a real handle). If the gate were
+    /// dropped or moved after dispatch, the policy would change here and the test would see it.
     #[cfg(feature = "net")]
     #[test]
     fn a_refused_preflight_leaves_the_network_policy_untouched() {
         use std::cell::Cell;
-        use std::sync::atomic::AtomicBool;
 
         use microsandbox_network::policy::NetworkPolicy;
         use microsandbox_network::policy::handle::NetworkPolicyHandle;
@@ -1142,59 +1701,46 @@ mod tests {
             rules: Vec::new(),
         };
         let dispatched = Cell::new(false);
+        let mut lifecycle = RuntimeLifecycle::Running;
+        let mut revision = u64::MAX;
 
-        let outcome = admit_mutation(
-            true,
-            false,
-            RuntimeLifecycle::Running,
-            u64::MAX,
-            &AtomicBool::new(false),
-            || {
-                dispatched.set(true);
-                (
-                    RuntimeLifecycle::Running,
-                    apply_network_policy_replace(Some(&handle), replacement.clone()),
-                )
-            },
-        );
-
+        let refused = mutation_preflight_refusal(true, false, lifecycle, revision, None)
+            .expect("exhausted revision must be refused");
         assert!(!dispatched.get(), "the preflight must precede dispatch");
-        assert!(!outcome.response.ok);
+        assert!(!refused.ok);
+        assert_eq!(refused.error_code.as_deref(), Some("revision_exhausted"));
+        assert_eq!(refused.error_effect, Some(ErrorEffect::None));
         assert_eq!(
-            outcome.response.error_code.as_deref(),
-            Some("revision_exhausted")
+            lifecycle,
+            RuntimeLifecycle::Running,
+            "a refused preflight must not retire the runtime"
         );
-        assert_eq!(
-            outcome.response.error_effect,
-            Some(ErrorEffect::None),
-            "the refusal precedes any change"
-        );
-        assert_eq!(outcome.lifecycle, RuntimeLifecycle::Retiring);
-        assert_eq!(outcome.revision, u64::MAX);
+        assert_eq!(revision, u64::MAX);
         assert_eq!(handle.revision(), 1, "the policy must be untouched");
         assert!(handle.load().rules.is_empty());
+        assert!(commit_mutation_revision(true, false, &mut revision, &mut lifecycle).is_none());
 
         // One revision below the terminal value the same dispatcher runs, the swap lands and the
-        // bookkeeping revision advances: the tail is part of the same unit.
-        let outcome = admit_mutation(
-            true,
-            false,
-            RuntimeLifecycle::Running,
-            u64::MAX - 1,
-            &AtomicBool::new(false),
-            || {
-                dispatched.set(true);
-                (
-                    RuntimeLifecycle::Running,
-                    apply_network_policy_replace(Some(&handle), replacement),
-                )
-            },
-        );
-
+        // production bookkeeping advances the revision: the tail is part of the same unit.
+        revision = u64::MAX - 1;
+        assert!(mutation_preflight_refusal(true, false, lifecycle, revision, None).is_none());
+        dispatched.set(true);
+        let response = apply_network_policy_replace(Some(&handle), None, replacement, None);
+        assert!(response.ok, "{:?}", response.error_code);
+        assert!(commit_mutation_revision(true, true, &mut revision, &mut lifecycle).is_none());
         assert!(dispatched.get());
-        assert!(outcome.response.ok, "{:?}", outcome.response.error_code);
-        assert_eq!(outcome.revision, u64::MAX);
+        assert_eq!(revision, u64::MAX);
         assert_eq!(handle.revision(), 2);
+
+        // Dispatch can race with another path that consumes the last revision; committing
+        // after dispatch must refuse and retire instead of wrapping or leaving state usable.
+        let mut lifecycle = RuntimeLifecycle::Running;
+        let mut revision = u64::MAX;
+        let refused = commit_mutation_revision(true, true, &mut revision, &mut lifecycle)
+            .expect("terminal revision rejection");
+        assert_eq!(refused.error_code.as_deref(), Some("revision_exhausted"));
+        assert_eq!(lifecycle, RuntimeLifecycle::Retiring);
+        assert_eq!(revision, u64::MAX);
     }
 
     #[test]
@@ -1224,3 +1770,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "resize_read_tests.rs"]
+mod resize_read_tests;

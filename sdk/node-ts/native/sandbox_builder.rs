@@ -28,7 +28,7 @@ use crate::pull_progress::JsPullProgressStream;
 use crate::registry_builder::JsRegistryConfigBuilder;
 use crate::root_disk_builder::JsRootDiskBuilder;
 use crate::sandbox::Sandbox;
-use crate::secret_builder::JsSecretBuilder;
+use crate::secret_builder::{JsSecretBuilder, JsSecretsBuilder};
 use crate::tls_builder::JsTlsBuilder;
 
 // Hint to the napi codegen so `dns/tls/secret` callbacks below also
@@ -39,6 +39,7 @@ type _NapiHints = (
     JsDnsBuilder,
     JsTlsBuilder,
     JsSecretBuilder,
+    JsSecretsBuilder,
     JsOutboundProxyBuilder,
     JsSocks4ProxyBuilder,
     JsSocks5ProxyBuilder,
@@ -50,7 +51,7 @@ type _NapiHints = (
 
 /// Fluent builder for a sandbox. Mirrors `microsandbox::sandbox::SandboxBuilder`
 /// 1:1; setters mutate in place and return `this`. Closure-style
-/// sub-builders (volume / patch / network / secret / registry / imageWith)
+/// sub-builders (volume / patch / network / secret / secrets / registry / imageWith)
 /// receive a fresh napi-wrapped builder, let JS chain on it, and route
 /// the result back through the core SDK's closure callback. Sandbox names are
 /// limited to 128 UTF-8 bytes.
@@ -69,10 +70,8 @@ impl JsSandboxBuilder {
     /// Start building a sandbox. Names are limited to 128 UTF-8 bytes.
     #[napi(constructor)]
     pub fn new(name: String) -> Self {
-        Self {
-            inner: Some(microsandbox::Sandbox::builder(name)),
-            outbound_proxy: None,
-        }
+        let builder = microsandbox::Sandbox::builder(name.clone());
+        Self::from_builder(name, builder)
     }
 
     /// Set the rootfs image source. Accepts an OCI reference or a host
@@ -672,6 +671,21 @@ impl JsSandboxBuilder {
         Ok(self)
     }
 
+    /// Configure sandbox-wide secret defaults via a callback.
+    #[napi]
+    pub fn secrets(
+        &mut self,
+        env: &Env,
+        configure: Function<ClassInstance<JsSecretsBuilder>, ClassInstance<JsSecretsBuilder>>,
+    ) -> Result<&Self> {
+        let initial = JsSecretsBuilder::new().into_instance(env)?;
+        let mut returned = configure.call(initial)?;
+        let defaults = returned.take_inner_builder()?;
+        let previous = self.take_inner();
+        self.inner = Some(previous.secrets(|_| defaults));
+        Ok(self)
+    }
+
     /// Shorthand: add a secret. Auto-generates the placeholder as
     /// `$MSB_<env_var>` and allows substitution only on `allowed_host`.
     #[napi(js_name = "secretEnv")]
@@ -751,20 +765,20 @@ impl JsSandboxBuilder {
     }
 
     /// Auto-stop after `secs` seconds.
-    #[napi(js_name = "maxDuration")]
+    #[napi(js_name = "maxDurationSeconds")]
     pub fn max_duration(&mut self, secs: f64) -> Result<&Self> {
         let secs = crate::numeric::safe_integer(secs, "secs")?;
         let prev = self.take_inner();
-        self.inner = Some(prev.max_duration(secs));
+        self.inner = Some(prev.max_duration(std::time::Duration::from_secs(secs)));
         Ok(self)
     }
 
     /// Auto-stop after `secs` seconds of inactivity.
-    #[napi(js_name = "idleTimeout")]
+    #[napi(js_name = "idleTimeoutSeconds")]
     pub fn idle_timeout(&mut self, secs: f64) -> Result<&Self> {
         let secs = crate::numeric::safe_integer(secs, "secs")?;
         let prev = self.take_inner();
-        self.inner = Some(prev.idle_timeout(secs));
+        self.inner = Some(prev.idle_timeout(std::time::Duration::from_secs(secs)));
         Ok(self)
     }
 
@@ -958,5 +972,17 @@ impl JsSandboxBuilder {
         self.inner
             .take()
             .expect("SandboxBuilder used after consumption")
+    }
+}
+
+impl JsSandboxBuilder {
+    pub(crate) fn from_builder(
+        _name: String,
+        builder: microsandbox::sandbox::SandboxBuilder,
+    ) -> Self {
+        Self {
+            inner: Some(builder),
+            outbound_proxy: None,
+        }
     }
 }

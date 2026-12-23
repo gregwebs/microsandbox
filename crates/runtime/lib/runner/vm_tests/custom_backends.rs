@@ -184,6 +184,7 @@ fn config(directory: &Path) -> Config {
     Config {
         agent_transport: AgentTransportProfile::Combined,
         sandbox_name: "custom-backends".into(),
+        retention_source: None,
         sandbox_id: 1,
         log_level: None,
         sandbox_db_path: directory.join("unused.db"),
@@ -254,6 +255,8 @@ fn config(directory: &Path) -> Config {
             ),
             #[cfg(feature = "net")]
             deployment_profile: Default::default(),
+            #[cfg(feature = "net")]
+            multi_tenant: Default::default(),
             #[cfg(feature = "net")]
             sandbox_slot: 1,
             #[cfg(feature = "net")]

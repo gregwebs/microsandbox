@@ -476,9 +476,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 mod tests {
     use super::*;
 
-    /// The directory map a watch-loop test drives, plus the receivers that keep
-    /// each directory's watch channel alive.
-    type DirsAndReceivers = (
+    /// Signal map and the retained receivers that keep its senders alive.
+    type WatchedDirs = (
         Arc<Mutex<HashMap<PathBuf, DirEntry>>>,
         Vec<watch::Receiver<u64>>,
     );
@@ -486,7 +485,7 @@ mod tests {
     /// Build a `dirs` map with the given directories, each with a fresh
     /// signal and refcount 1, plus a retained receiver per dir so the
     /// senders observe changes.
-    fn map_with(dirs: &[&std::path::Path]) -> DirsAndReceivers {
+    fn map_with(dirs: &[&std::path::Path]) -> WatchedDirs {
         let map = Arc::new(Mutex::new(HashMap::new()));
         let mut receivers = Vec::new();
         {

@@ -51,6 +51,11 @@ fn secrets_update_round_trips_through_json() {
 #[test]
 fn checkpoint_request_round_trips_through_json() {
     let request = ControlRequest::CheckpointCreate {
+        retain_configuration: None,
+        retain_configuration_block_capacity: None,
+        retain_configuration_exec_limits: None,
+        retain_configuration_freeze_resources: None,
+        retain_configuration_storage: None,
         guest_flush: None,
         record_integrity: false,
         checkpoint_id: "checkpoint_0123456789abcdef".into(),
@@ -67,6 +72,11 @@ fn checkpoint_request_round_trips_through_json() {
     assert!(matches!(
         parsed,
         ControlRequest::CheckpointCreate {
+            retain_configuration: None,
+            retain_configuration_block_capacity: None,
+            retain_configuration_exec_limits: None,
+            retain_configuration_freeze_resources: None,
+            retain_configuration_storage: None,
             guest_flush: None,
             record_integrity: false,
             checkpoint_id,
@@ -78,6 +88,11 @@ fn checkpoint_request_round_trips_through_json() {
 #[test]
 fn disk_only_capture_has_a_distinct_wire_operation() {
     let request = ControlRequest::DiskCheckpointCreate {
+        retain_configuration: None,
+        retain_configuration_block_capacity: None,
+        retain_configuration_exec_limits: None,
+        retain_configuration_freeze_resources: None,
+        retain_configuration_storage: None,
         guest_flush: None,
         checkpoint_id: "disk_test".into(),
     };
@@ -87,7 +102,7 @@ fn disk_only_capture_has_a_distinct_wire_operation() {
         "disk_checkpoint_create"
     );
     assert!(
-        matches!(serde_json::from_str::<ControlRequest>(&json).unwrap(), ControlRequest::DiskCheckpointCreate { checkpoint_id, guest_flush: None } if checkpoint_id == "disk_test")
+        matches!(serde_json::from_str::<ControlRequest>(&json).unwrap(), ControlRequest::DiskCheckpointCreate { checkpoint_id, guest_flush: None, .. } if checkpoint_id == "disk_test")
     );
     // An older runtime's capability response cannot accidentally opt into this operation.
     let old: ControlCapabilities = serde_json::from_str(r#"{"cpu_resize":false,"memory_resize":false,"secrets_update":false,"checkpoint_create":true}"#).unwrap();
@@ -129,6 +144,12 @@ fn capabilities_response_serializes_flags() {
     let response = ControlResponse {
         ok: true,
         capabilities: Some(ControlCapabilities {
+            resize_operations: false,
+            configuration_capture: true,
+            configuration_block_capacity: true,
+            configuration_exec_limits: true,
+            configuration_freeze_resources: true,
+            configuration_storage: true,
             guest_flush_policy: true,
             optional_disk_integrity: true,
             branch_memfd: false,
@@ -143,6 +164,7 @@ fn capabilities_response_serializes_flags() {
             checkpoint_create: true,
             disk_checkpoint_create: true,
             network_policy_update: true,
+            placeholder_passthrough_update: false,
         }),
         ..Default::default()
     };
@@ -195,6 +217,7 @@ fn network_policy_replace_round_trips_through_json() {
     use microsandbox_types::{Action, NetworkPolicy};
 
     let request = ControlRequest::NetworkPolicyReplace {
+        placeholder_passthrough_hosts: None,
         policy: NetworkPolicy {
             default_egress: Action::Deny,
             default_ingress: Action::Allow,
@@ -207,7 +230,7 @@ fn network_policy_replace_round_trips_through_json() {
     let parsed: ControlRequest = serde_json::from_value(value).unwrap();
     assert!(matches!(
         parsed,
-        ControlRequest::NetworkPolicyReplace { policy }
+        ControlRequest::NetworkPolicyReplace { policy, .. }
             if policy.default_ingress == Action::Allow
     ));
 
@@ -215,7 +238,7 @@ fn network_policy_replace_round_trips_through_json() {
     let line = r#"{"op":"network_policy_replace","policy":{"default_egress":"deny","rules":[]}}"#;
     assert!(matches!(
         serde_json::from_str::<ControlRequest>(line).unwrap(),
-        ControlRequest::NetworkPolicyReplace { policy }
+        ControlRequest::NetworkPolicyReplace { policy, .. }
             if policy.default_egress == Action::Deny
     ));
 }

@@ -7,4 +7,4 @@ pub mod publisher;
 // Re-Exports
 //--------------------------------------------------------------------------------------------------
 
-pub use publisher::{PortCommand, PortPublisher};
+pub use publisher::{BoundPublishedPorts, PortCommand, PortPublisher, PublishedPortBindError};

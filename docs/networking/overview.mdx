@@ -55,13 +55,13 @@ msb create python --name isolated --no-net
 ```
 </CodeGroup>
 
-The TypeScript and Rust examples disable the network device. Python `Network.none()`, Go `NetworkPolicy.None()`, and CLI `--no-net` retain the device but deny traffic in both directions through policy.
+Disabling the network device and denying all traffic are different: a deny-all policy leaves the device present. The examples below show the available option for each client.
 
 Ruby exposes network disablement, host/port allowlists, proxies, and basic TLS interception. Deployment profiles, policy profiles, NAT64, port publishing, and rate limits require TypeScript, Rust, Python, Go, or the CLI; see the [Ruby networking reference](/sdk/ruby/networking) for its available options.
 
 ## Deployment profiles
 
-Local sandboxes use `single-tenant` by default. Use `multi-tenant` for shared hosts: the host then applies a fixed *platform floor* to every sandbox on the machine — public destinations and DNS are allowed, private ranges and the host gateway are not, and egress is denied by default. The floor sits beside each sandbox's own policy instead of inside it, so a sandbox policy can restrict access further but can never relax it, and the host configuration is authoritative on create and restart. `multi-tenant` also forces DNS rebinding protection and stricter connection limits. Cloud chooses its own profile.
+Local sandboxes use `single-tenant` by default. Use `multi-tenant` for shared hosts: it enforces public-network access, DNS rebinding protection, and stricter limits. Sandbox policies can restrict access further. Cloud chooses its own profile.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -108,9 +108,11 @@ msb create python --name shared-worker --deployment-profile multi-tenant
 
 <Accordion title="Deployment restrictions and operator settings">
 
-In `multi-tenant` mode, traffic must pass both the platform's public-network policy and the sandbox's policy. Custom DNS servers and interface overrides are removed; host CA import and published ports are disabled. The sandbox cannot relax these restrictions.
+In `multi-tenant` mode, traffic must pass both the platform's public-network policy and the sandbox's policy. The runtime ignores sandbox DNS and interface overrides and disables host CA import and published ports. Active request interception (`network.intercept`) is refused during network initialization, so a sandbox that enables it cannot start in this profile. See [Request interception](/sandboxes/intercept). Auto-publish is disabled, file-backed secrets are removed, and header credentials are stripped from both the stored configuration and resolved launch inputs. Inline environment-backed secrets remain available. The sandbox cannot relax these restrictions.
 
-An operator can set `deployment_profile` in `~/.microsandbox/config.json` or on `LocalBackend`. This overrides the sandbox's choice on create and restart. Managed cloud requests do not carry a deployment profile; the hosting driver selects it.
+The sandbox DNS gateway uses public resolvers by default on supporting runtimes. Older runtimes use host DNS when no list is configured. Operators can choose resolvers with [`dns.nameservers`](/configuration#dns).
+
+An operator can set `deployment_profile` in `~/.microsandbox/config.json` or on `LocalContext`. This overrides the sandbox's choice on create and restart. Managed cloud requests do not carry a deployment profile; the hosting driver selects it.
 
 </Accordion>
 
@@ -125,6 +127,8 @@ Legacy v0.6.x launch contracts keep their historical default of 256 TCP connecti
 `maxUdpConnections` independently limits host-side UDP relay sessions. Omission is unlimited in `single-tenant` mode and defaults to 1,024 in `multi-tenant` mode; zero explicitly selects unlimited. At a finite limit, a new session evicts the least recently active session. Sessions expire after 60 seconds of inactivity. Historical runtime launch contracts do not support an explicit UDP limit, including zero; the SDK rejects that override with an upgrade-required error instead of silently ignoring it.
 
 `maxInboundTcpConnections` limits active inbound TCP connections across published ports; `0` means unlimited. Omission uses the runtime default: unlimited in **0.7.9+**, or **256** in older versions. Explicit overrides require runtime support or fail with an upgrade-required error. This local-only limit is separate from the listener queue (`tcpAcceptQueueSize`).
+
+When the active inbound limit is full, new connections wait in a shared FIFO queue across published TCP ports. Up to 1,024 connections can wait, for at most 30 seconds each. A full queue or expired wait resets the connection; existing connections continue. Waiting connections use host sockets and file descriptors, but guest-side TCP buffers are allocated only on admission. `tcpAcceptQueueSize` controls the separate kernel listen backlog for each port. With unlimited inbound connections, the listener pauses when its handoff channel fills; no active-slot waiting deadline applies.
 
 On 0.7.9+, finished connections leave the active budget after response delivery. The runtime retains up to 256 finished sockets in TIME-WAIT, evicting the oldest under pressure and shortening protection against delayed packets. Host writes stalled for 30 seconds are closed; successful writes restart the timer.
 
@@ -400,7 +404,13 @@ Domain and domain-suffix rules start with the hostname microsandbox can observe.
 
 For plaintext HTTP, microsandbox can inspect the `Host` header and require it to match the hostname that policy allowed. For HTTPS without TLS interception, or for a host that is configured to bypass interception, the HTTP `Host` header and HTTP/2 `:authority` value are encrypted. In that case microsandbox cannot prove which application hostname the request is using after the TLS session starts.
 
-Strict hostname policy mode is enabled by default: hostname allowlists fail closed unless microsandbox can inspect the request authority. In strict mode, hostname-based allow rules still work for plaintext HTTP and TLS-intercepted HTTPS. Non-intercepted HTTPS is denied when it would otherwise be allowed only by a hostname rule. IP, CIDR, group, and default allow rules are not treated as hostname-based allows. Set `--net-strict=false` or `network.strict: false` in sandbox configuration to opt out.
+Strict hostname policy is enabled by default. When the policy allows a request by hostname, strict mode denies it unless microsandbox can inspect the request authority. IP, CIDR, group, and default allow rules are outside this hostname check. Set `--net-strict=false` or `network.strict: false` in sandbox configuration to opt out.
+
+TLS interception uses port `443` by default. A custom port list replaces that default, so include `443` if you also need to intercept standard HTTPS. See [how to configure intercepted ports](/networking/tls#intercepted-ports).
+
+Outside DNS forwarding, strict mode denies UDP traffic, including QUIC and HTTP/3, when the first matching rule allows it by hostname. For WebSockets, strict mode verifies the hostname during the handshake and permits frames after the upstream server confirms the upgrade.
+
+The `msb` runtime enforces strict UDP policy. If you upgrade only the SDK, an older runtime keeps its previous UDP behavior. Upgrade `msb` and restart running sandboxes to apply the new enforcement.
 
 </Accordion>
 
@@ -579,13 +589,13 @@ The file rotates like `exec.log`: 10 MiB per file, suffixes `.1` to `.4`, lines 
 - The file is created when a sandbox with networking enabled boots, is appended across restarts, and is removed with the sandbox. If it cannot be opened, the runtime logs a warning and runs without it.
 - Revisions are numbered per runtime process and start again at `1` after a restart, so records from different runs can repeat revision numbers. Records carry no run identity.
 - Each record's `revision` is the sandbox policy revision its decision consulted. A `platform` refusal reports the tenant revision in force, because the floor has no revision of its own.
-- The SDK refuses the launch, before the runtime starts, when a writable `--mount` or `--mount-file` bind resolves to the sandboxes state root (`{home}/sandboxes`) or into it, so neither this sandbox's log nor another sandbox's can be rewritten by a guest. The comparison follows symlinks and compares file identity, so an alias, a case variant on a case-insensitive volume, a `..` path through a symlink, a single-file bind and a hard link to a file in this sandbox's log directory are all refused; read-only binds are exempt. One documented exposure remains: a writable bind of an *ancestor* above the state root (`$HOME`, `MSB_HOME`) exposes every sandbox's files, including this log. A hard link created after the launch check is also outside it.
+- The SDK refuses the launch, before the runtime starts, when a writable `--mount` or `--mount-file` bind resolves to the sandbox's own directory or into it, which would let the guest rewrite its own log. The comparison follows symlinks and compares file identity, so an alias, a case variant on a case-insensitive volume, a `..` path through a symlink, a single-file bind and a hard link to a file in the log directory are all refused; read-only binds are exempt. Two documented exposures remain: a writable bind of a *parent* directory (`$HOME`, `MSB_HOME`, the sandboxes directory) still exposes that sandbox's own log, and a writable bind of a *sibling* sandbox's directory lets the guest rewrite that sandbox's log. A hard link created after the launch check is also outside it.
 
 </Accordion>
 
 ## Port mapping
 
-Publish a guest port to your host machine. This example forwards host port `8080` to guest port `80`, listening on `127.0.0.1` by default. Port publishing is local-only.
+Publish a guest port to your host machine. This example forwards host port `8080` to guest port `80`, listening on `127.0.0.1` by default. Startup fails if a host port is already in use. Port publishing is local-only.
 
 <CodeGroup>
 ```typescript TypeScript
@@ -630,6 +640,8 @@ msb create python --name api -p 8080:80
 Use an explicit bind address, such as `0.0.0.0`, only when you intentionally want to listen beyond localhost. `-p 8080:80` and SDK helpers like `.port(8080, 80)` bind to `127.0.0.1`; `-p 127.0.0.1:8080:80` is the same loopback-only shape. `-p 0.0.0.0:8080:80` or a specific LAN interface address makes the host listener reachable outside the machine, subject to your OS firewall and network policy.
 
 If the host starts without IPv4 or IPv6 routes, microsandbox assigns private guest addresses for published ports unless guest addresses are already configured. A specific host bind address must still exist at startup.
+
+If a published TCP or UDP port cannot bind, startup fails and reports the address. During a full restore, queued UDP datagrams are dropped and queued TCP connections can be reset. Wait for the sandbox to become ready before sending requests.
 
 CLI `-p` and YAML `ports` lists also accept inclusive, equal-length port ranges: `-p 8000-8002:80-82` forwards three TCP ports, while `-p 0.0.0.0:10240-11264:10240-11264/udp` publishes 1,025 UDP ports. Ranges expand into the same individual mappings used by the SDKs, with one host socket per port. See [Published ports](/cli/sandbox-commands#published-ports) for validation and host resource requirements.
 
@@ -725,29 +737,39 @@ The `--net-ingress-*` flags mirror the egress flags for inbound traffic (`--net-
 
 ## HTTP denial responses
 
-New local sandboxes return JSON `403 Forbidden` responses for supported denied requests by default, with `code`, `message`, and `domain` fields. A secret-policy denial also carries `credential`, `location`, and `reason`. Set `deny_response: false` to close denied connections without a response. This requires a supporting runtime; cloud behavior is unchanged.
+New sandboxes return JSON `403 Forbidden` responses for supported denied requests by default, with `code`, `message`, and `domain` fields. A secret-policy denial also carries `credential`, `location`, and `reason`. Set `deny_response: false` to close denied connections without a response. When HTTP settings are omitted, the SDK selects the installed local runtime's supported behavior before launch: JSON on current runtimes, text on runtimes that support only text responses, or closing denied connections on runtimes without response support. Cloud sandboxes always return the default JSON responses.
 
 In JSON mode, `network_deny_message` and `secret_deny_message` customize the respective messages. A network message is used as-is. A secret denial's `message` is the engine's facts sentence, naming the refused credential, where it was sent, and to which host, followed by `secret_deny_message` verbatim when one is configured. The destination is in `domain`. Changing a message or format does not override an explicit `deny_response: false`.
 
-Select `deny_response_format: text` for legacy behavior: network denials return plain text, `deny_message` substitutes `{host}`, and secret violations close without a response. The old message setting remains supported but is deprecated for new integrations. Each mode uses only its own message settings. Omitted settings use the runtime defaults: responses enabled with JSON format. Explicit settings take precedence. Cloud accepts the default settings without applying them; enabled custom settings are local-only.
+Select `deny_response_format: text` for legacy behavior: network denials return plain text, `deny_message` substitutes `{host}`, and secret violations close without a response. The old message setting remains supported but is deprecated for new integrations. Each mode uses only its own message settings. Explicit settings require runtime support and are never silently downgraded. An empty HTTP configuration counts as omission; an explicitly selected JSON format remains strict even though it matches the current default. Cloud accepts the default settings without applying them; custom HTTP denial settings are local-only.
 
 <CodeGroup>
 ```typescript TypeScript
+import { NetworkPolicy, Sandbox } from "microsandbox";
+
 await using sb = await Sandbox.builder("agent")
     .image("python")
     .network((n) => n
-        .policy(policy)
-        .tls((t) => t)
+        .policy(NetworkPolicy.builder()
+            .defaultDeny()
+            .egress((e) => e.udp().tcp().port(53).allowHost())
+            .build())
         .http((h) => h
             .denyResponse(true)
             .denyResponseFormat("json")
             .networkDenyMessage("Ask the user for network access.")
             .secretDenyMessage("Ask the user to review secret access.")))
+    .interceptTls()
     .create();
 ```
 
 ```rust Rust
-use microsandbox::sandbox::HttpDenyResponseFormat;
+use microsandbox::{NetworkPolicy, Sandbox, sandbox::HttpDenyResponseFormat};
+
+let policy = NetworkPolicy::builder()
+    .default_deny()
+    .egress(|e| e.udp().tcp().port(53).allow_host())
+    .build()?;
 
 let sb = Sandbox::builder("agent")
     .image("python")
@@ -764,13 +786,17 @@ let sb = Sandbox::builder("agent")
 ```
 
 ```python Python
-from microsandbox import HttpConfig, Network, Sandbox, TlsConfig
+from microsandbox import Action, HttpConfig, Network, NetworkPolicy, Rule, Sandbox, TlsConfig
 
 sb = await Sandbox.create(
     "agent",
     image="python",
     network=Network(
-        policy=policy,
+        policy=NetworkPolicy(
+            default_egress=Action.DENY,
+            default_ingress=Action.DENY,
+            rules=Rule.allow_dns(),
+        ),
         tls=TlsConfig(),
         http=HttpConfig(
             deny_response=True,
@@ -786,9 +812,11 @@ sb = await Sandbox.create(
 sb, err := m.CreateSandbox(ctx, "agent",
     m.WithImage("python"),
     m.WithNetwork(&m.NetworkConfig{
-        Rules:           rules,
+        DefaultEgress:   m.PolicyActionDeny,
+        Rules:           []m.PolicyRule{m.Rule.AllowDNS()},
         TLS:             &m.TLSConfig{},
         HTTP: &m.HTTPConfig{
+            // Empty strings use the default message.
             DenyResponse: true,
             DenyResponseFormat: m.HTTPDenyResponseJSON,
             NetworkDenyMessage: "Ask the user for network access.",
@@ -812,7 +840,7 @@ sb = Microsandbox::Sandbox.create(
 )
 ```
 
-```yaml sandbox.yml
+```yaml Sandboxfile
 network:
   policy: none
   allow: [github.com]
@@ -889,7 +917,7 @@ A secret denial's `message` is one facts sentence, then the configured `secret_d
 
 `{hosts}` is the union of the allowed hosts of every declaration of that placeholder, in configured order, spelled as configured (`api.anthropic.com`, `*.example.com`); a host listed more than once — in any letter case — appears once, as it was first written. More than three hosts are counted as `and N more`.
 
-Both custom messages are JSON-escaped. An omitted network message uses the runtime default and an empty one leaves `message` empty (Go treats an empty string as omitted). A secret denial's message is appended, so an omitted or empty `secret_deny_message` leaves the facts sentence alone. Text mode works with older runtimes that support denial responses. JSON mode requires the new runtime capability; the SDK returns an upgrade-required error if it is missing. An older runtime answers a secret denial with the configured message alone and without the three new fields.
+Both custom messages are JSON-escaped. An omitted network message uses the runtime default and an empty one leaves `message` empty (Go treats an empty string as omitted). A secret denial's message is appended, so an omitted or empty `secret_deny_message` leaves the facts sentence alone. Text mode works with older runtimes that support denial responses. Explicit JSON mode requires the new runtime capability; the SDK returns an upgrade-required error before launch or replacement if it is missing. Newly persisted configurations retain whether HTTP settings were omitted, so restarting with an older runtime preserves the same selection rule. Older saved configurations containing concrete HTTP settings without omission information are treated as explicit. An older runtime answers a secret denial with the configured message alone and without the three new fields.
 
 </Accordion>
 
@@ -944,26 +972,15 @@ Guest `127.0.0.1` is inside the sandbox, not the host. On cloud, the `host` grou
 
 ## Ambient host HTTP proxy
 
-Ambient discovery is **opt-in and off by default**. Turn it on per sandbox with `--proxy-from-env` / `network.proxy_from_env`, or set an ordinary default through `sandbox_defaults.proxy_from_env` or `MSB_PROXY_FROM_ENV`. It never enables networking on its own.
+A local sandbox can opt into the host's `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` environment at each network start. This is off by default; enable it with `network.proxy_from_env: true`, `--proxy-from-env`, or `MSB_PROXY_FROM_ENV=1`. An explicit outbound proxy still wins routing, and the selected endpoint, credentials, and bypass list remain in host memory rather than sandbox configuration or the guest environment. The `multi-tenant` profile clears ambient proxy discovery. See [Proxies](/networking/outbound-proxy#discover-a-proxy-from-the-host-environment).
 
-With it enabled, a local runtime reads `http_proxy`/`HTTP_PROXY`, `https_proxy`/`HTTPS_PROXY`, `all_proxy`/`ALL_PROXY`, and `no_proxy`/`NO_PROXY` at each network start and routes authorized TCP connections through an HTTP `CONNECT` proxy, including Basic authentication from the proxy URL's userinfo. Lowercase wins; an empty lowercase value falls back to uppercase. Only the enablement boolean is stored — the selected endpoint, its credentials, and the bypass rules stay in host memory and are never serialized into sandbox configuration or the guest environment.
+## Auto-published guest listeners
 
-This applies to every authorized TCP connection, not just HTTP application traffic. TLS destinations try `HTTPS_PROXY`, then `ALL_PROXY`, then `HTTP_PROXY`; other TCP destinations try `HTTP_PROXY`, then `ALL_PROXY`, then `HTTPS_PROXY`. A destination counts as TLS only on port 443 or a port configured for TLS interception, because the choice is made when the guest opens the connection, before any TLS `ClientHello` exists. `https_proxy` names a proxy for TLS destinations; it does not mean TLS to the proxy. HTTPS-to-proxy and SOCKS transports are unsupported on this path. A proxy variable that is present but unusable is ignored with a credential-free warning, and traffic is proxied through any remaining usable variable; it goes direct only when no usable variable remains. Once a proxy is selected, DNS, connection, handshake, timeout, and proxy-rejection failures fail that guest connection — Microsandbox does not retry the origin directly. Non-DNS UDP cannot travel over HTTP `CONNECT` and is dropped while ambient routing is selected.
+A local sandbox can mirror guest TCP `LISTEN` sockets onto host listeners as the guest opens and closes them. Set `network.auto_publish: true` or configure `poll_interval_ms`, `host_bind`, and `host_port` bounds on the network. The runtime publishes host listeners with the configured queue depth and reports changes through `Sandbox::port_events`. Auto-publish requires a generation-14 guest agent; a restored pre-sync memory snapshot keeps its older agent and does not publish listeners—recreate the sandbox or restore it as disk-only. See [Network configuration](/cli/configuration#network) and [Auto-publish options](/sdk/rust/networking#network).
 
-`NO_PROXY` accepts comma- or ASCII-whitespace-separated `*`, IP addresses, CIDR ranges, and domain names (exact or dot-delimited subdomains, case-insensitive, trailing dots ignored); numeric ports on a rule are ignored. Domain rules match a live DNS answer for the destination IP, not SNI or reverse DNS, so a destination the guest never resolved by name can be exempted only by an IP, CIDR, or `*` rule. Loopback, unspecified, and link-local dial targets, plus `host.microsandbox.internal`, bypass the proxy directly after destination policy has authorized the original route.
+## Fail-closed request interception
 
-### Ambient discovery versus `outbound_proxy`
-
-These are two different mechanisms, and both can be configured at once:
-
-| | Ambient host HTTP proxy | `outbound_proxy` |
-|---|---|---|
-| Protocol | HTTP `CONNECT`, with Basic auth from URL userinfo | HTTP `CONNECT`, SOCKS4, or SOCKS5, with optional credentials |
-| Configured by | Host environment (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`), with discovery enabled by `proxy_from_env` | `sandbox_defaults.outbound_proxy` or per-sandbox SDK/CLI options |
-| Scope | Every authorized TCP connection the engine opens | The same outbound seam |
-| Whose egress | The host-side engine's connection | The same host-side connection |
-
-An explicitly configured `outbound_proxy` wins: when a sandbox names one, the engine routes through it and reads no host proxy variable. Managed configuration is applied last and is authoritative in both directions. See [Outbound proxy](/networking/outbound-proxy#discover-a-proxy-from-the-host-environment) for variable precedence, `NO_PROXY` semantics, and the SDK and CLI options.
+Request interception adds a host-run hook decision in front of credential substitution for TLS-intercepted requests on policed hosts. Configure `network.intercept` with a hook and rules; a request that matches no rule on a policed host is refused rather than forwarded. The feature runs on the host and is local-only. See [Request interception](/sandboxes/intercept).
 
 ## Reference
 
