@@ -2480,6 +2480,14 @@ impl TryFrom<&str> for RlimitResource {
     }
 }
 
+impl FromStr for RlimitResource {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::try_from(s)
+    }
+}
+
 //--------------------------------------------------------------------------------------------------
 // Functions
 //--------------------------------------------------------------------------------------------------
@@ -4652,6 +4660,11 @@ mod tests {
             RlimitResource::Nofile
         );
         assert!(RlimitResource::try_from("bogus").is_err());
+        assert_eq!(
+            "NOFILE".parse::<RlimitResource>().unwrap(),
+            RlimitResource::Nofile
+        );
+        assert!("bogus".parse::<RlimitResource>().is_err());
     }
 
     #[test]
